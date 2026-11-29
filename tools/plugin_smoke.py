@@ -16,6 +16,8 @@ ru-atc-traffic.cfg рядом с плагином.
 
 Hello повторяется раз в секунду до 30 с. Если порт закрыт, Windows 10054
 не печатает трассировку: код выхода 2 и строка про Plugin Admin и Log.txt.
+SIO_UDP_CONNRESET снимается через WSAIoctl: socket.ioctl() этот код не
+принимает и на Windows кидает ValueError.
 Останов по Ctrl+C шлёт bye. Строки плагина в Log.txt начинаются с
 «RU ATC Traffic:».
 """
@@ -23,6 +25,7 @@ Hello повторяется раз в секунду до 30 с. Если по�
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import secrets
@@ -38,9 +41,14 @@ UPDATE_HZ = 10
 HELLO_TIMEOUT_S = 30.0
 # SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12). False — ICMP «порт закрыт»
 # не превращается в WinError 10054 на следующем recvfrom.
+# socket.ioctl() умеет только SIO_RCVALL, SIO_KEEPALIVE_VALS и
+# SIO_LOOPBACK_FAST_PATH. Этот код туда передавать нельзя: будет ValueError.
 SIO_UDP_CONNRESET = 0x9800000C
 _WSAECONNRESET = 10054
 _WSAECONNREFUSED = 10061
+# Пока 10054 не снят, select на Windows возвращается сразу. Пауза не даёт
+# крутить ядро всю секунду между hello.
+_RESET_PAUSE_S = 0.05
 
 # Стоянка у Шереметьево, те же градусы, что в примере протокола.
 UUEE_LAT = 55.972642
@@ -55,6 +63,25 @@ def compact(message: dict) -> bytes:
     )
 
 
+def _closed_errnos() -> set[int]:
+    """Номера «порт закрыт» и с Windows, и с Linux.
+
+    В CPython ``socket.ECONNREFUSED`` на Linux нет: 111 и 104 живут в ``errno``.
+    На Windows те же имена равны 10061 и 10054.
+    """
+    closed = {
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        _WSAECONNRESET,
+        _WSAECONNREFUSED,
+    }
+    for name in ("ECONNREFUSED", "ECONNRESET", "WSAECONNRESET", "WSAECONNREFUSED"):
+        value = getattr(socket, name, None)
+        if isinstance(value, int):
+            closed.add(value)
+    return closed
+
+
 def udp_port_closed(exc: BaseException) -> bool:
     """Windows: 10054 после sendto в пустой порт. Linux: ECONNREFUSED, если ICMP дошёл."""
     if isinstance(exc, (ConnectionResetError, ConnectionRefusedError)):
@@ -64,23 +91,63 @@ def udp_port_closed(exc: BaseException) -> bool:
     winerror = getattr(exc, "winerror", None)
     if winerror in (_WSAECONNRESET, _WSAECONNREFUSED):
         return True
-    closed = {_WSAECONNRESET, _WSAECONNREFUSED}
-    for name in ("ECONNREFUSED", "ECONNRESET", "WSAECONNRESET", "WSAECONNREFUSED"):
-        value = getattr(socket, name, None)
-        if isinstance(value, int):
-            closed.add(value)
-    return getattr(exc, "errno", None) in closed
+    return getattr(exc, "errno", None) in _closed_errnos()
+
+
+def _wsaioctl_set_connreset(sock: socket.socket, enabled: bool) -> None:
+    """WSAIoctl(SIO_UDP_CONNRESET). socket.ioctl() этот код не умеет."""
+    import ctypes
+    from ctypes import wintypes
+
+    ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+    ioctl = ws2.WSAIoctl
+    ioctl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    ioctl.restype = ctypes.c_int
+    flag = wintypes.DWORD(1 if enabled else 0)
+    returned = wintypes.DWORD(0)
+    result = ioctl(
+        sock.fileno(),
+        SIO_UDP_CONNRESET,
+        ctypes.byref(flag),
+        ctypes.sizeof(flag),
+        None,
+        0,
+        ctypes.byref(returned),
+        None,
+        None,
+    )
+    if result != 0:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"WSAIoctl(SIO_UDP_CONNRESET) -> {err}")
 
 
 def disable_udp_connreset(sock: socket.socket) -> None:
-    """Выключает SIO_UDP_CONNRESET, если у сокета есть такой ioctl. Ошибка не роняет скрипт."""
-    ioctl = getattr(sock, "ioctl", None)
-    if ioctl is None:
+    """Выключает SIO_UDP_CONNRESET на Windows. Ошибка не роняет скрипт."""
+    if sys.platform != "win32":
         return
     try:
-        ioctl(SIO_UDP_CONNRESET, False)
-    except OSError:
+        _wsaioctl_set_connreset(sock, False)
+    except (OSError, AttributeError, ValueError):
         return
+
+
+def _pause_after_reset(deadline: float) -> bool:
+    """True — таймаут ещё не вышел, можно читать снова. False — время вышло."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    time.sleep(min(_RESET_PAUSE_S, remaining))
+    return True
 
 
 def plugin_silent_message(host: str, port: int) -> str:
@@ -114,21 +181,30 @@ class Smoke:
         return self.seq
 
     def recv(self, timeout: float) -> dict | None:
-        wait = timeout if timeout > 0 else 0.0
-        try:
-            ready, _, _ = select.select([self.sock], [], [], wait)
-        except OSError as exc:
-            if udp_port_closed(exc):
+        deadline = time.monotonic() + (timeout if timeout > 0 else 0.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                remaining = 0.0
+            try:
+                ready, _, _ = select.select([self.sock], [], [], remaining)
+            except OSError as exc:
+                if not udp_port_closed(exc):
+                    raise
+                if not _pause_after_reset(deadline):
+                    return None
+                continue
+            if not ready:
                 return None
-            raise
-        if not ready:
-            return None
-        try:
-            data, _addr = self.sock.recvfrom(65536)
-        except OSError as exc:
-            if udp_port_closed(exc):
-                return None
-            raise
+            try:
+                data, _addr = self.sock.recvfrom(65536)
+            except OSError as exc:
+                if not udp_port_closed(exc):
+                    raise
+                if not _pause_after_reset(deadline):
+                    return None
+                continue
+            break
         try:
             value = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

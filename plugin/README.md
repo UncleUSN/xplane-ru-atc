@@ -88,7 +88,7 @@ X-Plane 12/Resources/plugins/ru-atc-traffic/
   licenses/           XPMP2, X-Plane SDK и nlohmann/json
 ```
 
-Имя `win_x64/ru-atc-traffic.xpl` — раскладка, которую X-Plane 12 грузит у плагинов на XPMP2. В Plugin Admin плагин называется `RU ATC Traffic`, подпись `ru.atc.traffic`. В `Log.txt` при успехе есть строки `RU ATC Traffic:`.
+Бинарник сборки — `win_x64/ru-atc-traffic.xpl`. Имя папки в `Resources/plugins` может быть любым: X-Plane 12 загружает плагин из любого каталога на этом уровне, если в нём есть `win_x64/<имя>.xpl`. В Plugin Admin плагин называется `RU ATC Traffic`, подпись `ru.atc.traffic`. В `Log.txt` при успехе есть строки `RU ATC Traffic:`.
 
 Без папки `Resources` XPMP2 не инициализируется, и плагин останется выключенным.
 
@@ -102,7 +102,7 @@ python tools/plugin_smoke.py
 
 Скрипт шлёт `hello` раз в секунду, пока не придёт `hello_ack` (не дольше 30 с), ждёт `tcas=owned`, создаёт борт `sbi213` и 60 секунд двигает его `update` на 10 Гц. В логе сима не должно быть падения. Если три секунды не слать пакеты, борт пропадает.
 
-Если на 16420 никто не слушает, Windows отвечает на `sendto` ошибкой 10054. Скрипт её глотает и выходит с кодом 2, без трассировки:
+Если на 16420 никто не слушает, Windows после `sendto` отдаёт WinError 10054 следующему вызову сокета. Скрипт её глотает и выходит с кодом 2, без трассировки:
 
 ```text
 плагин не отвечает на 127.0.0.1:16420 — проверьте, что плагин загружен в Plugin Admin и Log.txt
@@ -110,13 +110,13 @@ python tools/plugin_smoke.py
 
 ## Плагин не отвечает
 
-Проверить папку. X-Plane 12 грузит только такую раскладку:
+Проверить папку. X-Plane 12 смотрит каждый каталог прямо в `Resources/plugins` и грузит его, если внутри лежит `win_x64/<имя>.xpl`. Имя каталога не обязано быть `ru-atc-traffic` — так называется только готовая папка сборки. Имя файла `.xpl` тоже любое; у этой сборки это `ru-atc-traffic.xpl`:
 
 ```text
-X-Plane 12/Resources/plugins/ru-atc-traffic/win_x64/ru-atc-traffic.xpl
+X-Plane 12/Resources/plugins/<любое имя>/win_x64/ru-atc-traffic.xpl
 ```
 
-Лишняя вложенная папка, `win_x32` или `.xpl` рядом с `Resources` сим не подхватит. Рядом должны лежать `Resources` (файлы XPMP2), `ru-atc-traffic.cfg` и `fallback`.
+Лишняя вложенная папка (`Resources/plugins/ещё/плагин/win_x64/...`), каталог `win_x32` или `.xpl` рядом с папкой `Resources` плагина (не внутри `win_x64`) сим не подхватит. Рядом с `win_x64` должны лежать `Resources` (файлы XPMP2), `ru-atc-traffic.cfg` и `fallback`.
 
 В меню **Plugins → Plugin Admin** строка `RU ATC Traffic` (подпись `ru.atc.traffic`) включена. Если её нет или она красная, плагин не загрузился.
 

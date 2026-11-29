@@ -10,6 +10,7 @@ ICMP «порт закрыт» на Windows не останавливает пр
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import re
@@ -28,6 +29,7 @@ _WSAECONNRESET = 10054
 _WSAECONNREFUSED = 10061
 _WSAEWOULDBLOCK = 10035
 # SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12). False — не превращать ICMP в ошибку.
+# socket.ioctl() этот код не принимает (ValueError), поэтому ниже WSAIoctl.
 _SIO_UDP_CONNRESET = 0x9800000C
 # Подряд идущие 10054 не должны крутить recvfrom, пока не зависнет закрытие.
 UDP_RESET_READS = 32
@@ -351,11 +353,27 @@ def udp_would_block(exc: BaseException) -> bool:
     return getattr(exc, "winerror", None) == getattr(socket, "WSAEWOULDBLOCK", _WSAEWOULDBLOCK)
 
 
+def _closed_errnos() -> set[int]:
+    """Номера «порт закрыт». На Linux 111/104 лежат в ``errno``, не в ``socket``."""
+    closed = {
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        _WSAECONNRESET,
+        _WSAECONNREFUSED,
+    }
+    for name in ("ECONNREFUSED", "ECONNRESET", "WSAECONNRESET", "WSAECONNREFUSED"):
+        value = getattr(socket, name, None)
+        if isinstance(value, int):
+            closed.add(value)
+    return closed
+
+
 def udp_icmp_unreachable(exc: BaseException) -> bool:
     """Windows поднимает WSAECONNRESET 10054, когда ICMP говорит, что порт закрыт.
 
     На Linux тот же ICMP для неподключённого UDP обычно молчит, а если сокет
-    всё же сообщил, это ``ConnectionRefusedError`` / ``ConnectionResetError``.
+    всё же сообщил, это ``ConnectionRefusedError`` / ``ConnectionResetError``
+    или голый ``OSError`` с ``errno.ECONNREFUSED`` / ``errno.ECONNRESET``.
     """
     if isinstance(exc, (ConnectionResetError, ConnectionRefusedError)):
         return True
@@ -363,13 +381,44 @@ def udp_icmp_unreachable(exc: BaseException) -> bool:
         return False
     if getattr(exc, "winerror", None) in (_WSAECONNRESET, _WSAECONNREFUSED):
         return True
-    errno = getattr(exc, "errno", None)
-    return errno in (
-        getattr(socket, "WSAECONNRESET", _WSAECONNRESET),
-        getattr(socket, "WSAECONNREFUSED", _WSAECONNREFUSED),
-        _WSAECONNRESET,
-        _WSAECONNREFUSED,
+    return getattr(exc, "errno", None) in _closed_errnos()
+
+
+def _wsaioctl_set_connreset(sock: socket.socket, enabled: bool) -> None:
+    """WSAIoctl(SIO_UDP_CONNRESET). socket.ioctl() этот код не умеет и кидает ValueError."""
+    import ctypes
+    from ctypes import wintypes
+
+    ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+    ioctl = ws2.WSAIoctl
+    ioctl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    ioctl.restype = ctypes.c_int
+    flag = wintypes.DWORD(1 if enabled else 0)
+    returned = wintypes.DWORD(0)
+    result = ioctl(
+        sock.fileno(),
+        _SIO_UDP_CONNRESET,
+        ctypes.byref(flag),
+        ctypes.sizeof(flag),
+        None,
+        0,
+        ctypes.byref(returned),
+        None,
+        None,
     )
+    if result != 0:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"WSAIoctl(SIO_UDP_CONNRESET) -> {err}")
 
 
 def configure_udp_socket(sock: socket.socket, recv_buffer: int) -> None:
@@ -382,8 +431,8 @@ def configure_udp_socket(sock: socket.socket, recv_buffer: int) -> None:
             log.warning("буфер сокета не выставлен")
     if sys.platform == "win32":
         try:
-            sock.ioctl(_SIO_UDP_CONNRESET, False)
-        except OSError:
+            _wsaioctl_set_connreset(sock, False)
+        except (OSError, AttributeError, ValueError):
             log.debug("не удалось выключить SIO_UDP_CONNRESET", exc_info=True)
     sock.setblocking(False)
 

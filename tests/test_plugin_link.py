@@ -730,46 +730,121 @@ def test_windows_send_connreset_retries_same_seq():
 
 
 def test_udp_icmp_unreachable_accepts_reset_and_refused():
+    import errno
+
     reset = ConnectionResetError(10054, "forcibly closed")
     reset.winerror = 10054
     refused = ConnectionRefusedError(111, "connection refused")
     refused.errno = 111
     bare = OSError("icmp")
     bare.winerror = 10061
+    # OSError(111) конструктор превращает в ConnectionRefusedError.
+    linux_refused = OSError.__new__(OSError)
+    linux_refused.errno = errno.ECONNREFUSED
+    linux_reset = OSError.__new__(OSError)
+    linux_reset.errno = errno.ECONNRESET
+    assert not isinstance(linux_refused, ConnectionRefusedError)
+    assert not isinstance(linux_reset, ConnectionResetError)
     assert udp_icmp_unreachable(reset)
     assert udp_icmp_unreachable(refused)
     assert udp_icmp_unreachable(bare)
+    assert udp_icmp_unreachable(linux_refused)
+    assert udp_icmp_unreachable(linux_reset)
     assert not udp_icmp_unreachable(TimeoutError())
+    assert not udp_icmp_unreachable(OSError(errno.EBADF, "bad fd"))
 
 
 def test_configure_udp_socket_disables_connreset_on_windows(monkeypatch):
+    import ctypes
+
     from ru_atc.traffic import plugin_link as link
+
+    calls: list[tuple] = []
+
+    class Ioctl:
+        def __call__(self, handle, code, inbuf, inlen, outbuf, outlen, returned, overlapped, completion):
+            calls.append((handle, int(code), int(inlen), outbuf, outlen, overlapped, completion))
+            return 0
+
+    class WinDLL:
+        def __init__(self, name, use_last_error=False):
+            assert name == "ws2_32"
+            assert use_last_error is True
+            self.WSAIoctl = Ioctl()
+
+    monkeypatch.setattr(link.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", WinDLL, raising=False)
 
     class Sock:
         def __init__(self) -> None:
-            self.ioctl_calls: list[tuple] = []
             self.blocking: bool | None = None
 
         def setsockopt(self, _level, _opt, _value) -> None:
             return None
 
-        def ioctl(self, code, value) -> None:
-            self.ioctl_calls.append((code, value))
+        def ioctl(self, _code, _value) -> None:
+            raise AssertionError("socket.ioctl не принимает SIO_UDP_CONNRESET")
+
+        def fileno(self) -> int:
+            return 42
 
         def setblocking(self, flag: bool) -> None:
             self.blocking = flag
 
-    monkeypatch.setattr(link.sys, "platform", "win32")
     sock = Sock()
     configure_udp_socket(sock, 65536)
-    assert sock.ioctl_calls == [(link._SIO_UDP_CONNRESET, False)]
+    assert calls == [(
+        42,
+        link._SIO_UDP_CONNRESET,
+        ctypes.sizeof(ctypes.wintypes.DWORD),
+        None,
+        0,
+        None,
+        None,
+    )]
     assert sock.blocking is False
 
-    def broken_ioctl(_code, _value) -> None:
-        raise OSError("ioctl")
+    class BrokenIoctl:
+        def __call__(self, *_args):
+            raise ValueError("invalid ioctl command")
 
-    sock.ioctl = broken_ioctl  # type: ignore[method-assign]
+    class BrokenDLL:
+        def __init__(self, _name, use_last_error=False):
+            self.WSAIoctl = BrokenIoctl()
+
+    monkeypatch.setattr(ctypes, "WinDLL", BrokenDLL, raising=False)
     configure_udp_socket(sock, 65536)
+    assert sock.blocking is False
+
+
+def test_configure_udp_socket_skips_connreset_off_windows(monkeypatch):
+    import ctypes
+
+    from ru_atc.traffic import plugin_link as link
+
+    monkeypatch.setattr(link.sys, "platform", "linux")
+
+    def no_windll(*_args, **_kwargs):
+        raise AssertionError("WSAIoctl на Linux не нужен")
+
+    monkeypatch.setattr(ctypes, "WinDLL", no_windll, raising=False)
+
+    class Sock:
+        def __init__(self) -> None:
+            self.blocking: bool | None = None
+
+        def setsockopt(self, _level, _opt, _value) -> None:
+            return None
+
+        def ioctl(self, _code, _value) -> None:
+            raise AssertionError("socket.ioctl на Linux не вызываем")
+
+        def setblocking(self, flag: bool) -> None:
+            self.blocking = flag
+
+    sock = Sock()
+    configure_udp_socket(sock, 65536)
+    assert sock.blocking is False
 
 
 def test_busy_listen_port_retries_same_port(constants):
