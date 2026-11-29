@@ -1,6 +1,7 @@
 """tools/plugin_smoke.py не должен падать трассировкой, если порт плагина закрыт."""
 import errno
 import importlib.util
+import math
 import socket
 from pathlib import Path
 
@@ -204,3 +205,62 @@ def test_readme_folder_name_is_not_required():
     assert "грузит только такую раскладку" not in text
     assert "win_x64/<имя>.xpl" in text
     assert "не обязано быть `ru-atc-traffic`" in text
+
+
+def _haversine_m(lat1, lon1, lat2, lon2):
+    radius = 6_371_000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(a))
+
+
+def _bearing(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360
+
+
+def test_spawn_stays_west_of_terminal_d():
+    # Старая точка 55.972642, 37.414589 лежит между ВПП 06C и 06R.
+    # Порог 06R — около 55.967°N; перрон терминала D южнее.
+    assert smoke.UUEE_LAT < 55.967
+    pose = smoke.position(0)
+    assert pose["lat"] == smoke.UUEE_LAT
+    assert pose["lon"] == smoke.UUEE_LON
+    assert pose["alt_ft"] == smoke.UUEE_ALT
+    assert pose["heading"] == smoke.UUEE_HDG
+    assert pose["on_ground"] is True
+    assert pose["gs_kt"] == smoke.TAXI_KT
+
+
+def test_taxi_follows_heading_at_ground_speed():
+    start = smoke.position(0)
+    later = smoke.position(10)
+    assert later["on_ground"] is True
+    assert later["alt_ft"] == start["alt_ft"]
+    assert later["heading"] == smoke.UUEE_HDG
+    moved = _haversine_m(start["lat"], start["lon"], later["lat"], later["lon"])
+    expect = smoke.TAXI_KT * (1852.0 / 3600.0) * 10
+    assert abs(moved - expect) / expect < 0.02
+    track = _bearing(start["lat"], start["lon"], later["lat"], later["lon"])
+    assert abs((track - smoke.UUEE_HDG + 180) % 360 - 180) < 2
+
+
+def test_climb_uses_fpm_and_keeps_horizontal_speed():
+    liftoff = smoke.position(smoke.TAXI_S)
+    later = smoke.position(smoke.TAXI_S + 5)
+    assert liftoff["on_ground"] is True
+    assert liftoff["alt_ft"] == smoke.UUEE_ALT
+    assert later["on_ground"] is False
+    assert later["vs_fpm"] == smoke.CLIMB_FPM
+    gained = later["alt_ft"] - liftoff["alt_ft"]
+    assert abs(gained - smoke.CLIMB_FPM * 5 / 60.0) < 1
+    moved = _haversine_m(liftoff["lat"], liftoff["lon"], later["lat"], later["lon"])
+    expect = smoke.AIR_KT * (1852.0 / 3600.0) * 5
+    assert abs(moved - expect) / expect < 0.03
+    climb = math.degrees(math.atan2(gained * 0.3048, moved))
+    assert climb < 20

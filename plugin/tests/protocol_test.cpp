@@ -741,6 +741,48 @@ void TestUdp() {
     server.Stop();
 }
 
+void TestGroundSpawnStays() {
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    session.NoteSchemaRx(kSession, t0);
+    session.Ingest(Hello(1), 100, ruatc::TcasState::Owned);
+    ruatc::Command spawn = SpawnCmd("sbi213", 55.964521, 37.393542, 630, 263);
+    spawn.on_ground = true;
+    spawn.gear = 1;
+    spawn.gs_kt = 0;
+    spawn.t_s = 100;
+    Expect(!session.Ingest(One("spawn", 2, spawn), 100, ruatc::TcasState::Owned).send_error,
+           "ground spawn");
+    ruatc::RenderPose pose;
+    Expect(session.SamplePose("sbi213", 100, false, pose), "sample spawn");
+    Expect(std::abs(pose.lat - 55.964521) < 1e-9, "spawn lat");
+    Expect(std::abs(pose.lon - 37.393542) < 1e-9, "spawn lon");
+    Expect(std::abs(pose.alt_ft - 630) < 1e-9, "spawn alt");
+    Expect(std::abs(pose.heading - 263) < 1e-9, "spawn heading");
+    Expect(pose.on_ground, "spawn on ground");
+    Expect(session.SamplePose("sbi213", 102, false, pose), "hold past 0.5s");
+    Expect(std::abs(pose.lat - 55.964521) < 1e-9 && std::abs(pose.lon - 37.393542) < 1e-9,
+           "hold keeps the point");
+    Expect(std::abs(pose.alt_ft - 630) < 1e-9, "hold does not climb");
+    Expect(pose.on_ground, "hold stays on ground");
+
+    ruatc::Command update = spawn;
+    update.kind = ruatc::Command::Kind::Update;
+    update.lat = 55.966;
+    update.lon = 37.390;
+    update.alt_ft = 800;
+    update.heading = 270;
+    update.on_ground = false;
+    update.t_s = 103;
+    Expect(!session.Ingest(One("update", 3, update), 103, ruatc::TcasState::Owned).send_error,
+           "move all axes");
+    Expect(session.SamplePose("sbi213", 103, false, pose), "sample update");
+    Expect(std::abs(pose.lat - 55.966) < 1e-9, "update lat");
+    Expect(std::abs(pose.lon - 37.390) < 1e-9, "update lon");
+    Expect(std::abs(pose.alt_ft - 800) < 1e-9, "update alt");
+    Expect(!pose.on_ground, "update leaves the ground");
+}
+
 }  // namespace
 
 int main() {
@@ -751,6 +793,7 @@ int main() {
         TestHelloCases();
         TestApplyRules();
         TestTimeoutAndPose();
+        TestGroundSpawnStays();
         TestLimits();
         TestEmitAndPort();
         TestUdp();
