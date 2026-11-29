@@ -25,7 +25,7 @@
     "id": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9_-]+$"},
     "icaoType": {"type": "string", "pattern": "^[A-Z0-9]{2,4}$"},
     "airline": {"type": "string", "pattern": "^[A-Z0-9]{3}$"},
-    "livery": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9_-]+$"},
+    "livery": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$"},
     "callsign": {"type": "string", "minLength": 1, "maxLength": 8, "pattern": "^[A-Z0-9]+$"},
     "modeS": {"type": "integer", "minimum": 1, "maximum": 16777215},
     "ratio": {"type": "number", "minimum": 0, "maximum": 1},
@@ -62,7 +62,6 @@
     },
     "lights": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "taxi": {"type": "boolean"},
         "landing": {"type": "boolean"},
@@ -79,7 +78,6 @@
     },
     "errorItem": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["code", "detail"],
       "properties": {
         "code": {"$ref": "#/$defs/errorCode"},
@@ -204,15 +202,12 @@
       "properties": {"op": {"const": "status_req"}}
     },
     "spawnItem": {
-      "unevaluatedProperties": false,
       "allOf": [{"$ref": "#/$defs/spawnCore"}]
     },
     "updateItem": {
-      "unevaluatedProperties": false,
       "allOf": [{"$ref": "#/$defs/updateCore"}]
     },
     "removeItem": {
-      "unevaluatedProperties": false,
       "allOf": [{"$ref": "#/$defs/removeCore"}]
     },
     "batchCore": {
@@ -308,56 +303,48 @@
       }
     },
     "hello": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/helloCore"}
       ]
     },
     "spawn": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/spawnCore"}
       ]
     },
     "update": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/updateCore"}
       ]
     },
     "remove": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/removeCore"}
       ]
     },
     "heartbeat": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/heartbeatCore"}
       ]
     },
     "bye": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/byeCore"}
       ]
     },
     "statusReq": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/statusReqCore"}
       ]
     },
     "batch": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
         {"$ref": "#/$defs/batchCore"},
@@ -365,14 +352,12 @@
       ]
     },
     "helloAck": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/pluginEnvelope"},
         {"$ref": "#/$defs/helloAckCore"}
       ]
     },
     "status": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/pluginEnvelope"},
         {"$ref": "#/$defs/statusCore"},
@@ -413,7 +398,6 @@
       ]
     },
     "error": {
-      "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/pluginEnvelope"},
         {"$ref": "#/$defs/errorCore"}

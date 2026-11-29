@@ -271,6 +271,8 @@ def test_wiki_names_ops_codes_and_config(constants):
     assert "little-endian" in text
     assert "nws_ratio" in text
     assert "AF_INET" in text
+    assert "RU ATC Traffic:" in text
+    assert "ND Zibo 737" in text
     assert f"plugin_port: {constants['plugin_port']}" in text
     assert f"listen_port: {constants['brain_port']}" in text
     assert f"listen_port={constants['plugin_port']}" in text
@@ -299,8 +301,8 @@ def _bytes(message):
     return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def test_full_traffic_frame_must_be_split(examples, constants):
-    """19 полных update входят в 8192 байт, 63 полных — нет. Короткая поза на 63 входит."""
+def test_full_traffic_frame_fits_one_datagram(examples, constants):
+    """63 полных update входят в 32768. part/parts остаётся запасом, не обычным тактом."""
     by_name = {case["name"]: case["message"] for case in examples["valid"]}
     session = by_name["hello"]["session"]
     full = {key: value for key, value in by_name["update"].items()
@@ -308,9 +310,11 @@ def test_full_traffic_frame_must_be_split(examples, constants):
     pose = {key: value for key, value in by_name["update_pose"].items()
             if key not in ("v", "seq", "session")}
     limit = constants["max_packet_bytes"]
+    assert limit == 32768
     assert _bytes(_batch(full, 19, session)) <= limit
-    assert _bytes(_batch(full, constants["max_aircraft"], session)) > limit
+    assert _bytes(_batch(full, constants["max_aircraft"], session)) <= limit
     assert _bytes(_batch(pose, constants["max_aircraft"], session)) <= limit
+    assert "batch_part_1" in by_name and by_name["batch_part_1"]["parts"] == 2
 
 
 def _worst_status(constants, session):
@@ -348,15 +352,15 @@ def _worst_status(constants, session):
     }
 
 
-def test_max_status_fits_only_as_raw_utf8(validator, constants, examples):
-    """Русский detail в \\uXXXX раздувает status за 8192. На проводе — сырой UTF-8."""
+def test_max_status_fits_as_raw_utf8(validator, constants, examples):
+    """Сырой UTF-8 обязателен: \\uXXXX раздувает кадр, даже если сейчас ещё входит в потолок."""
     session = examples["valid"][0]["message"]["session"]
     status = _worst_status(constants, session)
     assert not list(validator.iter_errors(status))
     utf8 = _bytes(status)
     escaped = len(json.dumps(status, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
     assert utf8 <= constants["max_packet_bytes"]
-    assert escaped > constants["max_packet_bytes"]
+    assert escaped > utf8
     spawn = {
         "v": 1,
         "op": "spawn",
