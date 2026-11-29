@@ -10,6 +10,7 @@ from typing import Any, Dict
 import yaml
 
 from .phraseology.callsign import DEFAULT_AIRLINES
+from .traffic.plugin_link import traffic_defaults
 
 
 def app_root() -> Path:
@@ -158,6 +159,8 @@ DEFAULTS: Dict[str, Any] = {
     "log_dir": "logs",
     "airports_file": "data/airports.yaml",
     "airspace_file": "data/airspace.yaml",
+    # Свой трафик. false — сокет к плагину не открывается. Порты из constants.json.
+    "traffic": traffic_defaults(),
 }
 
 
