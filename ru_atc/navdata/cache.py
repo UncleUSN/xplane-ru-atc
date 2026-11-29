@@ -685,7 +685,9 @@ def ensure_cache(root: Path, cache_path: Path, rebuild: bool = False,
             db.close()
         except sqlite3.Error:
             log.info("кэш %s повреждён — соберу заново", cache_path)
-    for suffix in ("", "-wal", "-shm"):
+    # -journal — режим DELETE. Его приносит перенос из профиля; если оставить
+    # рядом с новым файлом, SQLite может применить чужой журнал.
+    for suffix in ("", "-wal", "-shm", "-journal"):
         extra = Path(str(cache_path) + suffix) if suffix else cache_path
         try:
             extra.unlink()

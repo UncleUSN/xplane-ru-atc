@@ -187,7 +187,11 @@ var
   I: Integer;
 begin
   Result := False;
-  U := Uppercase(AddBackslash(Dir));
+  (* На странице каталога путь ещё старый. Сюда приходит WizardDirValue,
+     и в нём могут быть прямые слэши. *)
+  U := Trim(Dir);
+  StringChangeEx(U, '/', '\', True);
+  U := Uppercase(AddBackslash(U));
   SetArrayLength(Roots, 4);
   Roots[0] := ExpandConstant('{commonpf}');
   Roots[1] := ExpandConstant('{commonpf32}');
@@ -333,9 +337,10 @@ begin
   Result := True;
   if CurPageID = wpSelectDir then
   begin
-    if DirUnderProgramFiles(ExpandConstant('{app}')) then
+    (* Путь установки обновляется после выхода со страницы. WizardDirValue — то, что введено сейчас. *)
+    if DirUnderProgramFiles(WizardDirValue) then
       SuppressibleMsgBox(
-        'Папка «' + ExpandConstant('{app}') + '» — это «Program Files» или соседний защищённый каталог.' + #13#10 +
+        'Папка «' + WizardDirValue + '» — это «Program Files» или соседний защищённый каталог.' + #13#10 +
         'Модели, кэш навигации и журналы пишутся в папку программы. Нужна запись без повышения прав.' + #13#10 +
         'Оставьте путь по умолчанию (%LOCALAPPDATA%\RU ATC) или укажите свой каталог, например D:\RU ATC.',
         mbInformation, MB_OK, IDOK);

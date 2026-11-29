@@ -404,6 +404,50 @@ def test_cache_corridor_sectors_and_invalidation(tmp_path, cfg):
     rebuilt_cache.close()
 
 
+def test_rebuild_drops_delete_journal_and_wal(tmp_path, monkeypatch):
+    """Пересборка удаляет -journal и -wal сама, не дожидаясь, пока их сотрёт SQLite."""
+    import sqlite3
+
+    from ru_atc.navdata import cache as cache_mod
+
+    write_mini_xplane(tmp_path)
+    cache_file = tmp_path / "cache" / "nav.sqlite"
+    cache, rebuilt, _sources = ensure_cache(tmp_path, cache_file)
+    assert rebuilt
+    cache.close()
+    journal = Path(str(cache_file) + "-journal")
+    wal = Path(str(cache_file) + "-wal")
+    journal.write_bytes(b"old-journal")
+    wal.write_bytes(b"old-wal")
+    nav = tmp_path / "Resources" / "default data" / "earth_nav.dat"
+    nav.write_text(nav.read_text(encoding="utf-8").replace("2413", "2414"), encoding="utf-8")
+
+    real_connect = cache_mod.connect
+    state = {"n": 0, "journal": None, "wal": None}
+
+    class Unreadable:
+        def execute(self, *_args, **_kwargs):
+            raise sqlite3.DatabaseError("corrupt")
+
+        def close(self):
+            return None
+
+    def wrapped(path):
+        state["n"] += 1
+        if state["n"] == 1:
+            return Unreadable()
+        state["journal"] = journal.exists()
+        state["wal"] = wal.exists()
+        return real_connect(path)
+
+    monkeypatch.setattr(cache_mod, "connect", wrapped)
+    again, rebuilt2, _sources = ensure_cache(tmp_path, cache_file)
+    assert rebuilt2
+    again.close()
+    assert state["journal"] is False
+    assert state["wal"] is False
+
+
 def test_overlay_replaces_frequencies_and_keeps_russian_callsigns(tmp_path, cfg):
     write_mini_xplane(tmp_path)
     cache, _, _ = ensure_cache(tmp_path, tmp_path / "nav.sqlite")

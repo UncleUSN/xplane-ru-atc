@@ -34,7 +34,7 @@ def _same_path(current: str, expected: Path) -> bool:
     try:
         return Path(current).resolve() == expected.resolve()
     except OSError:
-        return os.path.normcase(os.path.abspath(current)) == os.path.normcase(str(expected))
+        return os.path.normcase(os.path.abspath(current)) == os.path.normcase(os.path.abspath(expected))
 
 
 def torch_cache_dir() -> Path:

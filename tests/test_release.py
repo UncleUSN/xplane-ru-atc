@@ -146,6 +146,15 @@ def test_generated_installer_data_matches_catalog(tmp_path):
     assert "{tmp}\\vosk-model.zip" not in iss
     assert "DelTree(ExpandConstant('{app}\\cache')" in iss
     assert "Program Files" in iss
+    assert "DirUnderProgramFiles(WizardDirValue)" in iss
+    assert "StringChangeEx(U, '/', '\\', True)" in iss
+    uninstall = iss.split("procedure CurUninstallStepChanged", 1)[1].split("procedure ", 1)[0]
+    trees = [line for line in uninstall.splitlines() if "DelTree(" in line]
+    assert len(trees) == 2
+    assert all(("models" in line or "cache" in line) for line in trees)
+    deinit = iss.split("procedure DeinitializeSetup", 1)[1].split("procedure ", 1)[0]
+    assert "DeleteFile(VoskZipPath)" in deinit
+    assert "InstallSucceeded" in deinit
     assert "ru-atc-write.tmp" in iss
     assert "VoskCaption(" in iss and "SpeakerCaption(" in iss
     assert "VoskIds[" not in iss and "VoskCaptions[" not in iss

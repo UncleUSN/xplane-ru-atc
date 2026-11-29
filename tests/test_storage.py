@@ -240,6 +240,304 @@ def test_download_script_writes_to_dest_not_temp():
     assert ".part" in text
     assert "HTTPS_PROXY" in text
     assert "https://" in text
+    # "$Dest.part" в двойных кавычках — обращение к свойству, путь получается пустым.
+    assert '"$Dest.part"' not in text
+    assert '"${Dest}.part"' in text
+    assert "$env:TEMP" not in text
+    assert "GetTempFileName" not in text
     iss = (ROOT / "installer" / "ru-atc.iss").read_text(encoding="utf-8-sig")
     assert "VoskZipFile" in iss
     assert "{app}\\models\\" in iss
+    assert "DirUnderProgramFiles(WizardDirValue)" in iss
+
+
+def test_prepare_runtime_caches_is_stable(tmp_path, cache_env):
+    install = tmp_path / "install"
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    assert prepare_runtime_caches() == []
+    assert prepare_runtime_caches() == []
+    assert Path(os.environ["HF_HOME"]) == install / "cache" / "huggingface"
+    assert Path(os.environ["HF_HUB_CACHE"]) == install / "cache" / "huggingface" / "hub"
+    assert Path(os.environ["HUGGINGFACE_HUB_CACHE"]) == install / "cache" / "huggingface" / "hub"
+    assert Path(os.environ["XDG_CACHE_HOME"]) == install / "cache"
+    assert not huggingface_hub_explicit()
+    assert whisper_download_root() == install / "models" / "whisper"
+
+
+@pytest.mark.parametrize("key", ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"])
+def test_explicit_hub_cache_wins(tmp_path, cache_env, key):
+    install = tmp_path / "install"
+    custom = tmp_path / "hub cache"
+    cache_env.setenv(key, str(custom))
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    prepare_runtime_caches()
+    assert os.environ[key] == str(custom)
+    assert "HF_HOME" not in os.environ
+    assert whisper_download_root() is None
+    assert huggingface_hub_explicit()
+    assert Path(os.environ["TORCH_HOME"]) == install / "models" / "torch"
+    assert Path(os.environ["XDG_CACHE_HOME"]) == install / "cache"
+
+
+def test_transformers_cache_and_blank_env_and_xdg(tmp_path, cache_env):
+    install = tmp_path / "install"
+    custom_tf = tmp_path / "tf cache"
+    cache_env.setenv("TRANSFORMERS_CACHE", str(custom_tf))
+    cache_env.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    for key in ("TORCH_HOME", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        cache_env.setenv(key, "   ")
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    prepare_runtime_caches()
+    assert os.environ["TRANSFORMERS_CACHE"] == str(custom_tf)
+    assert os.environ["XDG_CACHE_HOME"] == str(tmp_path / "xdg")
+    assert Path(os.environ["HF_HOME"]) == install / "cache" / "huggingface"
+    assert Path(os.environ["TORCH_HOME"]) == install / "models" / "torch"
+    assert whisper_download_root() == install / "models" / "whisper"
+
+
+def test_equivalent_hf_path_is_not_an_override(tmp_path, cache_env):
+    install = tmp_path / "install"
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    hf = install / "cache" / "huggingface"
+    cache_env.setenv("HF_HOME", str(hf.parent / "other" / ".." / "huggingface"))
+    prepare_runtime_caches()
+    assert not huggingface_hub_explicit()
+    assert Path(os.environ["HF_HOME"]) == hf
+    assert whisper_download_root() == install / "models" / "whisper"
+
+
+def test_same_path_ignores_case_when_resolve_fails(tmp_path, cache_env):
+    from ru_atc.config import _same_path
+
+    def boom(self, strict=False):
+        raise OSError("denied")
+
+    cache_env.setattr(Path, "resolve", boom)
+    cache_env.setattr(os.path, "normcase", lambda p: str(p).replace("/", "\\").lower())
+    left = str(tmp_path / "Иван" / "RU ATC" / "Cache")
+    right = Path(str(tmp_path / "иван" / "ru atc" / "cache"))
+    assert _same_path(left, right)
+    assert not _same_path(str(tmp_path / "другой"), right)
+
+
+def test_unwritable_install_dir_does_not_fall_back_to_profile(tmp_path, cache_env):
+    install = tmp_path / "Program Files" / "RU ATC"
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+
+    def deny(self, mode=0o777, parents=False, exist_ok=False):
+        raise PermissionError(13, "Access is denied", str(self))
+
+    cache_env.setattr(Path, "mkdir", deny)
+    problems = prepare_runtime_caches()
+    assert problems
+    assert all(str(install) in item for item in problems)
+    assert os.environ["TORCH_HOME"] == str(install / "models" / "torch")
+    assert os.environ["HF_HOME"] == str(install / "cache" / "huggingface")
+    assert os.environ["HF_HUB_CACHE"] == str(install / "cache" / "huggingface" / "hub")
+    assert os.environ["XDG_CACHE_HOME"] == str(install / "cache")
+    home = str(Path.home())
+    for key in ("TORCH_HOME", "HF_HOME", "XDG_CACHE_HOME"):
+        assert not os.environ[key].startswith(home)
+
+
+def test_spaces_and_non_ascii_install_paths(tmp_path, cache_env):
+    install = tmp_path / "Пользователи" / "Иван Петров" / "RU ATC"
+    legacy = tmp_path / "AppData" / "Локальные" / "RU ATC"
+    legacy.mkdir(parents=True)
+    payload = "навигация".encode()
+    (legacy / "navdata.sqlite").write_bytes(payload)
+    (legacy / "navdata.sqlite-wal").write_bytes(b"wal")
+    (legacy / "заметки.txt").write_bytes("не трогать".encode())
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    cache_env.setattr("ru_atc.navdata.xplane.legacy_user_data_dir", lambda: legacy)
+    assert prepare_runtime_caches() == []
+    assert Path(os.environ["TORCH_HOME"]) == install / "models" / "torch"
+    assert (install / "models" / "torch").is_dir()
+    assert "Иван Петров" in os.environ["HF_HOME"]
+    dest = cache_path({})
+    assert dest == install / "cache" / "navdata.sqlite"
+    assert dest.read_bytes() == payload
+    assert (install / "cache" / "navdata.sqlite-wal").read_bytes() == b"wal"
+    assert (legacy / "заметки.txt").read_bytes() == "не трогать".encode()
+    assert not (legacy / "navdata.sqlite").exists()
+
+
+def test_migrate_same_path_keeps_the_only_copy(tmp_path, cache_env):
+    from ru_atc.navdata.xplane import migrate_legacy_nav_cache
+
+    folder = tmp_path / "RU ATC"
+    folder.mkdir()
+    src = folder / "navdata.sqlite"
+    src.write_bytes(b"only-copy")
+    cache_env.setattr("ru_atc.navdata.xplane.legacy_user_data_dir", lambda: folder)
+    migrate_legacy_nav_cache(src)
+    assert src.read_bytes() == b"only-copy"
+
+
+def test_second_cache_path_does_not_replace_moved_file(tmp_path, cache_env):
+    install = tmp_path / "install"
+    legacy = tmp_path / "profile"
+    legacy.mkdir()
+    src = legacy / "navdata.sqlite"
+    src.write_bytes(b"db")
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    cache_env.setattr("ru_atc.navdata.xplane.legacy_user_data_dir", lambda: legacy)
+    first = cache_path({})
+    assert first.read_bytes() == b"db"
+    src.write_bytes(b"newer")
+    assert cache_path({}).read_bytes() == b"db"
+    assert src.read_bytes() == b"newer"
+
+
+def test_failed_sidecar_keeps_database_in_place(tmp_path, cache_env):
+    install = tmp_path / "install"
+    legacy = tmp_path / "profile"
+    legacy.mkdir()
+    src = legacy / "navdata.sqlite"
+    src.write_bytes(b"db")
+    wal = legacy / "navdata.sqlite-wal"
+    wal.write_bytes(b"wal")
+    journal = legacy / "navdata.sqlite-journal"
+    journal.write_bytes(b"journal")
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    cache_env.setattr("ru_atc.navdata.xplane.legacy_user_data_dir", lambda: legacy)
+
+    def flaky(src_p, _dest):
+        if str(src_p).endswith("-wal"):
+            raise OSError("wal busy")
+        raise AssertionError("sqlite не должен переноситься, пока журнал не уехал")
+
+    cache_env.setattr("ru_atc.navdata.xplane._relocate_file", flaky)
+    dest = cache_path({})
+    assert not dest.exists()
+    assert src.read_bytes() == b"db"
+    assert wal.read_bytes() == b"wal"
+    assert journal.read_bytes() == b"journal"
+    assert not (install / "cache").exists() or not any((install / "cache").iterdir())
+
+
+def test_main_moves_when_sidecar_already_at_destination(tmp_path, cache_env):
+    install = tmp_path / "install"
+    legacy = tmp_path / "profile"
+    legacy.mkdir()
+    (legacy / "navdata.sqlite").write_bytes(b"db")
+    dest_wal = install / "cache" / "navdata.sqlite-wal"
+    dest_wal.parent.mkdir(parents=True)
+    dest_wal.write_bytes(b"wal-kept")
+    cache_env.setattr("ru_atc.config.app_root", lambda: install)
+    cache_env.setattr("ru_atc.navdata.xplane.legacy_user_data_dir", lambda: legacy)
+    dest = cache_path({})
+    assert dest.read_bytes() == b"db"
+    assert dest_wal.read_bytes() == b"wal-kept"
+    assert not (legacy / "navdata.sqlite").exists()
+
+
+def test_short_cross_device_copy_keeps_source(tmp_path, cache_env):
+    src = tmp_path / "Пользователь" / "a" / "navdata.sqlite"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"abcdef")
+    dest = tmp_path / "RU ATC" / "cache" / "navdata.sqlite"
+    real_replace = os.replace
+
+    def replace(src_p, dest_p):
+        if Path(src_p) == src:
+            err = OSError("cross")
+            err.errno = errno.EXDEV
+            raise err
+        return real_replace(src_p, dest_p)
+
+    def short_copy(s, d, *args, **kwargs):
+        Path(d).parent.mkdir(parents=True, exist_ok=True)
+        Path(d).write_bytes(b"abc")
+
+    cache_env.setattr("ru_atc.navdata.xplane.os.replace", replace)
+    cache_env.setattr("ru_atc.navdata.xplane.shutil.copy2", short_copy)
+    with pytest.raises(OSError, match="не совпала"):
+        _relocate_file(src, dest)
+    assert src.read_bytes() == b"abcdef"
+    assert not dest.exists()
+    assert not Path(str(dest) + ".migrating").exists()
+
+
+def test_winerror_not_same_device_copies(tmp_path, cache_env):
+    src = tmp_path / "a" / "navdata.sqlite"
+    src.parent.mkdir()
+    payload = "данные".encode()
+    src.write_bytes(payload)
+    dest = tmp_path / "b" / "RU ATC" / "navdata.sqlite"
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def replace(src_p, dest_p):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            err = OSError("not same device")
+            err.errno = 22
+            err.winerror = 17
+            raise err
+        return real_replace(src_p, dest_p)
+
+    cache_env.setattr("ru_atc.navdata.xplane.os.replace", replace)
+    _relocate_file(src, dest)
+    assert dest.read_bytes() == payload
+    assert not src.exists()
+    assert not Path(str(dest) + ".migrating").exists()
+
+
+def test_permission_error_does_not_copy_or_delete(tmp_path, cache_env):
+    src = tmp_path / "a" / "navdata.sqlite"
+    src.parent.mkdir()
+    src.write_bytes(b"keep")
+    dest = tmp_path / "b" / "navdata.sqlite"
+
+    def replace(_src_p, _dest_p):
+        raise PermissionError(13, "denied")
+
+    cache_env.setattr("ru_atc.navdata.xplane.os.replace", replace)
+    with pytest.raises(PermissionError):
+        _relocate_file(src, dest)
+    assert src.read_bytes() == b"keep"
+    assert not dest.exists()
+    assert not Path(str(dest) + ".migrating").exists()
+
+
+def test_relocate_keeps_source_when_delete_fails(tmp_path, cache_env):
+    src = tmp_path / "a" / "navdata.sqlite"
+    src.parent.mkdir()
+    src.write_bytes(b"abc")
+    dest = tmp_path / "b" / "navdata.sqlite"
+    real_replace = os.replace
+    real_unlink = Path.unlink
+
+    def replace(src_p, dest_p):
+        if Path(src_p) == src:
+            err = OSError("cross")
+            err.errno = errno.EXDEV
+            raise err
+        return real_replace(src_p, dest_p)
+
+    def unlink(self, missing_ok=False):
+        if self == src:
+            raise OSError("busy")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    cache_env.setattr("ru_atc.navdata.xplane.os.replace", replace)
+    cache_env.setattr(Path, "unlink", unlink)
+    _relocate_file(src, dest)
+    assert dest.read_bytes() == b"abc"
+    assert src.read_bytes() == b"abc"
+
+
+def test_voice_cache_env_is_set_before_heavy_imports():
+    stt = (ROOT / "ru_atc" / "voice" / "stt.py").read_text(encoding="utf-8")
+    whisper = stt.split("class WhisperSTT", 1)[1].split("def transcribe", 1)[0]
+    assert whisper.index("download_root = whisper_download_root()") < whisper.index("prepare_runtime_caches()")
+    assert whisper.index("prepare_runtime_caches()") < whisper.index("from faster_whisper import")
+    tts = (ROOT / "ru_atc" / "voice" / "tts.py").read_text(encoding="utf-8")
+    silero = tts.split("class SileroTTS", 1)[1].split("def synth", 1)[0]
+    assert silero.index("_prepare_torch_cache") < silero.index("import torch")
+    app = (ROOT / "ru_atc" / "app.py").read_text(encoding="utf-8")
+    smoke = app.split("def smoke_check", 1)[1].split("def fmt_state", 1)[0]
+    assert smoke.index("prepare_runtime_caches") < smoke.index('"torch"')
+    main = app.split("def main", 1)[1]
+    assert main.index("prepare_runtime_caches") < main.index("load_config")

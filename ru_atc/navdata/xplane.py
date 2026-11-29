@@ -70,6 +70,8 @@ def migrate_legacy_nav_cache(dest: Path) -> None:
     """Перенести ``navdata.sqlite`` из профиля, если в папке программы его ещё нет.
 
     Новый файл не затирается. Чужие файлы в старом каталоге не удаляются.
+    Журнал (``-wal``, ``-shm``, ``-journal``) переносится раньше самого sqlite.
+    Если журнал не перенёсся, sqlite остаётся на старом месте и попытка повторится.
     Если перенос не удался, старый sqlite остаётся где был: кэш соберётся заново.
     """
     if dest.exists():
@@ -82,9 +84,13 @@ def migrate_legacy_nav_cache(dest: Path) -> None:
         extra = Path(str(src) + suffix)
         if extra.is_file():
             sources.append(extra)
-    moved_main = False
+    # Сначала журнал. Если перенести sqlite, а -wal/-journal нет, следующий
+    # запуск увидит готовый dest и журнал уже не подберёт: база останется без
+    # хвоста транзакции. Не перенесли журнал — sqlite остаётся на старом месте.
     for source in sources:
-        target = dest if source == src else Path(str(dest) + source.name[len(src.name):])
+        if source == src:
+            continue
+        target = Path(str(dest) + source.name[len(src.name):])
         if target.exists():
             log.info("Уже есть %s — %s не трогаю", target, source)
             continue
@@ -95,13 +101,17 @@ def migrate_legacy_nav_cache(dest: Path) -> None:
                 "Не удалось перенести %s в %s (%s). Файл оставлен на прежнем месте.",
                 source, target, exc,
             )
-            if source == src:
-                return
-            continue
-        if source == src:
-            moved_main = True
-    if moved_main:
-        log.info("Кэш навигации перенесён в %s (было %s)", dest, src)
+            log.warning("Журнал sqlite не перенесён, основной файл оставлен: %s", src)
+            return
+    try:
+        _relocate_file(src, dest)
+    except OSError as exc:
+        log.warning(
+            "Не удалось перенести %s в %s (%s). Файл оставлен на прежнем месте.",
+            src, dest, exc,
+        )
+        return
+    log.info("Кэш навигации перенесён в %s (было %s)", dest, src)
 
 
 def cache_path(cfg: dict) -> Path:

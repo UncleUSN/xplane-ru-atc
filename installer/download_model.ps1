@@ -13,7 +13,9 @@ if (-not $destDir) {
     throw "Нет папки для $Dest"
 }
 New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-$part = "$Dest.part"
+# ${Dest}, не $Dest.part: в двойных кавычках PowerShell читает .part как свойство
+# строки. Свойства нет, путь пустой, и DownloadFile падает до записи в папку установки.
+$part = "${Dest}.part"
 if (Test-Path -LiteralPath $part) {
     Remove-Item -LiteralPath $part -Force
 }
