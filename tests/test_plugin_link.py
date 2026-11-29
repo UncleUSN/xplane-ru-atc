@@ -13,10 +13,12 @@ from ru_atc.traffic.plugin_link import (
     PacketTooLarge,
     PluginLink,
     SeqWindow,
+    configure_udp_socket,
     encode_datagram,
     load_constants,
     load_schema,
     split_commands,
+    udp_icmp_unreachable,
 )
 from tests.fakes.fake_plugin import FakePlugin
 
@@ -725,6 +727,49 @@ def test_windows_send_connreset_retries_same_seq():
     finally:
         link._sock = None
         link.close()
+
+
+def test_udp_icmp_unreachable_accepts_reset_and_refused():
+    reset = ConnectionResetError(10054, "forcibly closed")
+    reset.winerror = 10054
+    refused = ConnectionRefusedError(111, "connection refused")
+    refused.errno = 111
+    bare = OSError("icmp")
+    bare.winerror = 10061
+    assert udp_icmp_unreachable(reset)
+    assert udp_icmp_unreachable(refused)
+    assert udp_icmp_unreachable(bare)
+    assert not udp_icmp_unreachable(TimeoutError())
+
+
+def test_configure_udp_socket_disables_connreset_on_windows(monkeypatch):
+    from ru_atc.traffic import plugin_link as link
+
+    class Sock:
+        def __init__(self) -> None:
+            self.ioctl_calls: list[tuple] = []
+            self.blocking: bool | None = None
+
+        def setsockopt(self, _level, _opt, _value) -> None:
+            return None
+
+        def ioctl(self, code, value) -> None:
+            self.ioctl_calls.append((code, value))
+
+        def setblocking(self, flag: bool) -> None:
+            self.blocking = flag
+
+    monkeypatch.setattr(link.sys, "platform", "win32")
+    sock = Sock()
+    configure_udp_socket(sock, 65536)
+    assert sock.ioctl_calls == [(link._SIO_UDP_CONNRESET, False)]
+    assert sock.blocking is False
+
+    def broken_ioctl(_code, _value) -> None:
+        raise OSError("ioctl")
+
+    sock.ioctl = broken_ioctl  # type: ignore[method-assign]
+    configure_udp_socket(sock, 65536)
 
 
 def test_busy_listen_port_retries_same_port(constants):
