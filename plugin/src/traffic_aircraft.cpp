@@ -33,6 +33,8 @@ void TrafficAircraft::UpdatePosition(float /*elapsed*/, int /*counter*/) {
 }
 
 void TrafficAircraft::Apply(const RenderPose& pose) {
+    // XPMP2 3.7.0: третий аргумент SetLocation — футы MSL. Библиотека сама
+    // умножает его на 0.3048 и отдаёт метры в XPLMWorldToLocal.
     SetLocation(pose.lat, pose.lon, pose.alt_ft);
     SetHeading(static_cast<float>(pose.heading));
     SetPitch(static_cast<float>(pose.pitch));

@@ -50,11 +50,26 @@ _WSAECONNREFUSED = 10061
 # крутить ядро всю секунду между hello.
 _RESET_PAUSE_S = 0.05
 
-# Стоянка у Шереметьево, те же градусы, что в примере протокола.
-UUEE_LAT = 55.972642
-UUEE_LON = 37.414589
-UUEE_ALT = 630.0
+# Стоянка 1 терминала D, AIP 06 FEB 14: 55°57'53.26"N 037°23'51.09"E.
+# Сама стоянка — на перроне. 250 м курсом 263 от неё уже за кромкой:
+# в apt.dat шлюза X-Plane (пакет 89298) твёрдое покрытие вдоль этого
+# луча кончается на 211 м, а 15 с на 20 узлах проходят ещё 154 м.
+# Старт поэтому на самой стоянке, нос курсом 263 — в сторону этой кромки.
+# Высота 628 футов — поле в том же apt.dat, аэропорт сплющен под неё.
+# Текущий AIP пишет 622 фута. 630 — старые 192 м: на 2 фута выше сетки,
+# а ClampToGround поднимает модель только если она ниже рельефа.
+STAND_D1_LAT = 55 + 57 / 60 + 53.26 / 3600
+STAND_D1_LON = 37 + 23 / 60 + 51.09 / 3600
+APRON_OFFSET_M = 0.0
+UUEE_ALT = 628.0
 UUEE_HDG = 263.0
+TAXI_S = 15.0
+TAXI_KT = 20.0
+AIR_KT = 180.0
+CLIMB_FPM = 1500.0
+TURN_DPS = 3.0
+_M_PER_DEG_LAT = 111_320.0
+_MPS_PER_KT = 1852.0 / 3600.0
 
 
 def compact(message: dict) -> bytes:
@@ -228,34 +243,82 @@ class Smoke:
         return None
 
 
+def _advance(lat: float, lon: float, heading: float, distance_m: float) -> tuple[float, float]:
+    """Сдвиг по земле: курс от севера по часовой, расстояние в метрах."""
+    rad = math.radians(heading)
+    north = math.cos(rad) * distance_m
+    east = math.sin(rad) * distance_m
+    return (
+        lat + north / _M_PER_DEG_LAT,
+        lon + east / (_M_PER_DEG_LAT * math.cos(math.radians(lat))),
+    )
+
+
+def _fly(
+    lat: float,
+    lon: float,
+    heading: float,
+    gs_kt: float,
+    seconds: float,
+    turn_dps: float,
+) -> tuple[float, float, float]:
+    """Путь с постоянной путевой скоростью. turn_dps — градусы курса в секунду."""
+    if seconds <= 0:
+        return lat, lon, heading % 360
+    if abs(turn_dps) < 1e-9:
+        lat, lon = _advance(lat, lon, heading, gs_kt * _MPS_PER_KT * seconds)
+        return lat, lon, heading % 360
+    speed = gs_kt * _MPS_PER_KT
+    omega = math.radians(turn_dps)
+    h0 = math.radians(heading)
+    h1 = h0 + omega * seconds
+    north = speed * (math.sin(h1) - math.sin(h0)) / omega
+    east = speed * (math.cos(h0) - math.cos(h1)) / omega
+    return (
+        lat + north / _M_PER_DEG_LAT,
+        lon + east / (_M_PER_DEG_LAT * math.cos(math.radians(lat))),
+        (heading + turn_dps * seconds) % 360,
+    )
+
+
+UUEE_LAT, UUEE_LON = _advance(STAND_D1_LAT, STAND_D1_LON, UUEE_HDG, APRON_OFFSET_M)
+
+
 def position(elapsed: float) -> dict:
-    """15 с руление на запад, дальше разворот и набор."""
-    if elapsed < 15:
+    """15 с руление курсом 263 на 20 узлах, дальше разворот и набор 1500 фут/мин.
+
+    Высота на земле не растёт. В воздухе вертикаль — это ``vs_fpm``, не футы в секунду.
+    Горизонталь идёт вдоль курса с заявленной путевой скоростью.
+    """
+    if elapsed < 0:
+        elapsed = 0.0
+    if elapsed <= TAXI_S:
+        lat, lon, heading = _fly(UUEE_LAT, UUEE_LON, UUEE_HDG, TAXI_KT, elapsed, 0.0)
         return {
-            "lat": UUEE_LAT,
-            "lon": UUEE_LON - elapsed * 0.00015,
+            "lat": lat,
+            "lon": lon,
             "alt_ft": UUEE_ALT,
-            "heading": UUEE_HDG,
+            "heading": heading,
             "pitch": 0,
             "roll": 0,
             "on_ground": True,
             "gear": 1,
-            "gs_kt": 20,
+            "gs_kt": TAXI_KT,
         }
-    air = elapsed - 15
-    heading = (UUEE_HDG + air * 3) % 360
-    rad = math.radians(heading)
+    lat, lon, _heading = _fly(UUEE_LAT, UUEE_LON, UUEE_HDG, TAXI_KT, TAXI_S, 0.0)
+    air = elapsed - TAXI_S
+    lat, lon, heading = _fly(lat, lon, UUEE_HDG, AIR_KT, air, TURN_DPS)
     return {
-        "lat": UUEE_LAT + math.cos(rad) * air * 0.0004,
-        "lon": UUEE_LON - 15 * 0.00015 + math.sin(rad) * air * 0.0004,
-        "alt_ft": UUEE_ALT + air * 400,
+        "lat": lat,
+        "lon": lon,
+        "alt_ft": UUEE_ALT + CLIMB_FPM * air / 60.0,
         "heading": heading,
         "pitch": 8,
         "roll": 5,
         "on_ground": False,
         "gear": 0,
-        "gs_kt": 180,
-        "vs_fpm": 1500,
+        "gs_kt": AIR_KT,
+        "vs_fpm": CLIMB_FPM,
     }
 
 
@@ -296,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
             print(plugin_silent_message(PLUGIN_HOST, args.plugin_port), file=sys.stderr)
             return 2
         print(f"плагин {ack.get('plugin_version')}, сессия плагина {ack.get('plugin_session')}")
-        print("смотрите на запад от терминала UUEE, борт SBI213, курс 263")
+        print("смотрите на стоянку 1 терминала D, борт SBI213, курс 263, сначала руление")
 
         owned = None
         told_csl = False
