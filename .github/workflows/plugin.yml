@@ -1,0 +1,53 @@
+name: Plugin
+
+on:
+  push:
+    paths:
+      - "plugin/**"
+      - ".gitmodules"
+      - ".github/workflows/plugin.yml"
+  pull_request:
+    paths:
+      - "plugin/**"
+      - ".gitmodules"
+      - ".github/workflows/plugin.yml"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        run: cmake -B build -S plugin -A x64
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Show plugin binary
+        shell: pwsh
+        run: Get-Item build/win_x64/ru-atc-traffic.xpl, build/package/ru-atc-traffic/win_x64/ru-atc-traffic.xpl | Format-List FullName, Length
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: ru-atc-traffic-win_x64
+          path: build/package/ru-atc-traffic/
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        run: cmake -B build -S plugin -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Show plugin binary
+        run: ls -l build/lin_x64/ru-atc-traffic.xpl build/package/ru-atc-traffic/lin_x64/ru-atc-traffic.xpl
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: ru-atc-traffic-lin_x64
+          path: build/package/ru-atc-traffic/
+          if-no-files-found: error
