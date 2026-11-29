@@ -224,17 +224,81 @@ def _bearing(lat1, lon1, lat2, lon2):
     return math.degrees(math.atan2(y, x)) % 360
 
 
-def test_spawn_stays_west_of_terminal_d():
-    # Старая точка 55.972642, 37.414589 лежит между ВПП 06C и 06R.
-    # Порог 06R — около 55.967°N; перрон терминала D южнее.
-    assert smoke.UUEE_LAT < 55.967
+# Концы ВПП и ширина — apt.dat рекомендованного пакета шлюза X-Plane 89298.
+# Кромка твёрдого покрытия по истинному курсу 263 от стоянки 1 — 211 м
+# по тому же файлу. 20 м оставлены на спрямлённые кривые Безье.
+_RUNWAYS = (
+    ("06C/24C", 55.96980833, 37.38690556, 55.97802222, 37.44188611, 60.0),
+    ("06R/24L", 55.96715000, 37.38654167, 55.97570278, 37.44380278, 60.0),
+    ("06L/24R", 55.98096944, 37.32893611, 55.98839167, 37.37846389, 60.0),
+)
+_PAVED_EDGE_M = 211.0
+_PAVED_MARGIN_M = 20.0
+_OLD_MIDFIELD = (55.972642, 37.414589)
+
+
+def _to_xy(lat, lon, lat0, lon0):
+    return (
+        (lon - lon0) * 111_320.0 * math.cos(math.radians(lat0)),
+        (lat - lat0) * 111_320.0,
+    )
+
+
+def _cross_track_m(lat, lon, lat1, lon1, lat2, lon2):
+    lat0 = (lat1 + lat2) / 2
+    lon0 = (lon1 + lon2) / 2
+    px, py = _to_xy(lat, lon, lat0, lon0)
+    ax, ay = _to_xy(lat1, lon1, lat0, lon0)
+    bx, by = _to_xy(lat2, lon2, lat0, lon0)
+    vx, vy = bx - ax, by - ay
+    length2 = vx * vx + vy * vy
+    if length2 == 0:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / length2))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def test_spawn_is_terminal_d_stand_on_the_apron():
+    # 250 м курсом 263 от стоянки выходят за кромку перрона (211 м).
     pose = smoke.position(0)
     assert pose["lat"] == smoke.UUEE_LAT
     assert pose["lon"] == smoke.UUEE_LON
+    assert abs(pose["lat"] - smoke.STAND_D1_LAT) < 1e-12
+    assert abs(pose["lon"] - smoke.STAND_D1_LON) < 1e-12
+    assert smoke.APRON_OFFSET_M == 0
+    assert pose["alt_ft"] == 628
     assert pose["alt_ft"] == smoke.UUEE_ALT
     assert pose["heading"] == smoke.UUEE_HDG
     assert pose["on_ground"] is True
     assert pose["gs_kt"] == smoke.TAXI_KT
+    taxi_m = smoke.TAXI_KT * smoke._MPS_PER_KT * smoke.TAXI_S
+    assert smoke.APRON_OFFSET_M + taxi_m < _PAVED_EDGE_M - _PAVED_MARGIN_M
+    overshoot = smoke._advance(smoke.STAND_D1_LAT, smoke.STAND_D1_LON, smoke.UUEE_HDG, 250)
+    assert _haversine_m(smoke.STAND_D1_LAT, smoke.STAND_D1_LON, *overshoot) > _PAVED_EDGE_M
+
+
+def test_taxi_stays_off_the_runways():
+    for elapsed in (0, 5, 10, smoke.TAXI_S):
+        pose = smoke.position(elapsed)
+        assert pose["on_ground"] is True
+        assert pose["alt_ft"] == smoke.UUEE_ALT
+        moved = _haversine_m(smoke.STAND_D1_LAT, smoke.STAND_D1_LON, pose["lat"], pose["lon"])
+        assert moved < _PAVED_EDGE_M - _PAVED_MARGIN_M
+        if elapsed > 0:
+            track = _bearing(smoke.STAND_D1_LAT, smoke.STAND_D1_LON, pose["lat"], pose["lon"])
+            assert abs((track - smoke.UUEE_HDG + 180) % 360 - 180) < 2
+        for name, lat1, lon1, lat2, lon2, width in _RUNWAYS:
+            clearance = _cross_track_m(pose["lat"], pose["lon"], lat1, lon1, lat2, lon2)
+            assert clearance > width / 2 + 100, name
+
+
+def test_old_start_sat_between_06c_and_06r():
+    distances = {}
+    for name, lat1, lon1, lat2, lon2, width in _RUNWAYS:
+        distances[name] = _cross_track_m(*_OLD_MIDFIELD, lat1, lon1, lat2, lon2) - width / 2
+    assert abs(distances["06C/24C"] - distances["06R/24L"]) < 5
+    assert 100 < distances["06C/24C"] < 130
+    assert distances["06L/24R"] > 2000
 
 
 def test_taxi_follows_heading_at_ground_speed():

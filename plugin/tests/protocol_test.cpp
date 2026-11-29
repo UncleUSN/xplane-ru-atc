@@ -746,24 +746,25 @@ void TestGroundSpawnStays() {
     const auto t0 = std::chrono::steady_clock::now();
     session.NoteSchemaRx(kSession, t0);
     session.Ingest(Hello(1), 100, ruatc::TcasState::Owned);
-    ruatc::Command spawn = SpawnCmd("sbi213", 55.964521, 37.393542, 630, 263);
+    ruatc::Command spawn = SpawnCmd("sbi213", 55.96479444444445, 37.397525, 628, 263);
     spawn.on_ground = true;
     spawn.gear = 1;
-    spawn.gs_kt = 0;
+    spawn.gs_kt = 180;
+    spawn.vs_fpm = 24000;
     spawn.t_s = 100;
     Expect(!session.Ingest(One("spawn", 2, spawn), 100, ruatc::TcasState::Owned).send_error,
            "ground spawn");
     ruatc::RenderPose pose;
     Expect(session.SamplePose("sbi213", 100, false, pose), "sample spawn");
-    Expect(std::abs(pose.lat - 55.964521) < 1e-9, "spawn lat");
-    Expect(std::abs(pose.lon - 37.393542) < 1e-9, "spawn lon");
-    Expect(std::abs(pose.alt_ft - 630) < 1e-9, "spawn alt");
+    Expect(std::abs(pose.lat - 55.96479444444445) < 1e-9, "spawn lat");
+    Expect(std::abs(pose.lon - 37.397525) < 1e-9, "spawn lon");
+    Expect(std::abs(pose.alt_ft - 628) < 1e-9, "spawn alt");
     Expect(std::abs(pose.heading - 263) < 1e-9, "spawn heading");
     Expect(pose.on_ground, "spawn on ground");
     Expect(session.SamplePose("sbi213", 102, false, pose), "hold past 0.5s");
-    Expect(std::abs(pose.lat - 55.964521) < 1e-9 && std::abs(pose.lon - 37.393542) < 1e-9,
+    Expect(std::abs(pose.lat - 55.96479444444445) < 1e-9 && std::abs(pose.lon - 37.397525) < 1e-9,
            "hold keeps the point");
-    Expect(std::abs(pose.alt_ft - 630) < 1e-9, "hold does not climb");
+    Expect(std::abs(pose.alt_ft - 628) < 1e-9, "hold does not climb");
     Expect(pose.on_ground, "hold stays on ground");
 
     ruatc::Command update = spawn;
@@ -783,6 +784,64 @@ void TestGroundSpawnStays() {
     Expect(!pose.on_ground, "update leaves the ground");
 }
 
+void TestSpeedsDoNotClimb() {
+    // 24 000 фут/мин — это 400 фут/с, как в старом скрипте. Позу везут только
+    // координаты. Шаг +25 футов за 1 с — это 1500 фут/мин, и высота делится тем
+    // же alpha, что широта. Футы в метры здесь не переводятся: SetLocation
+    // принимает футы и переводит их уже XPMP2.
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    session.NoteSchemaRx(kSession, t0);
+    session.Ingest(Hello(1), 0, ruatc::TcasState::Owned);
+    const double lat = 55.96479444444445;
+    const double lon = 37.397525;
+    ruatc::Command spawn = SpawnCmd("sbi213", lat, lon, 628, 263);
+    spawn.on_ground = true;
+    spawn.gear = 1;
+    spawn.gs_kt = 180;
+    spawn.vs_fpm = 24000;
+    spawn.t_s = 1000;
+    Expect(!session.Ingest(One("spawn", 2, spawn), 1000, ruatc::TcasState::Owned).send_error,
+           "spawn feet");
+    ruatc::RenderPose pose;
+    Expect(session.SamplePose("sbi213", 1000, false, pose), "sample spawn");
+    Expect(std::abs(pose.alt_ft - 628) < 1e-9, "altitude stays in feet");
+    Expect(std::abs(pose.alt_ft - 628 * 0.3048) > 1, "altitude is not stored as meters");
+    Expect(session.SamplePose("sbi213", 1002, false, pose), "hold with rocket vs");
+    Expect(std::abs(pose.alt_ft - 628) < 1e-6, "vs does not climb");
+    Expect(std::abs(pose.lat - lat) < 1e-12 && std::abs(pose.lon - lon) < 1e-12, "gs does not move");
+    Expect(pose.on_ground, "still on ground");
+
+    ruatc::Command speeds;
+    speeds.kind = ruatc::Command::Kind::Update;
+    speeds.id = "sbi213";
+    speeds.gs_kt = 180;
+    speeds.vs_fpm = 24000;
+    speeds.t_s = 1004;
+    Expect(!session.Ingest(One("update", 3, speeds), 1004, ruatc::TcasState::Owned).send_error,
+           "speed only");
+    Expect(session.SamplePose("sbi213", 1002, false, pose), "between speed stamps");
+    Expect(std::abs(pose.alt_ft - 628) < 1e-6 && std::abs(pose.lat - lat) < 1e-12,
+           "lerp of a still pose stays");
+
+    ruatc::Command move = SpawnCmd("sbi213", lat + 0.01, lon + 0.01, 653, 270);
+    move.kind = ruatc::Command::Kind::Update;
+    move.on_ground = false;
+    move.gs_kt = 180;
+    move.vs_fpm = 24000;
+    move.t_s = 1005;
+    Expect(!session.Ingest(One("update", 4, move), 1005, ruatc::TcasState::Owned).send_error,
+           "formed step");
+    Expect(session.SamplePose("sbi213", 1004.5, false, pose), "shared alpha");
+    Expect(std::abs(pose.alt_ft - 640.5) < 1e-6, "25 ft in 1 s is halved");
+    Expect(std::abs(pose.lat - (lat + 0.005)) < 1e-9, "latitude uses the same alpha");
+    Expect(std::abs(pose.lon - (lon + 0.005)) < 1e-9, "longitude uses the same alpha");
+    Expect(session.SamplePose("sbi213", 1006, false, pose), "hold after the step");
+    Expect(std::abs(pose.alt_ft - 653) < 1e-6, "hold adds no extra vs");
+    Expect(std::abs(pose.lat - (lat + 0.01)) < 1e-12, "hold adds no extra gs");
+    Expect(!pose.on_ground, "airborne flag follows the update");
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +853,7 @@ int main() {
         TestApplyRules();
         TestTimeoutAndPose();
         TestGroundSpawnStays();
+        TestSpeedsDoNotClimb();
         TestLimits();
         TestEmitAndPort();
         TestUdp();
