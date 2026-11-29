@@ -65,6 +65,15 @@ endif()
 set(INCLUDE_FMOD_SOUND 0)
 add_subdirectory(lib/XPMP2)
 
+add_library(ru-atc-ini STATIC src/ini_config.cpp)
+target_include_directories(ru-atc-ini PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(ru-atc-ini PUBLIC cxx_std_17)
+if(MSVC)
+  target_compile_options(ru-atc-ini PRIVATE /W4 /utf-8 /EHsc)
+else()
+  target_compile_options(ru-atc-ini PRIVATE -Wall -Wextra -fvisibility=hidden)
+endif()
+
 add_library(ru-atc-traffic MODULE src/plugin.cpp)
 
 target_include_directories(ru-atc-traffic PRIVATE ${XPlaneSDK_INCLUDE_DIRS})
@@ -91,7 +100,7 @@ else()
   target_compile_options(ru-atc-traffic PRIVATE -Wall -Wextra -fvisibility=hidden)
 endif()
 
-target_link_libraries(ru-atc-traffic PRIVATE XPMP2)
+target_link_libraries(ru-atc-traffic PRIVATE ru-atc-ini XPMP2)
 
 if(WIN32)
   target_link_libraries(ru-atc-traffic PRIVATE XPlaneSDK::XPLM ws2_32 iphlpapi)
@@ -143,6 +152,27 @@ add_custom_command(TARGET ru-atc-traffic POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_CURRENT_SOURCE_DIR}/ru-atc-traffic.ini"
           "${RU_ATC_PACKAGE}/ru-atc-traffic.ini"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_ATC_PACKAGE}/licenses"
+  COMMAND ${CMAKE_COMMAND} -E copy
+          "${CMAKE_CURRENT_SOURCE_DIR}/lib/XPMP2/LICENSE"
+          "${RU_ATC_PACKAGE}/licenses/XPMP2-MIT.txt"
+  COMMAND ${CMAKE_COMMAND} -E copy
+          "${CMAKE_CURRENT_SOURCE_DIR}/lib/SDK/license.txt"
+          "${RU_ATC_PACKAGE}/licenses/X-Plane-SDK-license.txt"
   COMMENT "Собрать папку плагина для Resources/plugins"
   VERBATIM
 )
+
+add_executable(ru-atc-ini-test tests/ini_config_test.cpp)
+target_link_libraries(ru-atc-ini-test PRIVATE ru-atc-ini)
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/ru-atc-traffic.ini" RU_ATC_INI_SAMPLE_PATH)
+target_compile_definitions(ru-atc-ini-test PRIVATE
+  "RU_ATC_INI_SAMPLE=\"${RU_ATC_INI_SAMPLE_PATH}\"")
+if(MSVC)
+  target_compile_options(ru-atc-ini-test PRIVATE /W4 /utf-8 /EHsc)
+else()
+  target_compile_options(ru-atc-ini-test PRIVATE -Wall -Wextra)
+endif()
+
+enable_testing()
+add_test(NAME ini_config COMMAND ru-atc-ini-test)

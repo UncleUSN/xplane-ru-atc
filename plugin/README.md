@@ -34,7 +34,13 @@ cmake --build build --config Release
 
 На Visual Studio без `-A` платформа по умолчанию — Win32, её X-Plane 12 не загрузит. `CMakeLists.txt` в этом случае сам просит x64; если генератор уже был сконфигурирован как Win32, конфигурация остановится и попросит команду выше.
 
-GitHub Actions собирает этот же проект на push и pull request, если изменились `plugin/`, `.gitmodules` или сам workflow. Артефакт — папка `ru-atc-traffic` с `.xpl`, `Resources` и ini. Рядом собирается Linux (`lin_x64`), macOS в CI нет.
+Проверка разбора ini, без симулятора:
+
+```bash
+ctest --test-dir build --output-on-failure -C Release
+```
+
+GitHub Actions собирает этот же проект на push и pull request, если изменились `plugin/`, `.gitmodules` или сам workflow, и гоняет этот тест. Артефакт — папка `ru-atc-traffic` с `.xpl`, `Resources`, ini и текстами лицензий. Рядом собирается Linux (`lin_x64`), macOS в CI нет.
 
 Результат:
 
@@ -52,6 +58,7 @@ X-Plane 12/Resources/plugins/ru-atc-traffic/
   win_x64/ru-atc-traffic.xpl
   Resources/          Doc8643.txt, MapIcons.png, related.txt и остальные файлы XPMP2
   ru-atc-traffic.ini
+  licenses/           XPMP2-MIT.txt и X-Plane-SDK-license.txt
 ```
 
 Имя `win_x64/ru-atc-traffic.xpl` — раскладка, которую X-Plane 12 грузит у плагинов на XPMP2. В Plugin Admin плагин называется `RU ATC Traffic`, подпись `ru.atc.traffic`. В `Log.txt` при успехе есть строки `RU ATC Traffic:`.
@@ -60,4 +67,6 @@ X-Plane 12/Resources/plugins/ru-atc-traffic/
 
 ## CSL
 
-В `ru-atc-traffic.ini` один ключ, `csl_path`. Пустое значение — нормально для каркаса: в лог пишется, что путь не задан. Если путь указан, плагин передаёт его в `XPMPLoadCSLPackage`. Ошибку чтения CSL плагин пишет в лог и всё равно остаётся включённым. Поиск уже установленных пакетов сюда не входит.
+В `ru-atc-traffic.ini` один ключ, `csl_path`. Пустое значение — нормально для каркаса: в лог пишется, что путь не задан. Если ключ записан несколько раз, берётся последняя строка. Файл — UTF-8; метка BOM в начале, как у Блокнота, не мешает. Пробелы в пути допустимы, кавычки вокруг значения снимаются. Если путь указан, плагин передаёт его в `XPMPLoadCSLPackage`. Ошибку чтения CSL плагин пишет в лог и всё равно остаётся включённым. Поиск уже установленных пакетов сюда не входит.
+
+Путь с не-ASCII (кириллица в каталоге X-Plane или в `csl_path`) на Windows упирается в XPMP2 3.7.0: библиотека проверяет файлы через `stat` и `ifstream` от узкой строки, а X-Plane отдаёт UTF-8. Каталог из одних латинских букв и пробелов, например `C:\X-Plane 12\...`, этому не мешает.
