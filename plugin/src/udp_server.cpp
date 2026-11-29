@@ -162,6 +162,12 @@ bool UdpServer::EnsureBound() {
 #if defined(_WIN32)
     setsockopt(opened, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
     setsockopt(opened, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
+    // ICMP «порт закрыт» иначе приходит как WSAECONNRESET (10054) и забивает recvfrom.
+    // SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12).
+    DWORD connreset_bytes = 0;
+    BOOL report_connreset = FALSE;
+    WSAIoctl(opened, 0x9800000Cu, &report_connreset, sizeof(report_connreset), nullptr, 0,
+             &connreset_bytes, nullptr, nullptr);
 #else
     setsockopt(opened, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer));
     setsockopt(opened, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
@@ -200,7 +206,7 @@ bool UdpServer::EnsureBound() {
     return true;
 }
 
-void UdpServer::ReceiveOne() {
+bool UdpServer::ReceiveOne() {
     std::vector<std::uint8_t> buffer(static_cast<std::size_t>(kRecvBufferBytes));
     sockaddr_in from{};
 #if defined(_WIN32)
@@ -208,10 +214,17 @@ void UdpServer::ReceiveOne() {
     const int got = recvfrom(AsSocket(sock_), reinterpret_cast<char*>(buffer.data()),
                              static_cast<int>(buffer.size()), 0, reinterpret_cast<sockaddr*>(&from),
                              &from_len);
-    if (got == SOCKET_ERROR && WSAGetLastError() != WSAEMSGSIZE) {
-        return;
+    if (got == SOCKET_ERROR) {
+        const int error = WSAGetLastError();
+        // WSAEMSGSIZE: ядро обрезало кадр, ниже он уйдёт как too_large.
+        // WSAECONNRESET (10054) — ICMP на sendto. Сокет не закрываем.
+        if (error != WSAEMSGSIZE) {
+            if (error == WSAENOTSOCK || error == WSAEBADF) {
+                CloseSocket();
+            }
+            return false;
+        }
     }
-    // WSAEMSGSIZE: ядро обрезало кадр до буфера, это всё равно too_large.
     const std::size_t size =
         got == SOCKET_ERROR ? buffer.size() : static_cast<std::size_t>(got);
 #else
@@ -219,7 +232,11 @@ void UdpServer::ReceiveOne() {
     const ssize_t got = recvfrom(AsSocket(sock_), buffer.data(), buffer.size(), 0,
                                  reinterpret_cast<sockaddr*>(&from), &from_len);
     if (got < 0) {
-        return;
+        // ECONNREFUSED — ICMP на наш sendto. Следующий кадр всё равно надо читать.
+        if (errno == EBADF || errno == ENOTSOCK) {
+            CloseSocket();
+        }
+        return false;
     }
     const std::size_t size = static_cast<std::size_t>(got);
 #endif
@@ -249,18 +266,19 @@ void UdpServer::ReceiveOne() {
             fault.peer = dropped->peer;
             queue_.PushFault(std::move(fault));
         }
-        return;
+        return true;
     }
     QueuedFault fault;
     fault.outcome = std::move(parsed);
     fault.received = received;
     fault.peer = peer;
     queue_.PushFault(std::move(fault));
+    return true;
 }
 
 void UdpServer::Run() {
-    try {
-        while (!stop_) {
+    while (!stop_) {
+        try {
             if (!EnsureBound()) {
                 for (int i = 0; i < 10 && !stop_; ++i) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -270,6 +288,9 @@ void UdpServer::Run() {
             fd_set read_set;
             FD_ZERO(&read_set);
             const Socket sock = AsSocket(sock_);
+            if (sock == kInvalid) {
+                continue;
+            }
             FD_SET(sock, &read_set);
             timeval wait{};
             wait.tv_sec = 0;
@@ -277,22 +298,27 @@ void UdpServer::Run() {
 #if defined(_WIN32)
             const int ready = select(0, &read_set, nullptr, nullptr, &wait);
 #else
-            const int ready = select(sock + 1, &read_set, nullptr, nullptr, &wait);
+            const int ready = select(static_cast<int>(sock) + 1, &read_set, nullptr, nullptr, &wait);
 #endif
             if (ready > 0 && !stop_) {
                 try {
-                    ReceiveOne();
+                    if (!ReceiveOne()) {
+                        // Ошибка сокета не должна крутить ядро: 10054 может сыпаться пачкой.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
                 } catch (const std::exception&) {
                     queue_.PushLog("кадр отброшен: исключение при разборе");
                 } catch (...) {
                     queue_.PushLog("кадр отброшен: исключение при разборе");
                 }
             }
+        } catch (const std::exception&) {
+            queue_.PushLog("поток сокета поймал исключение и продолжает");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } catch (...) {
+            queue_.PushLog("поток сокета поймал исключение и продолжает");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-    } catch (const std::exception&) {
-        queue_.PushLog("поток сокета остановился из-за исключения");
-    } catch (...) {
-        queue_.PushLog("поток сокета остановился из-за исключения");
     }
 }
 

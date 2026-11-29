@@ -35,7 +35,8 @@ private:
     void Run();
     bool EnsureBound();
     void CloseSocket();
-    void ReceiveOne();
+    // false — recvfrom вернул ошибку. Цикл при этом жив.
+    bool ReceiveOne();
 
     int port_ = 0;
     std::atomic<int> bound_port_{0};
