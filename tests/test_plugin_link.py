@@ -845,6 +845,155 @@ def test_app_stop_closes_plugin_thread_and_port(cfg, constants):
         sock.close()
 
 
+def test_periodic_status_holds_the_link(link_pair, constants):
+    link, fake, clock = link_pair
+    handshake(link, fake)
+    session = link.session
+    period = 1.0 / constants["status_hz"]
+    for step in range(4):
+        clock.advance(period)
+        link.poll()
+        fake.poll()
+        link.poll()
+        assert link.up, step
+        assert fake.session == session
+        assert fake.tcas == "owned"
+    assert link.session == session
+    assert link.tcas == "owned"
+    assert link.plugin_session == fake.plugin_session
+
+
+def test_tcas_loss_keeps_session_and_respawns_at_1hz(link_pair, constants):
+    link, fake, clock = link_pair
+    handshake(link, fake)
+    link.spawn(plane())
+    pump_until(link, fake, lambda: "sbi213" in fake.aircraft)
+    session = link.session
+    plugin_session = fake.plugin_session
+    fake.set_tcas("busy", "LiveTraffic")
+    link.poll()
+    assert link.up
+    assert link.tcas == "busy"
+    assert link.session == session
+    assert link.plugin_session == plugin_session
+    assert fake.session == session
+    assert "sbi213" not in fake.aircraft
+    assert "sbi213" in link.desired_ids
+    fake.poll()
+    link.poll()
+    assert fake.tcas == "busy"
+    assert "sbi213" not in fake.aircraft
+    clock.advance(1.0 / constants["hello_hz"])
+    fake.poll()
+    assert fake.tcas == "owned"
+    assert fake.aircraft == {}
+    link.poll()
+    fake.poll()
+    assert link.up
+    assert link.session == session
+    assert "sbi213" in fake.aircraft
+
+
+def test_pending_is_not_acquired_again(constants):
+    clock = ManualClock()
+    fake = FakePlugin(clock=clock, tcas_on_hello="pending", timeout_s=constants["heartbeat_timeout_s"])
+    fake.start()
+    link = PluginLink(
+        plugin_port=fake.port,
+        listen_port=0,
+        clock=clock,
+        hello_interval_s=1.0,
+        heartbeat_interval_s=1.0,
+        timeout_s=constants["heartbeat_timeout_s"],
+    )
+    link.start(background=False)
+    try:
+        for _ in range(6):
+            link.poll()
+            fake.poll()
+            if link.up:
+                break
+        assert link.tcas == "pending"
+        for _ in range(3):
+            clock.advance(1.0)
+            link.poll()
+            fake.poll()
+            link.poll()
+            assert fake.tcas == "pending"
+            assert link.tcas == "pending"
+            assert fake.session == link.session
+        assert fake.aircraft == {}
+    finally:
+        link.close()
+        fake.close()
+
+
+def test_unknown_field_is_kept(constants):
+    clock = ManualClock()
+    fake = FakePlugin(clock=clock)
+    fake.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((constants["host"], 0))
+    try:
+        session = "a1b2c3d4e5f60718"
+        sock.sendto(encode_datagram({
+            "v": constants["protocol"],
+            "op": "hello",
+            "seq": 1,
+            "session": session,
+            "app": constants["app_name"],
+        }), (constants["host"], fake.port))
+        fake.poll()
+        spawn = {
+            "v": constants["protocol"],
+            "op": "spawn",
+            "seq": 2,
+            "session": session,
+            "future_field": True,
+            "lights": {"nav": True, "logo": True},
+            **plane(),
+        }
+        sock.sendto(encode_datagram(spawn), (constants["host"], fake.port))
+        fake.poll()
+        assert "sbi213" in fake.aircraft
+        assert fake.rejects == []
+        assert not [message for message in fake.outbox if message.get("op") == "error"]
+    finally:
+        sock.close()
+        fake.close()
+
+
+def test_livery_at_limit_is_applied_and_longer_is_rejected(link_pair, constants):
+    link, fake, _clock = link_pair
+    handshake(link, fake)
+    ok = "L" * constants["livery_max_len"]
+    link.spawn(plane(livery=ok))
+    pump_until(link, fake, lambda: fake.aircraft.get("sbi213", {}).get("livery") == ok)
+    bad = {
+        "v": constants["protocol"],
+        "op": "spawn",
+        "seq": fake.rx_last + 1,
+        "session": link.session,
+        "livery": "L" * (constants["livery_max_len"] + 1),
+        **{key: value for key, value in plane().items()},
+    }
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((constants["host"], 0))
+    sock.setblocking(False)
+    try:
+        sock.sendto(encode_datagram(bad), (constants["host"], fake.port))
+        fake.poll()
+        assert fake.aircraft["sbi213"]["livery"] == ok
+        payload, _addr = sock.recvfrom(constants["recv_buffer_bytes"])
+        message = json.loads(payload.decode("utf-8"))
+        assert message["op"] == "error"
+        assert message["code"] == "schema"
+        with pytest.raises(BlockingIOError):
+            sock.recvfrom(constants["recv_buffer_bytes"])
+    finally:
+        sock.close()
+
+
 def test_client_rejects_livery_and_aircraft_over_the_limit(constants):
     link = PluginLink(plugin_port=9, listen_port=0)
     try:
@@ -893,6 +1042,98 @@ def test_sixty_fourth_aircraft_is_too_many(link_pair, constants):
         assert message["detail"] == "overflow"
         with pytest.raises(BlockingIOError):
             sock.recvfrom(constants["recv_buffer_bytes"])
+    finally:
+        sock.close()
+
+
+def test_distinct_errors_share_the_log_budget(constants):
+    clock = ManualClock()
+    fake = FakePlugin(clock=clock)
+    fake.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((constants["host"], 0))
+    sock.setblocking(False)
+    try:
+        session = "a1b2c3d4e5f60718"
+        sock.sendto(encode_datagram({
+            "v": constants["protocol"], "op": "hello", "seq": 1, "session": session,
+            "app": constants["app_name"],
+        }), (constants["host"], fake.port))
+        fake.poll()
+        cap = constants["log_lines_per_s"]
+        for index in range(cap + 1):
+            good = [dict(plane(f"g{index}{slot}", callsign=f"G{slot}"), op="spawn") for slot in range(index)]
+            bad = dict(plane(f"b{index:02d}", callsign="BAD", lat=999), op="spawn")
+            packet = {
+                "v": constants["protocol"],
+                "op": "batch",
+                "seq": 2,
+                "session": session,
+                "msgs": good + [bad],
+            }
+            sock.sendto(encode_datagram(packet), (constants["host"], fake.port))
+        fake.poll()
+        assert len(fake.log_lines) == cap
+        assert all(line.startswith("RU ATC Traffic:") for line in fake.log_lines)
+        got = []
+        while True:
+            try:
+                payload, _addr = sock.recvfrom(constants["recv_buffer_bytes"])
+            except BlockingIOError:
+                break
+            message = json.loads(payload.decode("utf-8"))
+            if message.get("op") == "error":
+                got.append(message)
+        assert len(got) == constants["error_datagrams_per_s"]
+        assert fake.aircraft == {}
+    finally:
+        sock.close()
+        fake.close()
+
+
+def test_error_datagrams_and_log_are_rate_limited(link_pair, constants):
+    link, fake, clock = link_pair
+    handshake(link, fake)
+    bad = {
+        "v": constants["protocol"],
+        "op": "batch",
+        "seq": fake.rx_last + 1,
+        "session": link.session,
+        "msgs": [
+            dict(plane("good01", callsign="GOOD01"), op="spawn"),
+            dict(plane("bad01", callsign="BAD01", lat=999), op="spawn"),
+        ],
+    }
+    raw = encode_datagram(bad)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((constants["host"], 0))
+    sock.setblocking(False)
+    try:
+        for _ in range(constants["error_datagrams_per_s"] + 1):
+            sock.sendto(raw, (constants["host"], fake.port))
+        fake.poll()
+        got = []
+        while True:
+            try:
+                payload, _addr = sock.recvfrom(constants["recv_buffer_bytes"])
+            except BlockingIOError:
+                break
+            got.append(json.loads(payload.decode("utf-8")))
+        assert len(got) == constants["error_datagrams_per_s"]
+        assert {message["code"] for message in got} == {"schema"}
+        assert len(fake.log_lines) == 1
+        assert fake.log_lines[0].startswith("RU ATC Traffic:")
+        clock.advance(1.0)
+        fake.poll()
+        link.poll()
+        assert link.status is not None
+        assert len(link.status["errors"]) == constants["error_datagrams_per_s"] + 1
+        assert {item["code"] for item in link.status["errors"]} == {"schema"}
+        sock.sendto(raw, (constants["host"], fake.port))
+        fake.poll()
+        assert len(fake.log_lines) == 2
+        assert f"ещё {constants['error_datagrams_per_s']}" in fake.log_lines[-1]
+        assert fake.log_lines[-1].startswith("RU ATC Traffic:")
     finally:
         sock.close()
 

@@ -3,11 +3,12 @@
 Каждая входящая датаграмма проверяется JSON Schema целиком. Негодный
 элемент ``batch`` (и любая другая ошибка схемы или исполнения) бракует
 всю датаграмму: в живые борта не пишется ничего, в ответ уходит один ``error``.
+Таких датаграмм и строк журнала — не чаще, чем в договоре. Пока сессия жива,
+``status`` уходит раз в секунду. Потеря TCAS снимает борта и не рвёт сессию.
 """
 from __future__ import annotations
 
 import copy
-import logging
 import socket
 import time
 
@@ -15,6 +16,7 @@ from jsonschema import Draft202012Validator
 
 from ru_atc.traffic.plugin_link import (
     SeqWindow,
+    configure_udp_socket,
     encode_datagram,
     inspect_payload,
     is_number,
@@ -22,10 +24,10 @@ from ru_atc.traffic.plugin_link import (
     load_constants,
     load_schema,
     new_session,
+    receive_datagrams,
+    send_datagram,
     valid_seq,
 )
-
-log = logging.getLogger(__name__)
 
 _VALIDATOR: Draft202012Validator | None = None
 
@@ -114,19 +116,25 @@ class FakePlugin:
         self.drop_hello_acks = 0
         self.hold_tx = False
         self.log_lines: list[str] = []
+        self._log_marks: list[float] = []
+        self._log_same: dict[tuple, float] = {}
+        self._log_skipped: dict[tuple, int] = {}
+        self._err_marks: list[float] = []
+        self._last_status_at: float | None = None
+        self._last_acquire: float | None = None
+        # Чем кончится следующий повторный захват TCAS, пока слоты busy.
+        self.acquire_result = "owned"
 
     def start(self) -> None:
         if self._sock is not None:
             return
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        buf = int(self.c["recv_buffer_bytes"])
-        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, option, buf)
-            except OSError:
-                log.warning("буфер фейкового плагина не выставлен")
-        sock.bind((self.c["host"], self.listen_port))
-        sock.setblocking(False)
+        try:
+            configure_udp_socket(sock, self.c["recv_buffer_bytes"])
+            sock.bind((self.c["host"], self.listen_port))
+        except OSError:
+            sock.close()
+            raise
         self._sock = sock
         self.port = sock.getsockname()[1]
         self.listen_port = self.port
@@ -153,12 +161,21 @@ class FakePlugin:
             return
         self._recv_all()
         self._check_silence()
+        self._retry_tcas()
+        self._periodic_status()
 
     def set_tcas(self, tcas: str, owner: str = "") -> None:
         if tcas not in self.c["tcas_values"]:
             raise ValueError(tcas)
+        lost = self.tcas == "owned" and tcas != "owned"
         self.tcas = tcas
-        self.tcas_owner = (owner or "LiveTraffic") if tcas == "busy" else ""
+        if tcas == "busy":
+            self.tcas_owner = owner or self.tcas_owner or "LiveTraffic"
+            self._last_acquire = self.clock()
+        else:
+            self.tcas_owner = ""
+        if lost:
+            self.aircraft.clear()
         if self.session and self.peer:
             self._send(self._status_message(self.session))
 
@@ -176,18 +193,17 @@ class FakePlugin:
         self.last_rx = None
         self._error_items.clear()
         self.peer = None
+        self._last_status_at = None
+        self._last_acquire = None
+        self._log_marks.clear()
+        self._log_same.clear()
+        self._log_skipped.clear()
+        self._err_marks.clear()
+        self.acquire_result = "owned"
 
     def _recv_all(self) -> None:
         assert self._sock is not None
-        while True:
-            try:
-                payload, addr = self._sock.recvfrom(self.c["recv_buffer_bytes"])
-            except BlockingIOError:
-                return
-            except OSError as exc:
-                if getattr(exc, "errno", None) in (socket.EAGAIN, socket.EWOULDBLOCK):
-                    return
-                raise
+        for payload, addr in receive_datagrams(self._sock, self.c["recv_buffer_bytes"]):
             self._on_datagram(payload, addr)
 
     def _on_datagram(self, payload: bytes, addr) -> None:
@@ -205,7 +221,7 @@ class FakePlugin:
             if is_session(session):
                 self._fail(message, addr, "version", "нужна версия 1")
             else:
-                self.log_lines.append("version")
+                self._log_limited("version", "version", None)
             return
         op = message.get("op")
         if isinstance(op, str) and op not in self.c["brain_to_plugin"]:
@@ -225,7 +241,7 @@ class FakePlugin:
 
     def _reply_framing(self, code: str, message: dict | None, addr) -> None:
         if not message or not is_session(message.get("session")):
-            self.log_lines.append(code)
+            self._log_limited(code, code, None)
             return
         self._fail(message, addr, code, code)
 
@@ -257,6 +273,7 @@ class FakePlugin:
             self.tcas = self.tcas_on_hello
             if self.tcas == "busy":
                 self.tcas_owner = self.tcas_owner or "LiveTraffic"
+                self._last_acquire = self.clock()
             else:
                 self.tcas_owner = ""
 
@@ -350,6 +367,33 @@ class FakePlugin:
             return
         self._shutdown("timeout")
 
+    def _retry_tcas(self) -> None:
+        """Потерянные слоты: сессия жива, повторный захват не чаще раза в секунду.
+
+        Поверх ``pending`` и ``owned`` захват не вызывается.
+        """
+        if self.session is None or self._silenced or self.tcas != "busy":
+            return
+        interval = 1.0 / float(self.c["hello_hz"] or 1)
+        if self._last_acquire is not None and self.clock() - self._last_acquire < interval:
+            return
+        self._last_acquire = self.clock()
+        result = self.acquire_result if self.acquire_result in ("owned", "pending", "busy") else "busy"
+        if result == "busy":
+            return
+        self.tcas = result
+        self.tcas_owner = ""
+        if self.peer:
+            self._send(self._status_message(self.session))
+
+    def _periodic_status(self) -> None:
+        if self.session is None or self.peer is None or self._silenced:
+            return
+        interval = 1.0 / float(self.c["status_hz"] or 1)
+        if self._last_status_at is not None and self.clock() - self._last_status_at < interval:
+            return
+        self._send(self._status_message(self.session))
+
     def _touch(self) -> None:
         self.last_rx = self.clock()
 
@@ -404,10 +448,10 @@ class FakePlugin:
 
     def _fail(self, message: dict, addr, code: str, detail: str, index: int | None = None) -> None:
         session = message.get("session") if isinstance(message, dict) else None
-        if not is_session(session):
-            self.log_lines.append(code)
-            return
         text = (detail or code)[: self.c["detail_max_len"]] or code
+        self._log_limited(code, text, index)
+        if not is_session(session):
+            return
         item = {"code": code, "detail": text}
         ref = valid_seq(message.get("seq"), self.c) if isinstance(message, dict) else None
         if ref is not None:
@@ -415,6 +459,8 @@ class FakePlugin:
         if index is not None:
             item["index"] = index
         self._remember(item)
+        if not self._error_budget():
+            return
         body = {
             "v": self.c["protocol"],
             "op": "error",
@@ -425,6 +471,38 @@ class FakePlugin:
         }
         self._send(body, addr)
 
+    def _error_budget(self) -> bool:
+        now = self.clock()
+        self._err_marks = [stamp for stamp in self._err_marks if now - stamp < 1.0]
+        if len(self._err_marks) >= int(self.c["error_datagrams_per_s"]):
+            return False
+        self._err_marks.append(now)
+        return True
+
+    def _log_limited(self, code: str, detail: str, index: int | None) -> None:
+        """Не больше ``log_lines_per_s`` строк и одной строки на одну и ту же ошибку."""
+        now = self.clock()
+        key = (code, index if index is not None else detail)
+        self._log_marks = [stamp for stamp in self._log_marks if now - stamp < 1.0]
+        seen = self._log_same.get(key)
+        if seen is not None and now - seen < 1.0:
+            self._log_skipped[key] = self._log_skipped.get(key, 0) + 1
+            return
+        if len(self._log_marks) >= int(self.c["log_lines_per_s"]):
+            self._log_skipped[key] = self._log_skipped.get(key, 0) + 1
+            return
+        skipped = self._log_skipped.pop(key, 0)
+        self._log_same[key] = now
+        self._log_marks.append(now)
+        line = f"RU ATC Traffic: {code}"
+        if index is not None:
+            line += f" [{index}]"
+        if detail and detail != code:
+            line += f" {detail}"
+        if skipped:
+            line += f" (ещё {skipped} за секунду)"
+        self.log_lines.append(line)
+
     def _send(self, message: dict, addr=None) -> None:
         errors = list(validator().iter_errors(message))
         if errors:
@@ -434,13 +512,15 @@ class FakePlugin:
             self.drop_hello_acks -= 1
             self.dropped_acks += 1
             return
+        if message.get("op") == "status":
+            self._last_status_at = self.clock()
         self.outbox.append(message)
         if self.hold_tx or self._sock is None:
             return
         dest = addr or self.peer
         if dest is None:
             return
-        self._sock.sendto(encode_datagram(message), dest)
+        send_datagram(self._sock, encode_datagram(message), dest)
 
 
 def _spawn_record(message: dict, previous: dict | None, constants: dict) -> dict:
