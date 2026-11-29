@@ -4,6 +4,8 @@
 петля. Пока нет ``hello_ack`` с ``v_ok``, команды бортов не уходят. Длинная
 пачка режется на части с одним ``seq``. Тишина дольше таймаута — снова
 ``hello``, свой ``session`` и счётчик ``seq`` не сбрасываются.
+Занятый свой порт не подменяется: bind повторяется раз в секунду.
+ICMP «порт закрыт» на Windows не останавливает приём.
 """
 from __future__ import annotations
 
@@ -13,12 +15,22 @@ import logging
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 log = logging.getLogger(__name__)
+
+# Windows: ICMP port unreachable приходит следующим recvfrom/sendto как 10054.
+_WSAECONNRESET = 10054
+_WSAECONNREFUSED = 10061
+_WSAEWOULDBLOCK = 10035
+# SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12). False — не превращать ICMP в ошибку.
+_SIO_UDP_CONNRESET = 0x9800000C
+# Подряд идущие 10054 не должны крутить recvfrom, пока не зависнет закрытие.
+UDP_RESET_READS = 32
 
 _CONSTANTS: dict | None = None
 _SCHEMA: dict | None = None
@@ -328,6 +340,84 @@ def _as_bool(value, default: bool = False) -> bool:
     return bool(value)
 
 
+def udp_would_block(exc: BaseException) -> bool:
+    if isinstance(exc, BlockingIOError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    errno = getattr(exc, "errno", None)
+    if errno in (socket.EAGAIN, socket.EWOULDBLOCK, getattr(socket, "WSAEWOULDBLOCK", _WSAEWOULDBLOCK)):
+        return True
+    return getattr(exc, "winerror", None) == getattr(socket, "WSAEWOULDBLOCK", _WSAEWOULDBLOCK)
+
+
+def udp_icmp_unreachable(exc: BaseException) -> bool:
+    """Windows поднимает WSAECONNRESET 10054, когда ICMP говорит, что порт закрыт.
+
+    На Linux тот же ICMP для неподключённого UDP обычно молчит, а если сокет
+    всё же сообщил, это ``ConnectionRefusedError`` / ``ConnectionResetError``.
+    """
+    if isinstance(exc, (ConnectionResetError, ConnectionRefusedError)):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    if getattr(exc, "winerror", None) in (_WSAECONNRESET, _WSAECONNREFUSED):
+        return True
+    errno = getattr(exc, "errno", None)
+    return errno in (
+        getattr(socket, "WSAECONNRESET", _WSAECONNRESET),
+        getattr(socket, "WSAECONNREFUSED", _WSAECONNREFUSED),
+        _WSAECONNRESET,
+        _WSAECONNREFUSED,
+    )
+
+
+def configure_udp_socket(sock: socket.socket, recv_buffer: int) -> None:
+    """Буферы не меньше договора. ``SO_REUSEADDR`` не ставим: на Windows он отдаёт порт."""
+    buf = int(recv_buffer)
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, buf)
+        except OSError:
+            log.warning("буфер сокета не выставлен")
+    if sys.platform == "win32":
+        try:
+            sock.ioctl(_SIO_UDP_CONNRESET, False)
+        except OSError:
+            log.debug("не удалось выключить SIO_UDP_CONNRESET", exc_info=True)
+    sock.setblocking(False)
+
+
+def send_datagram(sock: socket.socket, payload: bytes, addr) -> bool:
+    """False — кадр не ушёл из-за ICMP или переполненного буфера. Сокет жив."""
+    try:
+        sock.sendto(payload, addr)
+    except OSError as exc:
+        if udp_icmp_unreachable(exc) or udp_would_block(exc):
+            return False
+        raise
+    return True
+
+
+def receive_datagrams(sock: socket.socket, bufsize: int) -> Iterator[tuple[bytes, tuple]]:
+    """Читает, пока сокет пуст. 10054 пропускается: это не данные и не конец приёма."""
+    resets = 0
+    while True:
+        try:
+            item = sock.recvfrom(bufsize)
+        except OSError as exc:
+            if udp_would_block(exc):
+                return
+            if udp_icmp_unreachable(exc):
+                resets += 1
+                if resets >= UDP_RESET_READS:
+                    return
+                continue
+            raise
+        resets = 0
+        yield item
+
+
 class PluginLink:
     """Сокет программы: слушает свой порт и с него же шлёт плагину.
 
@@ -379,6 +469,9 @@ class PluginLink:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._started = False
+        self._last_bind_at: float | None = None
+        self._bind_interval = 1.0 / float(hz_hello)
         self._up = False
         self._stopping = False
         self._bye_sent = False
@@ -456,33 +549,55 @@ class PluginLink:
         return self._sock
 
     def start(self, *, background: bool = True) -> None:
-        if not self.enabled or self._sock is not None:
+        if not self.enabled or self._started:
             return
         self._host = loopback_host(self._host_arg, self.c)
-        self._bind()
         self._stopping = False
+        self._bye_sent = False
         self._stop.clear()
+        self._started = True
+        try:
+            self._try_bind()
+        except Exception:
+            self._started = False
+            raise
         if background:
             self._thread = threading.Thread(target=self._loop, name="ru-atc-plugin", daemon=True)
             self._thread.start()
+
+    def _try_bind(self) -> bool:
+        """False — порт занят. Номер не меняем, дескриптор не оставляем."""
+        self._last_bind_at = self._clock()
+        try:
+            self._bind()
+        except OSError as exc:
+            log.warning(
+                "порт %s занят (%s), повтор раз в секунду",
+                self.listen_port,
+                getattr(exc, "errno", None) or exc,
+            )
+            return False
+        return True
 
     def _bind(self) -> None:
         if not 0 <= self.listen_port <= 65535:
             raise ValueError("listen_port вне 0..65535")
         if not 1 <= self.plugin_port <= 65535:
             raise ValueError("plugin_port вне 1..65535")
+        requested = self.listen_port
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # SO_REUSEADDR на Windows отдаёт порт второму слушателю. Не ставим.
-        buf = int(self.c["recv_buffer_bytes"])
-        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, option, buf)
-            except OSError:
-                log.warning("буфер сокета плагина не выставлен")
-        sock.bind((self.c["host"], self.listen_port))
-        sock.setblocking(False)
+        try:
+            configure_udp_socket(sock, self.c["recv_buffer_bytes"])
+            sock.bind((self.c["host"], requested))
+            bound = sock.getsockname()[1]
+            if requested == 0:
+                self.listen_port = bound
+            elif bound != requested:
+                raise OSError(f"сокет открылся на порту {bound}")
+        except OSError:
+            sock.close()
+            raise
         self._sock = sock
-        self.listen_port = sock.getsockname()[1]
 
     def _loop(self) -> None:
         pause = min(self._hello_interval, self._heartbeat_interval) / 4
@@ -495,8 +610,15 @@ class PluginLink:
 
     def poll(self) -> None:
         with self._lock:
-            if self._sock is None:
+            if self._stopping:
                 return
+            if self._sock is None:
+                if not self._started:
+                    return
+                if self._last_bind_at is not None and self._clock() - self._last_bind_at < self._bind_interval:
+                    return
+                if not self._try_bind():
+                    return
             self._recv()
             self._check_timeout()
             if self._stopping:
@@ -512,20 +634,33 @@ class PluginLink:
 
     def close(self) -> None:
         self._stopping = True
+        self._started = False
         self._stop.set()
         thread = self._thread
-        self._thread = None
         if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._release_socket()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.0)
-        with self._lock:
-            if self._sock is not None and self._up and not self._bye_sent:
+        if thread is None or not thread.is_alive() or thread is threading.current_thread():
+            self._thread = None
+        elif thread is not None:
+            log.warning("поток канала плагина не завершился")
+
+    def _release_socket(self) -> None:
+        acquired = self._lock.acquire(timeout=1.0)
+        sock = self._sock
+        try:
+            if acquired and sock is not None and self._up and not self._bye_sent:
                 try:
                     self._send_bye()
                 except OSError:
                     log.debug("bye не ушёл", exc_info=True)
-            sock = self._sock
             self._sock = None
             self._up = False
+        finally:
+            if acquired:
+                self._lock.release()
         if sock is not None:
             try:
                 sock.close()
@@ -536,10 +671,21 @@ class PluginLink:
         body = command_body(fields)
         if any(key not in body for key in _SPAWN_REQUIRED):
             raise ValueError("в spawn не хватает полей протокола")
+        self._check_livery(body.get("livery"))
         with self._lock:
+            limit = int(self.c["max_aircraft"])
+            if body["id"] not in self._desired and len(self._desired) >= limit:
+                raise ValueError(f"лимит бортов {limit}")
             self._desired[body["id"]] = copy.deepcopy(body)
             self._oversized = False
             self._enqueue_spawn(body["id"])
+
+    def _check_livery(self, livery) -> None:
+        if livery is None:
+            return
+        limit = int(self.c["livery_max_len"])
+        if not isinstance(livery, str) or not 1 <= len(livery) <= limit:
+            raise ValueError(f"livery: от 1 до {limit} символов")
 
     def update(self, fields: dict) -> None:
         body = command_body(fields)
@@ -627,42 +773,43 @@ class PluginLink:
             self._next_seq = 1
         return seq
 
-    def _send(self, message: dict) -> None:
+    def _send(self, message: dict) -> bool:
+        """False — кадр не ушёл, ``seq`` вызывающий не списывает."""
         if self._sock is None:
-            return
+            return False
         payload = encode_datagram(message)
         if len(payload) > self.max_packet_bytes:
             raise PacketTooLarge(len(payload))
-        self._sock.sendto(payload, (self._host, self.plugin_port))
+        if not send_datagram(self._sock, payload, (self._host, self.plugin_port)):
+            return False
         self._last_tx = self._clock()
+        return True
+
+    def _emit(self, op: str, extra: dict | None = None) -> bool:
+        message = {
+            "v": self.c["protocol"],
+            "op": op,
+            "seq": self._next_seq,
+            "session": self._session,
+        }
+        if extra:
+            message.update(extra)
+        if not self._send(message):
+            return False
+        self._take_seq()
+        return True
 
     def _send_hello(self) -> None:
-        self._send({
-            "v": self.c["protocol"],
-            "op": "hello",
-            "seq": self._take_seq(),
-            "session": self._session,
-            "app": self.c["app_name"],
-        })
-        self._last_hello_at = self._clock()
+        if self._emit("hello", {"app": self.c["app_name"]}):
+            self._last_hello_at = self._clock()
 
     def _send_heartbeat(self) -> None:
-        self._send({
-            "v": self.c["protocol"],
-            "op": "heartbeat",
-            "seq": self._take_seq(),
-            "session": self._session,
-        })
+        self._emit("heartbeat")
 
     def _send_bye(self) -> None:
-        self._send({
-            "v": self.c["protocol"],
-            "op": "bye",
-            "seq": self._take_seq(),
-            "session": self._session,
-        })
-        self._bye_sent = True
-        self._up = False
+        if self._emit("bye"):
+            self._bye_sent = True
+            self._up = False
 
     def _flush(self) -> None:
         if not self._queue:
@@ -688,24 +835,18 @@ class PluginLink:
         if not payloads:
             self._queue.clear()
             return
-        self._take_seq()
+        assert self._sock is not None
+        dest = (self._host, self.plugin_port)
         for payload in payloads:
-            assert self._sock is not None
-            self._sock.sendto(payload, (self._host, self.plugin_port))
+            if not send_datagram(self._sock, payload, dest):
+                return
+        self._take_seq()
         self._last_tx = self._clock()
         self._queue.clear()
 
     def _recv(self) -> None:
         assert self._sock is not None
-        while True:
-            try:
-                payload, _addr = self._sock.recvfrom(self.c["recv_buffer_bytes"])
-            except BlockingIOError:
-                return
-            except OSError as exc:
-                if getattr(exc, "errno", None) in (socket.EAGAIN, socket.EWOULDBLOCK):
-                    return
-                raise
+        for payload, _addr in receive_datagrams(self._sock, self.c["recv_buffer_bytes"]):
             self._on_payload(payload)
 
     def _on_payload(self, payload: bytes) -> None:
@@ -793,6 +934,13 @@ class PluginLink:
             log.info("плагин держит другую сессию, повторяем hello")
             self._up = False
             self._last_hello_at = None
+            return
+        if code == "too_many":
+            detail = message.get("detail")
+            if isinstance(detail, str) and detail in self._desired:
+                log.warning("плагин не принял борт %s: лимит %s", detail, self.c["max_aircraft"])
+                self._desired.pop(detail, None)
+                self._queue = [message for message in self._queue if message.get("id") != detail]
             return
         if code == "unknown_id":
             detail = message.get("detail")

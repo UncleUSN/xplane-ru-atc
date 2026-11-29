@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 
 from ru_atc.config import load_config
 from ru_atc.traffic.plugin_link import (
+    UDP_RESET_READS,
     PacketTooLarge,
     PluginLink,
     SeqWindow,
@@ -598,3 +599,310 @@ def test_protocol_numbers_are_not_copied_into_python():
         text = (ROOT / relative).read_text(encoding="utf-8")
         for token in banned:
             assert token not in text, (relative, token)
+
+
+def _wsa_reset() -> ConnectionResetError:
+    err = ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")
+    err.winerror = 10054
+    err.errno = 10054
+    return err
+
+
+class _ScriptedSocket:
+    """Подмена UDP-сокета: очередь приёма и запись исходящих, без ядра."""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.sent: list[bytes] = []
+        self.closed = False
+
+    def recvfrom(self, _size):
+        if not self.steps:
+            raise BlockingIOError()
+        step = self.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def sendto(self, payload, _addr):
+        self.sent.append(payload)
+
+    def close(self):
+        self.closed = True
+
+    def getsockname(self):
+        return (load_constants()["host"], 1)
+
+
+def _swap_socket(link: PluginLink, dummy: _ScriptedSocket):
+    real = link.socket
+    link._sock = dummy
+    if real is not None:
+        real.close()
+
+
+def test_windows_connreset_does_not_stop_receive(constants):
+    clock = ManualClock()
+    link = PluginLink(plugin_port=9, listen_port=0, clock=clock)
+    link.start(background=False)
+    plugin_session = "0f1e2d3c4b5a6978"
+    ack = {
+        "v": constants["protocol"],
+        "op": "hello_ack",
+        "seq": 1,
+        "session": link.session,
+        "plugin_session": plugin_session,
+        "plugin": constants["plugin_name"],
+        "plugin_version": "0.4.0-beta",
+        "supported": [constants["protocol"]],
+        "v_ok": True,
+    }
+    dummy = _ScriptedSocket([
+        _wsa_reset(),
+        (encode_datagram(ack), (constants["host"], 9)),
+        BlockingIOError(),
+    ])
+    _swap_socket(link, dummy)
+    try:
+        link.poll()
+        assert link.up
+        assert link.plugin_session == plugin_session
+        assert link.version_ok is True
+        assert dummy.steps == []
+    finally:
+        link._sock = None
+        link.close()
+
+
+def test_windows_connreset_burst_returns_and_hello_still_goes(constants):
+    link = PluginLink(plugin_port=9, listen_port=0)
+    link.start(background=False)
+    dummy = _ScriptedSocket([_wsa_reset() for _ in range(UDP_RESET_READS + 5)])
+    _swap_socket(link, dummy)
+    try:
+        link.poll()
+        assert not link.up
+        assert len(dummy.steps) == 5
+        assert dummy.sent, "hello должен уйти после пачки 10054"
+        hello = json.loads(dummy.sent[-1].decode("utf-8"))
+        assert hello["op"] == "hello"
+        assert hello["session"] == link.session
+    finally:
+        link._sock = None
+        link.close()
+
+
+def test_windows_send_connreset_retries_same_seq():
+    link = PluginLink(plugin_port=9, listen_port=0)
+    link.start(background=False)
+
+    class SendReset(_ScriptedSocket):
+        def __init__(self):
+            super().__init__([])
+            self.failed = False
+
+        def recvfrom(self, _size):
+            raise BlockingIOError()
+
+        def sendto(self, payload, _addr):
+            if not self.failed:
+                self.failed = True
+                raise _wsa_reset()
+            self.sent.append(payload)
+
+    dummy = SendReset()
+    _swap_socket(link, dummy)
+    try:
+        link.poll()
+        assert dummy.sent == []
+        assert link.next_seq == 1
+        link.poll()
+        assert len(dummy.sent) == 1
+        first = json.loads(dummy.sent[0].decode("utf-8"))
+        assert first["op"] == "hello"
+        assert first["seq"] == 1
+        assert link.next_seq == 2
+    finally:
+        link._sock = None
+        link.close()
+
+
+def test_busy_listen_port_retries_same_port(constants):
+    clock = ManualClock()
+    holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    holder.bind((constants["host"], 0))
+    port = holder.getsockname()[1]
+    fake = FakePlugin(clock=clock)
+    fake.start()
+    before = len(list(Path("/proc/self/fd").iterdir())) if Path("/proc/self/fd").is_dir() else None
+    link = PluginLink(
+        plugin_port=fake.port,
+        listen_port=port,
+        clock=clock,
+        hello_interval_s=1.0,
+        heartbeat_interval_s=1.0,
+        timeout_s=constants["heartbeat_timeout_s"],
+    )
+    try:
+        link.start(background=False)
+        if before is not None:
+            after = len(list(Path("/proc/self/fd").iterdir()))
+            assert after == before
+        assert link.socket is None
+        assert link.listen_port == port
+        link.poll()
+        assert link.socket is None
+        holder.close()
+        holder = None
+        link.poll()
+        assert link.socket is None
+        clock.advance(link._bind_interval)
+        link.poll()
+        assert link.socket is not None
+        assert link.socket.getsockname() == (constants["host"], port)
+        fake.poll()
+        assert fake.inbox[0]["op"] == "hello"
+        assert fake.inbox[0]["session"] == link.session
+    finally:
+        link.close()
+        fake.close()
+        if holder is not None:
+            holder.close()
+    again = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        again.bind((constants["host"], port))
+    finally:
+        again.close()
+
+
+def test_busy_port_background_thread_stops(constants):
+    holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    holder.bind((constants["host"], 0))
+    port = holder.getsockname()[1]
+    link = PluginLink(plugin_port=9, listen_port=port)
+    try:
+        link.start()
+        thread = link._thread
+        assert thread is not None and thread.is_alive()
+        assert link.socket is None
+        assert link.listen_port == port
+        link.close()
+        assert not thread.is_alive()
+        assert link.socket is None
+    finally:
+        holder.close()
+        link.close()
+
+
+def test_background_thread_stops_and_releases_port(constants):
+    link = PluginLink(plugin_port=9, listen_port=0)
+    link.start()
+    thread = link._thread
+    assert thread is not None and thread.is_alive()
+    port = link.listen_port
+    assert port != 0
+    link.close()
+    assert not thread.is_alive()
+    assert link.socket is None
+    link.close()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((constants["host"], port))
+    finally:
+        sock.close()
+
+
+def test_disabled_traffic_does_not_touch_the_app(cfg):
+    from ru_atc.app import App
+
+    app = App(cfg, demo=True, no_voice=True)
+    assert cfg["traffic"]["enabled"] is False
+    app._start_plugin_link()
+    assert app.plugin_link is None
+    app._stop_plugin_link()
+
+
+def test_app_stop_closes_plugin_thread_and_port(cfg, constants):
+    from ru_atc.app import App
+
+    cfg["traffic"]["enabled"] = True
+    cfg["traffic"]["listen_port"] = 0
+    cfg["traffic"]["plugin_port"] = 9
+    app = App(cfg, demo=True, no_voice=True)
+    app._start_plugin_link()
+    link = app.plugin_link
+    assert link is not None and link.socket is not None
+    thread = link._thread
+    port = link.listen_port
+    assert thread is not None and thread.is_alive()
+    app._stop_plugin_link()
+    assert app.plugin_link is None
+    assert not thread.is_alive()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind((constants["host"], port))
+    finally:
+        sock.close()
+
+
+def test_client_rejects_livery_and_aircraft_over_the_limit(constants):
+    link = PluginLink(plugin_port=9, listen_port=0)
+    try:
+        link.spawn(plane(livery="L" * constants["livery_max_len"]))
+        with pytest.raises(ValueError):
+            link.spawn(plane("long", callsign="LONG", livery="L" * (constants["livery_max_len"] + 1)))
+        with pytest.raises(ValueError):
+            link.spawn(plane("empty", callsign="EMPTY", livery=""))
+        assert link.desired_ids == ["sbi213"]
+    finally:
+        link.close()
+
+
+def test_sixty_fourth_aircraft_is_too_many(link_pair, constants):
+    link, fake, _clock = link_pair
+    handshake(link, fake)
+    limit = constants["max_aircraft"]
+    for index in range(limit):
+        link.spawn(plane(f"a{index:02d}", callsign=f"C{index:02d}"))
+    pump_until(link, fake, lambda: len(fake.aircraft) == limit, rounds=6)
+    with pytest.raises(ValueError):
+        link.spawn(plane("overflow", callsign="OVERFLOW"))
+    assert "overflow" not in link.desired_ids
+    assert len(fake.aircraft) == limit
+    # Повтор уже существующего id на потолке — замена, не 64-й борт.
+    link.spawn(plane("a00", callsign="C00", alt_ft=700))
+    pump_until(link, fake, lambda: fake.aircraft["a00"]["alt_ft"] == 700)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((constants["host"], 0))
+    sock.setblocking(False)
+    try:
+        extra = {
+            "v": constants["protocol"],
+            "op": "spawn",
+            "seq": fake.rx_last + 1,
+            "session": link.session,
+            **plane("overflow", callsign="OVERFLOW"),
+        }
+        sock.sendto(encode_datagram(extra), (constants["host"], fake.port))
+        fake.poll()
+        assert "overflow" not in fake.aircraft
+        assert len(fake.aircraft) == limit
+        payload, _addr = sock.recvfrom(constants["recv_buffer_bytes"])
+        message = json.loads(payload.decode("utf-8"))
+        assert message["code"] == "too_many"
+        assert message["detail"] == "overflow"
+        with pytest.raises(BlockingIOError):
+            sock.recvfrom(constants["recv_buffer_bytes"])
+    finally:
+        sock.close()
+
+
+def test_installer_templates_keep_traffic_disabled(constants):
+    files = sorted((ROOT / "installer" / "generated").glob("config-*.yaml"))
+    assert files
+    for path in files:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert data["traffic"]["enabled"] is False, path.name
+        assert data["traffic"]["plugin_host"] == constants["host"]
+        assert data["traffic"]["plugin_port"] == constants["plugin_port"]
+        assert data["traffic"]["listen_port"] == constants["brain_port"]

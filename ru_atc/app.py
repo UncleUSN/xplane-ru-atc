@@ -254,7 +254,7 @@ class App:
             self.ui_q.put(("info", note))
 
     def _start_plugin_link(self) -> None:
-        """Сокет к плагину только при traffic.enabled. Ошибка bind диспетчера не роняет."""
+        """Сокет к плагину только при traffic.enabled. Занятый порт диспетчера не роняет."""
         traffic = self.cfg.get("traffic") or {}
         if not traffic.get("enabled"):
             return
@@ -262,10 +262,15 @@ class App:
             from .traffic.plugin_link import PluginLink
             self.plugin_link = PluginLink.from_config(self.cfg)
             self.plugin_link.start()
-            log.info("Трафик: слушаем %s", self.plugin_link.listen_port)
         except Exception:
             log.exception("Трафик: сокет плагина не открыт")
+            link = self.plugin_link
             self.plugin_link = None
+            if link is not None:
+                link.close()
+            return
+        if self.plugin_link.socket is not None:
+            log.info("Трафик: слушаем %s", self.plugin_link.listen_port)
 
     def _stop_plugin_link(self) -> None:
         link = self.plugin_link
