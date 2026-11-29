@@ -19,6 +19,8 @@
   "$defs": {
     "version": {"const": 1},
     "seq": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+    "partIndex": {"type": "integer", "minimum": 1, "maximum": 8},
+    "batchIndex": {"type": "integer", "minimum": 0, "maximum": 63},
     "session": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
     "id": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9_-]+$"},
     "icaoType": {"type": "string", "pattern": "^[A-Z0-9]{2,4}$"},
@@ -54,6 +56,7 @@
         "tcas_busy",
         "mode_s_busy",
         "no_session",
+        "wrong_session",
         "internal"
       ]
     },
@@ -81,7 +84,8 @@
       "properties": {
         "code": {"$ref": "#/$defs/errorCode"},
         "detail": {"$ref": "#/$defs/detail"},
-        "ref_seq": {"$ref": "#/$defs/seq"}
+        "ref_seq": {"$ref": "#/$defs/seq"},
+        "index": {"$ref": "#/$defs/batchIndex"}
       }
     },
     "errorList": {
@@ -230,6 +234,27 @@
         }
       }
     },
+    "batchParts": {
+      "type": "object",
+      "dependentRequired": {
+        "part": ["parts"],
+        "parts": ["part"]
+      },
+      "properties": {
+        "part": {"$ref": "#/$defs/partIndex"},
+        "parts": {"$ref": "#/$defs/partIndex"}
+      },
+      "allOf": [
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 1}}}, "then": {"properties": {"part": {"maximum": 1}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 2}}}, "then": {"properties": {"part": {"maximum": 2}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 3}}}, "then": {"properties": {"part": {"maximum": 3}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 4}}}, "then": {"properties": {"part": {"maximum": 4}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 5}}}, "then": {"properties": {"part": {"maximum": 5}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 6}}}, "then": {"properties": {"part": {"maximum": 6}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 7}}}, "then": {"properties": {"part": {"maximum": 7}}}},
+        {"if": {"required": ["parts"], "properties": {"parts": {"const": 8}}}, "then": {"properties": {"part": {"maximum": 8}}}}
+      ]
+    },
     "helloAckCore": {
       "type": "object",
       "required": ["op", "plugin", "plugin_version", "supported", "v_ok"],
@@ -278,7 +303,8 @@
         "op": {"const": "error"},
         "code": {"$ref": "#/$defs/errorCode"},
         "detail": {"$ref": "#/$defs/detail"},
-        "ref_seq": {"$ref": "#/$defs/seq"}
+        "ref_seq": {"$ref": "#/$defs/seq"},
+        "index": {"$ref": "#/$defs/batchIndex"}
       }
     },
     "hello": {
@@ -334,7 +360,8 @@
       "unevaluatedProperties": false,
       "allOf": [
         {"$ref": "#/$defs/brainEnvelope"},
-        {"$ref": "#/$defs/batchCore"}
+        {"$ref": "#/$defs/batchCore"},
+        {"$ref": "#/$defs/batchParts"}
       ]
     },
     "helloAck": {

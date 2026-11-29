@@ -223,6 +223,44 @@
       }
     },
     {
+      "name": "batch_part_1",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "parts": 2,
+        "msgs": [
+          {
+            "op": "update",
+            "id": "sbi213",
+            "lat": 55.99,
+            "lon": 37.45,
+            "alt_ft": 4000,
+            "heading": 265
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_part_2",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 2,
+        "parts": 2,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
       "name": "status",
       "message": {
         "v": 1,
@@ -248,7 +286,8 @@
           {
             "code": "unknown_id",
             "detail": "нет борта afl100",
-            "ref_seq": 4
+            "ref_seq": 4,
+            "index": 1
           }
         ]
       }
@@ -355,7 +394,8 @@
         "plugin_session": "0f1e2d3c4b5a6978",
         "code": "unknown_id",
         "detail": "sbi213",
-        "ref_seq": 4
+        "ref_seq": 4,
+        "index": 0
       }
     }
   ],
@@ -660,6 +700,81 @@
         "seq": 1,
         "session": "a1b2c3d4e5f60718",
         "app": "ru-atc"
+      }
+    },
+    {
+      "name": "part without parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "part greater than parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 2,
+        "parts": 1,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "too many parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "parts": 9,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "part on hello",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc",
+        "part": 1,
+        "parts": 1
+      }
+    },
+    {
+      "name": "error index out of range",
+      "message": {
+        "v": 1,
+        "op": "error",
+        "seq": 8,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "code": "unknown_id",
+        "detail": "sbi213",
+        "index": 64
       }
     }
   ]

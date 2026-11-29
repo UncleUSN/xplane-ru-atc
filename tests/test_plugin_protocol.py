@@ -1,5 +1,6 @@
 """Договор UDP плагина: схема, векторы, числа на странице вики."""
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,8 @@ def test_schema_limits_match_constants(schema, constants):
     assert defs["version"]["const"] == constants["protocol"]
     assert defs["seq"]["minimum"] == 1
     assert defs["seq"]["maximum"] == constants["seq_modulus"] - 1
+    assert defs["partIndex"]["maximum"] == constants["max_parts"]
+    assert defs["batchIndex"]["maximum"] == constants["max_batch_messages"] - 1
     assert defs["id"]["maxLength"] == constants["id_max_len"]
     assert defs["callsign"]["maxLength"] == constants["callsign_max_len"]
     assert defs["livery"]["maxLength"] == constants["livery_max_len"]
@@ -73,9 +76,15 @@ def test_examples_match_schema(validator, examples, constants):
         assert raw[:1] == b"{"
         assert b"\x00" not in raw
         assert len(raw) <= constants["max_packet_bytes"]
+        if case["message"]["op"] == "status":
+            assert case["message"]["aircraft"] == len(case["message"]["aircraft_ids"])
     assert seen == ops
     for case in examples["invalid"]:
         assert not validator.is_valid(case["message"]), case["name"]
+
+
+def _reject_nonstandard(text):
+    raise json.JSONDecodeError("NaN and Infinity are not JSON", text, 0)
 
 
 def framing_error(payload: bytes, max_packet: int):
@@ -88,8 +97,10 @@ def framing_error(payload: bytes, max_packet: int):
         text = payload.decode("utf-8")
     except UnicodeDecodeError:
         return "bad_utf8"
+    if not text.startswith("{"):
+        return "bad_json"
     try:
-        value, end = json.JSONDecoder().raw_decode(text)
+        value, end = json.JSONDecoder(parse_constant=_reject_nonstandard).raw_decode(text)
     except json.JSONDecodeError:
         return "bad_json"
     if text[end:].strip():
@@ -112,12 +123,19 @@ def test_framing_rules(examples, constants):
     assert framing_error(b"\xef\xbb\xbf" + good, limit) == "bad_json"
     assert framing_error(b"[]", limit) == "bad_json"
     assert framing_error(b" " * (limit + 1), limit) == "too_large"
+    assert framing_error(b" \n" + good, limit) == "bad_json"
+    assert framing_error(b'{"v": NaN}', limit) == "bad_json"
+    assert framing_error(b'{"v": Infinity}', limit) == "bad_json"
+    assert framing_error(b'{"v": -Infinity}', limit) == "bad_json"
 
 
-def seq_accepts(last, new, modulus, window):
+def seq_accepts(last, new, modulus, window, part=1, seen_parts=None):
     if last is None:
         return True
+    seen = set(seen_parts if seen_parts is not None else [1])
     delta = (new - last) % modulus
+    if delta == 0:
+        return part not in seen
     return 0 < delta < window
 
 
@@ -127,8 +145,29 @@ def test_seq_window_cases(constants):
     assert modulus == 2**32
     assert window == 2**31
     for case in constants["seq_cases"]:
-        got = seq_accepts(case["last"], case["new"], modulus, window)
+        got = seq_accepts(
+            case["last"], case["new"], modulus, window,
+            part=case.get("part", 1),
+            seen_parts=case.get("seen_parts"),
+        )
         assert got is case["accept"], case
+
+
+def hello_effect(has_session, same_session, seq_class):
+    """Живой hello всегда подтверждается. Окно seq двигает только новый номер."""
+    if not has_session:
+        return "open"
+    if not same_session:
+        return "replace"
+    if seq_class == "newer":
+        return "ack_advance"
+    return "ack_keep_last"
+
+
+def test_hello_replay_does_not_depend_on_a_fresh_seq(constants):
+    for case in constants["hello_cases"]:
+        got = hello_effect(case["has_session"], case["same_session"], case["seq_class"])
+        assert got == case["effect"], case
 
 
 def heading_delta(old, new):
@@ -139,6 +178,23 @@ def test_heading_takes_the_short_turn():
     assert heading_delta(10, 20) == 10
     assert heading_delta(350, 10) == 20
     assert heading_delta(10, 350) == -20
+    assert heading_delta(0, 360) == 0
+    # Та же формула для долготы через антимеридиан и для крена.
+    assert heading_delta(179, -179) == 2
+    assert heading_delta(-179, 179) == -2
+    assert heading_delta(170, -170) == 20
+
+
+def test_coordinates_need_binary64_and_seq_fits_in_it(constants):
+    lat = 55.972642
+    # Шесть знаков — около 0,1 м. binary64 через JSON этот хвост сохраняет.
+    assert abs(json.loads(json.dumps(lat)) - lat) * 111_320 < 0.01
+    bits = struct.unpack(">I", struct.pack(">f", struct.unpack("f", struct.pack("f", 56.0))[0]))[0]
+    nxt = struct.unpack(">f", struct.pack(">I", bits + 1))[0]
+    ulp_m = (nxt - struct.unpack("f", struct.pack("f", 56.0))[0]) * 111_320
+    assert 0.3 < ulp_m < 0.6
+    assert float(constants["seq_modulus"] - 1) == constants["seq_modulus"] - 1
+    assert float(constants["mode_s_max"]) == constants["mode_s_max"]
 
 
 def _cell(value):
@@ -213,6 +269,11 @@ def test_wiki_names_ops_codes_and_config(constants):
     assert "SetLocation" in text
     assert "UTF-8" in text
     assert "little-endian" in text
+    assert "nws_ratio" in text
+    assert "AF_INET" in text
+    assert f"plugin_port: {constants['plugin_port']}" in text
+    assert f"listen_port: {constants['brain_port']}" in text
+    assert f"listen_port={constants['plugin_port']}" in text
     side = (ROOT / "docs" / "wiki" / "_Sidebar.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "[[Протокол плагина]]" in side
@@ -250,3 +311,81 @@ def test_full_traffic_frame_must_be_split(examples, constants):
     assert _bytes(_batch(full, 19, session)) <= limit
     assert _bytes(_batch(full, constants["max_aircraft"], session)) > limit
     assert _bytes(_batch(pose, constants["max_aircraft"], session)) <= limit
+
+
+def _worst_status(constants, session):
+    ids = [f"a{index:02d}".ljust(constants["id_max_len"], "x")
+           for index in range(constants["max_aircraft"])]
+    detail = "я" * constants["detail_max_len"]
+    errors = [
+        {
+            "code": "unknown_id",
+            "detail": detail,
+            "ref_seq": constants["seq_modulus"] - 1,
+            "index": constants["max_batch_messages"] - 1,
+        }
+        for _ in range(constants["max_errors_retained"])
+    ]
+    return {
+        "v": 1,
+        "op": "status",
+        "seq": constants["seq_modulus"] - 1,
+        "session": session,
+        "plugin_session": "fedcba9876543210",
+        "plugin": constants["plugin_name"],
+        "plugin_version": "0" * 32,
+        "loaded": True,
+        "sim_time_s": 9999999.123456,
+        "paused": True,
+        "csl": "ok",
+        "csl_packages": 999,
+        "tcas": "busy",
+        "tcas_owner": "O" * 256,
+        "aircraft": constants["max_aircraft"],
+        "aircraft_ids": ids,
+        "link": "up",
+        "errors": errors,
+    }
+
+
+def test_max_status_fits_only_as_raw_utf8(validator, constants, examples):
+    """Русский detail в \\uXXXX раздувает status за 8192. На проводе — сырой UTF-8."""
+    session = examples["valid"][0]["message"]["session"]
+    status = _worst_status(constants, session)
+    assert not list(validator.iter_errors(status))
+    utf8 = _bytes(status)
+    escaped = len(json.dumps(status, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+    assert utf8 <= constants["max_packet_bytes"]
+    assert escaped > constants["max_packet_bytes"]
+    spawn = {
+        "v": 1,
+        "op": "spawn",
+        "seq": 1,
+        "session": session,
+        "id": "b" * constants["id_max_len"],
+        "icao_type": "B738",
+        "airline": "SBI",
+        "livery": "L" * constants["livery_max_len"],
+        "callsign": "C" * constants["callsign_max_len"],
+        "mode_s": constants["mode_s_max"],
+        "lat": -89.123456789,
+        "lon": -179.123456789,
+        "alt_ft": constants["alt_ft_min"],
+        "heading": 359.123456,
+        "pitch": -89.123456,
+        "roll": -179.123456,
+        "on_ground": True,
+        "gear": 1,
+        "flaps": 1,
+        "spoilers": 1,
+        "speedbrakes": 1,
+        "slats": 1,
+        "thrust": 1,
+        "reverse": 1,
+        "nose_wheel_deg": 90,
+        "gs_kt": 2500,
+        "t_s": 999999.123456,
+        "lights": {"taxi": True, "landing": True, "beacon": True, "strobe": True, "nav": True},
+    }
+    assert not list(validator.iter_errors(spawn))
+    assert _bytes(spawn) <= constants["max_packet_bytes"]

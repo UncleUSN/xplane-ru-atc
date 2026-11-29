@@ -2,8 +2,8 @@
   "description": "Машиночитаемые константы протокола v1. Текст договора — docs/wiki/Протокол-плагина.md. Числа из сводки на той странице сверяет tests/test_plugin_protocol.py.",
   "protocol": 1,
   "host": "127.0.0.1",
-  "plugin_port": 49200,
-  "brain_port": 49201,
+  "plugin_port": 16420,
+  "brain_port": 16421,
   "encoding": "utf-8",
   "endianness": "none",
   "bom": false,
@@ -19,6 +19,8 @@
   "recv_buffer_bytes": 65536,
   "max_aircraft": 63,
   "max_batch_messages": 64,
+  "max_parts": 8,
+  "silence_clock": "monotonic_wall",
   "max_errors_retained": 8,
   "error_datagrams_per_s": 5,
   "queue_limit": 256,
@@ -54,6 +56,7 @@
     "tcas_busy",
     "mode_s_busy",
     "no_session",
+    "wrong_session",
     "internal"
   ],
   "csl_values": ["ok", "none"],
@@ -88,7 +91,18 @@
     {"last": 4294967295, "new": 1, "accept": true},
     {"last": 1, "new": 4294967295, "accept": false},
     {"last": 100, "new": 2147483747, "accept": true},
-    {"last": 100, "new": 2147483748, "accept": false}
+    {"last": 100, "new": 2147483748, "accept": false},
+    {"last": 10, "new": 10, "part": 2, "parts": 2, "seen_parts": [1], "accept": true},
+    {"last": 10, "new": 10, "part": 1, "parts": 2, "seen_parts": [1], "accept": false},
+    {"last": 11, "new": 10, "part": 2, "parts": 2, "seen_parts": [1], "accept": false},
+    {"last": 4294967295, "new": 4294967295, "part": 2, "parts": 2, "seen_parts": [1], "accept": true}
+  ],
+  "hello_cases": [
+    {"has_session": false, "same_session": false, "seq_class": "any", "effect": "open"},
+    {"has_session": true, "same_session": true, "seq_class": "duplicate", "effect": "ack_keep_last"},
+    {"has_session": true, "same_session": true, "seq_class": "newer", "effect": "ack_advance"},
+    {"has_session": true, "same_session": true, "seq_class": "older", "effect": "ack_keep_last"},
+    {"has_session": true, "same_session": false, "seq_class": "any", "effect": "replace"}
   ],
   "config_keys": {
     "enabled": "traffic.enabled",
