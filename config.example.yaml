@@ -80,6 +80,15 @@ sim:
   use_zibo_datarefs: true
   mock_time_scale: 4.0     # ускорение времени в режиме mock
 
+# Свой трафик через плагин ru-atc-traffic. false — сокет не открывается.
+# Адрес и порты по умолчанию совпадают с plugin/protocol/v1/constants.json.
+# Плагин слушает plugin_port, программа — listen_port и с него же отвечает.
+traffic:
+  enabled: false
+  plugin_host: 127.0.0.1
+  plugin_port: 16420
+  listen_port: 16421
+
 atc:
   strict_frequency: true   # отвечать, только если COM1 настроен на частоту органа
   confirm_correct_readback: true   # "Правильно" после верного повторения значений
