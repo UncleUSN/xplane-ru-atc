@@ -14,6 +14,8 @@ ru-atc-traffic.cfg рядом с плагином.
     python tools/plugin_smoke.py
     python tools/plugin_smoke.py --seconds 30
 
+Hello повторяется раз в секунду до 30 с. Если порт закрыт, Windows 10054
+не печатает трассировку: код выхода 2 и строка про Plugin Admin и Log.txt.
 Останов по Ctrl+C шлёт bye. Строки плагина в Log.txt начинаются с
 «RU ATC Traffic:».
 """
@@ -33,6 +35,12 @@ PLUGIN_HOST = "127.0.0.1"
 PLUGIN_PORT = 16420
 LISTEN_PORT = 16421
 UPDATE_HZ = 10
+HELLO_TIMEOUT_S = 30.0
+# SIO_UDP_CONNRESET = _WSAIOW(IOC_VENDOR, 12). False — ICMP «порт закрыт»
+# не превращается в WinError 10054 на следующем recvfrom.
+SIO_UDP_CONNRESET = 0x9800000C
+_WSAECONNRESET = 10054
+_WSAECONNREFUSED = 10061
 
 # Стоянка у Шереметьево, те же градусы, что в примере протокола.
 UUEE_LAT = 55.972642
@@ -47,12 +55,48 @@ def compact(message: dict) -> bytes:
     )
 
 
+def udp_port_closed(exc: BaseException) -> bool:
+    """Windows: 10054 после sendto в пустой порт. Linux: ECONNREFUSED, если ICMP дошёл."""
+    if isinstance(exc, (ConnectionResetError, ConnectionRefusedError)):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (_WSAECONNRESET, _WSAECONNREFUSED):
+        return True
+    closed = {_WSAECONNRESET, _WSAECONNREFUSED}
+    for name in ("ECONNREFUSED", "ECONNRESET", "WSAECONNRESET", "WSAECONNREFUSED"):
+        value = getattr(socket, name, None)
+        if isinstance(value, int):
+            closed.add(value)
+    return getattr(exc, "errno", None) in closed
+
+
+def disable_udp_connreset(sock: socket.socket) -> None:
+    """Выключает SIO_UDP_CONNRESET, если у сокета есть такой ioctl. Ошибка не роняет скрипт."""
+    ioctl = getattr(sock, "ioctl", None)
+    if ioctl is None:
+        return
+    try:
+        ioctl(SIO_UDP_CONNRESET, False)
+    except OSError:
+        return
+
+
+def plugin_silent_message(host: str, port: int) -> str:
+    return (
+        f"плагин не отвечает на {host}:{port} — проверьте, что плагин загружен "
+        "в Plugin Admin и Log.txt"
+    )
+
+
 class Smoke:
     def __init__(self, plugin_port: int, listen_port: int) -> None:
         self.session = secrets.token_hex(8)
         self.seq = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((PLUGIN_HOST, listen_port))
+        disable_udp_connreset(self.sock)
         self.sock.setblocking(False)
         self.plugin = (PLUGIN_HOST, plugin_port)
 
@@ -62,14 +106,29 @@ class Smoke:
     def send(self, op: str, **fields: object) -> int:
         self.seq += 1
         message = {"v": 1, "op": op, "seq": self.seq, "session": self.session, **fields}
-        self.sock.sendto(compact(message), self.plugin)
+        try:
+            self.sock.sendto(compact(message), self.plugin)
+        except OSError as exc:
+            if not udp_port_closed(exc):
+                raise
         return self.seq
 
     def recv(self, timeout: float) -> dict | None:
-        ready, _, _ = select.select([self.sock], [], [], timeout)
+        wait = timeout if timeout > 0 else 0.0
+        try:
+            ready, _, _ = select.select([self.sock], [], [], wait)
+        except OSError as exc:
+            if udp_port_closed(exc):
+                return None
+            raise
         if not ready:
             return None
-        data, _addr = self.sock.recvfrom(65536)
+        try:
+            data, _addr = self.sock.recvfrom(65536)
+        except OSError as exc:
+            if udp_port_closed(exc):
+                return None
+            raise
         try:
             value = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -124,12 +183,18 @@ def position(elapsed: float) -> dict:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Один борт у UUEE для проверки ru-atc-traffic")
     parser.add_argument("--plugin-port", type=int, default=PLUGIN_PORT)
     parser.add_argument("--listen-port", type=int, default=LISTEN_PORT)
     parser.add_argument("--seconds", type=float, default=60, help="сколько секунд двигать борт")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--hello-timeout",
+        type=float,
+        default=HELLO_TIMEOUT_S,
+        help="сколько секунд повторять hello, если плагин молчит",
+    )
+    args = parser.parse_args(argv)
 
     try:
         smoke = Smoke(args.plugin_port, args.listen_port)
@@ -140,19 +205,20 @@ def main() -> int:
     print(f"сессия {smoke.session}, плагин {PLUGIN_HOST}:{args.plugin_port}")
     try:
         ack = None
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + args.hello_timeout
         while time.monotonic() < deadline and ack is None:
             smoke.send("hello", app="ru-atc")
             print("  -> hello")
-            got = smoke.wait_op("hello_ack", 1.0)
+            remaining = deadline - time.monotonic()
+            got = smoke.wait_op("hello_ack", min(1.0, remaining))
             if got and got.get("v_ok") is True:
                 ack = got
             elif got and got.get("v_ok") is False:
                 print("плагин не принял версию протокола", file=sys.stderr)
                 return 1
         if ack is None:
-            print("нет hello_ack. Плагин включён? X-Plane загружен? Порт 16420?", file=sys.stderr)
-            return 1
+            print(plugin_silent_message(PLUGIN_HOST, args.plugin_port), file=sys.stderr)
+            return 2
         print(f"плагин {ack.get('plugin_version')}, сессия плагина {ack.get('plugin_session')}")
         print("смотрите на запад от терминала UUEE, борт SBI213, курс 263")
 
