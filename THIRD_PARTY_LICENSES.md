@@ -110,6 +110,8 @@ pygame нужен только для кнопки джойстика, pyttsx3 �
 
 Внутри сабмодуля XPMP2 лежит ещё одна копия SDK 4.3.0 (`plugin/lib/XPMP2/lib/SDK`) с тем же текстом лицензии. Сборка её не подключает: `XPlaneSDK_DIR` указывает на `plugin/lib/SDK`.
 
+**nlohmann/json** 3.11.3. Заголовок [json.hpp](plugin/third_party/nlohmann/json.hpp), лицензия **MIT**, copyright (c) Niels Lohmann. Текст: [LICENSE.MIT](plugin/third_party/nlohmann/LICENSE.MIT) и [тот же файл на GitHub](https://github.com/nlohmann/json/blob/v3.11.3/LICENSE.MIT). Это один заголовок в репозитории, не сабмодуль. Собранная папка кладёт его в `licenses/nlohmann-json-MIT.txt`. Плагин подключает библиотеку как есть и не меняет её исходник.
+
 ## X-Plane Web API и Zibo
 
 **Web API.** Описание интерфейса: [X-Plane local Web API](https://developer.x-plane.com/article/x-plane-web-api/) (обновление 20 октября 2026). Отдельной платы или запрета коммерческих внешних программ в этой статье нет. Программа ходит на `localhost:8086` к уже запущенному симулятору и не содержит файлов X-Plane. Копия X-Plane 12 должна быть у пользователя.

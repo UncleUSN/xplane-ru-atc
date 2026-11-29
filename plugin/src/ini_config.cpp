@@ -123,10 +123,13 @@ std::string Join(const std::string& dir, const std::string& leaf) {
     return dir + sep + leaf;
 }
 
-std::string CslPathFromIniText(const std::string& text, const std::string& root) {
+std::string CslPathFromIniText(const std::string& text, const std::string& root, bool* seen) {
+    if (seen != nullptr) {
+        *seen = false;
+    }
     const std::string body = StripUtf8Bom(text);
     std::string chosen;
-    bool seen = false;
+    bool found = false;
     std::string line;
     for (std::size_t i = 0; i <= body.size(); ++i) {
         const bool end = i == body.size() || body[i] == '\n';
@@ -151,22 +154,109 @@ std::string CslPathFromIniText(const std::string& text, const std::string& root)
             continue;
         }
         const std::string value = Unquote(Trim(trimmed.substr(eq + 1)));
-        seen = true;
+        found = true;
+        if (seen != nullptr) {
+            *seen = true;
+        }
         if (value.empty() || IsAbsolute(value)) {
             chosen = value;
         } else {
             chosen = Join(root, value);
         }
     }
-    if (!seen) {
+    if (!found) {
         return {};
     }
     return chosen;
 }
 
+ListenPortParse ListenPortFromText(const std::string& text) {
+    const std::string body = StripUtf8Bom(text);
+    bool seen = false;
+    std::string chosen;
+    std::string line;
+    for (std::size_t i = 0; i <= body.size(); ++i) {
+        const bool end = i == body.size() || body[i] == '\n';
+        if (!end) {
+            line.push_back(body[i]);
+            continue;
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const std::string trimmed = Trim(line);
+        line.clear();
+        if (trimmed.empty() || trimmed[0] == '#') {
+            continue;
+        }
+        const std::size_t eq = trimmed.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        if (Trim(trimmed.substr(0, eq)) != "listen_port") {
+            continue;
+        }
+        seen = true;
+        chosen = Trim(trimmed.substr(eq + 1));
+    }
+    ListenPortParse result;
+    if (!seen) {
+        result.reason = "нет ключа listen_port";
+        return result;
+    }
+    if (chosen.empty()) {
+        result.reason = "listen_port пуст";
+        return result;
+    }
+    for (char ch : chosen) {
+        if (ch < '0' || ch > '9') {
+            result.reason = "listen_port не число";
+            return result;
+        }
+    }
+    // Ведущие нули допустимы. Длиннее пяти цифр в диапазон 65535 уже не входит.
+    if (chosen.size() > 5) {
+        result.reason = "listen_port вне 1…65535";
+        return result;
+    }
+    int value = 0;
+    for (char ch : chosen) {
+        value = value * 10 + (ch - '0');
+    }
+    if (value < 1 || value > 65535) {
+        result.reason = "listen_port вне 1…65535";
+        return result;
+    }
+    result.port = value;
+    result.used_default = false;
+    return result;
+}
+
+ListenPortParse ReadListenPortFile(const std::string& path, bool* missing) {
+    std::ifstream input = OpenUtf8(path);
+    if (!input) {
+        if (missing != nullptr) {
+            *missing = true;
+        }
+        ListenPortParse result;
+        result.reason = "нет файла " + path;
+        return result;
+    }
+    if (missing != nullptr) {
+        *missing = false;
+    }
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    return ListenPortFromText(buffer.str());
+}
+
 std::string ReadCslPathFile(const std::string& iniPath,
                             const std::string& root,
-                            bool* missing) {
+                            bool* missing,
+                            bool* seen) {
+    if (seen != nullptr) {
+        *seen = false;
+    }
     std::ifstream input = OpenUtf8(iniPath);
     if (!input) {
         if (missing != nullptr) {
@@ -179,7 +269,7 @@ std::string ReadCslPathFile(const std::string& iniPath,
     }
     std::ostringstream buffer;
     buffer << input.rdbuf();
-    return CslPathFromIniText(buffer.str(), root);
+    return CslPathFromIniText(buffer.str(), root, seen);
 }
 
 }  // namespace ruatc

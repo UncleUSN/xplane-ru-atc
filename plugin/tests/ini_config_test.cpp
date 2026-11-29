@@ -147,6 +147,17 @@ int main() {
     Expect(!missing, "unicode directory opened");
     ExpectEq(fromFile, PathToUtf8(dir / "my csl"), "unicode directory and spaces");
 
+    bool seen = false;
+    ExpectEq(ruatc::CslPathFromIniText("listen_port=16421\ncsl_path=packs\n", "/opt/plugin", &seen),
+             "/opt/plugin/packs", "cfg carries csl_path");
+    Expect(seen, "csl_path key seen in cfg");
+    seen = true;
+    ExpectEq(ruatc::CslPathFromIniText("listen_port=16420\n", "/opt/plugin", &seen), "",
+             "port-only cfg has no csl key");
+    Expect(!seen, "missing csl key is not seen");
+    auto both = ruatc::ListenPortFromText("listen_port=16421\ncsl_path=packs\n");
+    Expect(both.port == 16421 && !both.used_default, "cfg port ignores csl_path");
+
 #ifdef RU_ATC_INI_SAMPLE
     missing = true;
     const std::string sample =
