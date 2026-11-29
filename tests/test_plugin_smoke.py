@@ -1,6 +1,10 @@
 """tools/plugin_smoke.py не должен падать трассировкой, если порт плагина закрыт."""
+import errno
 import importlib.util
+import socket
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("plugin_smoke", ROOT / "tools" / "plugin_smoke.py")
@@ -15,31 +19,93 @@ def test_udp_port_closed_matches_windows_reset_and_refused():
     refused = ConnectionRefusedError(111, "connection refused")
     bare = OSError("icmp")
     bare.winerror = 10061
+    # Конструктор OSError(111) сам становится ConnectionRefusedError.
+    # Голый OSError с тем же errno остаётся, если номер записан после создания.
+    linux_refused = OSError.__new__(OSError)
+    linux_refused.errno = errno.ECONNREFUSED
+    linux_reset = OSError.__new__(OSError)
+    linux_reset.errno = errno.ECONNRESET
+    assert not isinstance(linux_refused, ConnectionRefusedError)
+    assert not isinstance(linux_reset, ConnectionResetError)
     assert smoke.udp_port_closed(reset)
     assert smoke.udp_port_closed(refused)
     assert smoke.udp_port_closed(bare)
+    assert smoke.udp_port_closed(linux_refused)
+    assert smoke.udp_port_closed(linux_reset)
     assert not smoke.udp_port_closed(TimeoutError())
+    assert not smoke.udp_port_closed(OSError(errno.EBADF, "bad fd"))
 
 
-def test_disable_connreset_calls_ioctl_and_ignores_failure():
+def test_disable_connreset_uses_wsaioctl_and_ignores_failure(monkeypatch):
+    import ctypes
+
     calls = []
 
+    class Ioctl:
+        def __call__(self, handle, code, inbuf, inlen, outbuf, outlen, returned, overlapped, completion):
+            calls.append((handle, int(code), int(inlen)))
+            return 0
+
+    class WinDLL:
+        def __init__(self, name, use_last_error=False):
+            assert name == "ws2_32"
+            assert use_last_error is True
+            self.WSAIoctl = Ioctl()
+
+    monkeypatch.setattr(smoke.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", WinDLL, raising=False)
+
     class Sock:
-        def ioctl(self, code, value):
-            calls.append((code, value))
+        def fileno(self):
+            return 7
+
+        def ioctl(self, _code, _value):
+            raise AssertionError("socket.ioctl не принимает SIO_UDP_CONNRESET")
 
     smoke.disable_udp_connreset(Sock())
-    assert calls == [(smoke.SIO_UDP_CONNRESET, False)]
+    assert calls == [(7, smoke.SIO_UDP_CONNRESET, ctypes.sizeof(ctypes.wintypes.DWORD))]
 
     class Broken:
-        def ioctl(self, _code, _value):
-            raise OSError("нет такого ioctl")
+        def __call__(self, *_args):
+            raise ValueError("invalid ioctl command")
 
-    smoke.disable_udp_connreset(Broken())
+    class BrokenDLL:
+        def __init__(self, _name, use_last_error=False):
+            self.WSAIoctl = Broken()
+
+    monkeypatch.setattr(ctypes, "WinDLL", BrokenDLL, raising=False)
+    smoke.disable_udp_connreset(Sock())
     smoke.disable_udp_connreset(object())
 
 
+def test_disable_connreset_is_noop_off_windows(monkeypatch):
+    import ctypes
+
+    monkeypatch.setattr(smoke.sys, "platform", "linux")
+
+    def no_windll(*_args, **_kwargs):
+        raise AssertionError("WSAIoctl на Linux не нужен")
+
+    monkeypatch.setattr(ctypes, "WinDLL", no_windll, raising=False)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        smoke.disable_udp_connreset(sock)
+    finally:
+        sock.close()
+
+
 def test_recv_swallows_connreset(monkeypatch):
+    now = {"t": 1000.0}
+
+    def monotonic():
+        return now["t"]
+
+    def sleep(seconds):
+        assert seconds > 0
+        now["t"] += seconds
+
+    monkeypatch.setattr(smoke.time, "monotonic", monotonic)
+    monkeypatch.setattr(smoke.time, "sleep", sleep)
     holder = smoke.Smoke.__new__(smoke.Smoke)
 
     class Sock:
@@ -50,10 +116,55 @@ def test_recv_swallows_connreset(monkeypatch):
 
     holder.sock = Sock()
     monkeypatch.setattr(smoke.select, "select", lambda *_args, **_kwargs: ([holder.sock], [], []))
-    assert holder.recv(0.1) is None
+    assert holder.recv(0.2) is None
+    assert now["t"] >= 1000.2
 
 
-def test_send_swallows_connreset():
+def test_recv_swallows_linux_refused(monkeypatch):
+    holder = smoke.Smoke.__new__(smoke.Smoke)
+
+    class Sock:
+        def recvfrom(self, _size):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "connection refused")
+
+    holder.sock = Sock()
+    monkeypatch.setattr(smoke.select, "select", lambda *_args, **_kwargs: ([holder.sock], [], []))
+    monkeypatch.setattr(smoke.time, "sleep", lambda _seconds: None)
+    assert holder.recv(0.0) is None
+
+
+def test_send_reraises_unrelated_oserror():
+    holder = smoke.Smoke.__new__(smoke.Smoke)
+    holder.session = "a1b2c3d4e5f60718"
+    holder.seq = 0
+    holder.plugin = ("127.0.0.1", 16420)
+
+    class Sock:
+        def sendto(self, _payload, _addr):
+            raise OSError(errno.EBADF, "bad fd")
+
+    holder.sock = Sock()
+    with pytest.raises(OSError):
+        holder.send("hello", app="ru-atc")
+
+
+def test_connected_udp_icmp_is_port_closed():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(("127.0.0.1", 1))
+        sock.send(b"x")
+        try:
+            sock.recv(64)
+        except OSError as exc:
+            assert smoke.udp_port_closed(exc)
+        else:
+            raise AssertionError("закрытый UDP-порт не сообщил об ошибке")
+    finally:
+        sock.close()
+
+
+def test_send_swallows_connreset_and_refused():
     holder = smoke.Smoke.__new__(smoke.Smoke)
     holder.session = "a1b2c3d4e5f60718"
     holder.seq = 0
@@ -68,6 +179,13 @@ def test_send_swallows_connreset():
     holder.sock = Sock()
     assert holder.send("hello", app="ru-atc") == 1
 
+    class Refused:
+        def sendto(self, _payload, _addr):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "connection refused")
+
+    holder.sock = Refused()
+    assert holder.send("hello", app="ru-atc") == 2
+
 
 def test_silent_plugin_exits_2_without_traceback(capsys):
     code = smoke.main(
@@ -79,3 +197,10 @@ def test_silent_plugin_exits_2_without_traceback(capsys):
     assert err.strip() == smoke.plugin_silent_message("127.0.0.1", 9)
     assert "Plugin Admin" in err
     assert "Log.txt" in err
+
+
+def test_readme_folder_name_is_not_required():
+    text = (ROOT / "plugin" / "README.md").read_text(encoding="utf-8")
+    assert "грузит только такую раскладку" not in text
+    assert "win_x64/<имя>.xpl" in text
+    assert "не обязано быть `ru-atc-traffic`" in text
