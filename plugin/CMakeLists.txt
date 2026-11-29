@@ -66,6 +66,8 @@ set(INCLUDE_FMOD_SOUND 0)
 add_subdirectory(lib/XPMP2)
 
 add_library(ru-atc-ini STATIC src/ini_config.cpp)
+# Статическая библиотека попадает в .xpl (shared). Без PIC GNU ld это отвергает.
+set_target_properties(ru-atc-ini PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ru-atc-ini PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(ru-atc-ini PUBLIC cxx_std_17)
 if(MSVC)
