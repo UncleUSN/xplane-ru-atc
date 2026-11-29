@@ -54,6 +54,7 @@ def make_source(cfg, controller, airspace, demo: bool):
 class App:
     def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False):
         self.cfg = cfg
+        self.plugin_link = None
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
@@ -252,10 +253,31 @@ class App:
         for note in notes:
             self.ui_q.put(("info", note))
 
+    def _start_plugin_link(self) -> None:
+        """Сокет к плагину только при traffic.enabled. Ошибка bind диспетчера не роняет."""
+        traffic = self.cfg.get("traffic") or {}
+        if not traffic.get("enabled"):
+            return
+        try:
+            from .traffic.plugin_link import PluginLink
+            self.plugin_link = PluginLink.from_config(self.cfg)
+            self.plugin_link.start()
+            log.info("Трафик: слушаем %s", self.plugin_link.listen_port)
+        except Exception:
+            log.exception("Трафик: сокет плагина не открыт")
+            self.plugin_link = None
+
+    def _stop_plugin_link(self) -> None:
+        link = self.plugin_link
+        self.plugin_link = None
+        if link is not None:
+            link.close()
+
     def start(self):
         self.source.start()
         if self.fp_provider:
             self.fp_provider.start()
+        self._start_plugin_link()
         self.stop_ev = threading.Event()
         threading.Thread(target=self.loop, args=(self.stop_ev,), daemon=True).start()
         threading.Thread(target=self.init_voice, daemon=True).start()
@@ -269,6 +291,7 @@ class App:
         nav = getattr(self.ctl, "nav", None)
         if nav is not None:
             nav.close()
+        self._stop_plugin_link()
 
 
 def smoke_check() -> int:
