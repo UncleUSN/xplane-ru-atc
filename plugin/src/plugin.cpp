@@ -43,6 +43,7 @@ constexpr const char* kDescription =
 constexpr const char* kDefaultIcao = "B738";
 constexpr const char* kIniName = "ru-atc-traffic.ini";
 constexpr const char* kCfgName = "ru-atc-traffic.cfg";
+constexpr const char* kFallbackDir = "fallback";
 
 bool gXpmpReady = false;
 std::string gPluginSession;
@@ -148,13 +149,30 @@ int PrefsCallback(const char* /*section*/, const char* key, int default_value) {
 }
 
 std::string ReadCslPath(const std::string& root) {
-    const std::string ini_path = ruatc::Join(root, kIniName);
+    // Канонический файл — ru-atc-traffic.cfg, в нём и порт, и csl_path.
+    // Старый ini читается, только если в cfg ключа csl_path нет.
+    const std::string cfg_path = ruatc::Join(root, kCfgName);
     bool missing = false;
-    const std::string path = ruatc::ReadCslPathFile(ini_path, root, &missing);
-    if (missing) {
-        Debug("нет файла " + ini_path + ", csl_path пуст");
+    bool seen = false;
+    const std::string from_cfg = ruatc::ReadCslPathFile(cfg_path, root, &missing, &seen);
+    if (seen) {
+        if (from_cfg.empty()) {
+            Debug("csl_path в " + cfg_path + " пуст");
+        }
+        return from_cfg;
     }
-    return path;
+    const std::string ini_path = ruatc::Join(root, kIniName);
+    missing = false;
+    seen = false;
+    const std::string from_ini = ruatc::ReadCslPathFile(ini_path, root, &missing, &seen);
+    if (missing) {
+        Debug("нет ключа csl_path в " + cfg_path + " и нет файла " + ini_path);
+    } else if (seen && !from_ini.empty()) {
+        Debug("csl_path прочитан из " + ini_path + ", его место в " + cfg_path);
+    } else if (!seen) {
+        Debug("нет ключа csl_path");
+    }
+    return from_ini;
 }
 
 std::string OwnerName(XPLMPluginID id) {
@@ -570,10 +588,22 @@ void PlanesAvailable(void* /*refcon*/) {
     }
 }
 
+void LoadFallback(const std::string& root) {
+    // Без единого CSL XPMP2 бросает исключение из конструктора Aircraft.
+    // Пакет fallback — одна модель ZZZZ. Точное совпадение чужого ICAO её побеждает.
+    const std::string path = ruatc::Join(root, kFallbackDir);
+    const char* error = XPMPLoadCSLPackage(path.c_str());
+    if (error != nullptr && error[0] != '\0') {
+        Debug(std::string("запасная модель не загружена: ") + error);
+        return;
+    }
+    Debug("запасная модель загружена");
+}
+
 int LoadCsl(const std::string& root) {
     const std::string path = ReadCslPath(root);
     if (path.empty()) {
-        Debug("путь CSL не задан (" + std::string(kIniName) + ", ключ csl_path)");
+        Debug("путь CSL не задан (csl_path в " + std::string(kCfgName) + ")");
         return 0;
     }
     Debug("чтение CSL из " + path);
@@ -626,26 +656,54 @@ PLUGIN_API int XPluginEnable(void) {
     if (gXpmpReady) {
         return 1;
     }
-    const std::string root = PluginRoot();
-    const std::string resources = ruatc::Join(root, "Resources");
-    Debug("инициализация XPMP2, ресурсы " + resources);
-    const char* error = XPMPMultiplayerInit(ruatc::kLogPrefix, resources.c_str(), PrefsCallback,
-                                            kDefaultIcao, ruatc::kLogPrefix);
-    if (error != nullptr && error[0] != '\0') {
-        Debug(std::string("XPMP2 не инициализирован: ") + error);
-        XPMPMultiplayerCleanup();
+    try {
+        const std::string root = PluginRoot();
+        const std::string resources = ruatc::Join(root, "Resources");
+        Debug("инициализация XPMP2, ресурсы " + resources);
+        const char* error = XPMPMultiplayerInit(ruatc::kLogPrefix, resources.c_str(), PrefsCallback,
+                                                kDefaultIcao, ruatc::kLogPrefix);
+        if (error != nullptr && error[0] != '\0') {
+            Debug(std::string("XPMP2 не инициализирован: ") + error);
+            XPMPMultiplayerCleanup();
+            return 0;
+        }
+        gXpmpReady = true;
+        const int packages = LoadCsl(root);
+        LoadFallback(root);
+        bool missing = false;
+        const ruatc::ListenPortParse port =
+            ruatc::ReadListenPortFile(ruatc::Join(root, kCfgName), &missing);
+        if (port.used_default) {
+            Debug(port.reason + ", порт " + std::to_string(port.port));
+        }
+        gBridge = new Bridge(port.port, packages);
+        gBridge->Start();
+        return 1;
+    } catch (const std::exception& ex) {
+        Debug(std::string("включение не удалось: ") + ex.what());
+        if (gBridge != nullptr) {
+            gBridge->Stop();
+            delete gBridge;
+            gBridge = nullptr;
+        }
+        if (gXpmpReady) {
+            XPMPMultiplayerCleanup();
+            gXpmpReady = false;
+        }
+        return 0;
+    } catch (...) {
+        Debug("включение не удалось");
+        if (gBridge != nullptr) {
+            gBridge->Stop();
+            delete gBridge;
+            gBridge = nullptr;
+        }
+        if (gXpmpReady) {
+            XPMPMultiplayerCleanup();
+            gXpmpReady = false;
+        }
         return 0;
     }
-    gXpmpReady = true;
-    const int packages = LoadCsl(root);
-    bool missing = false;
-    const ruatc::ListenPortParse port = ruatc::ReadListenPortFile(ruatc::Join(root, kCfgName), &missing);
-    if (port.used_default) {
-        Debug(port.reason + ", порт " + std::to_string(port.port));
-    }
-    gBridge = new Bridge(port.port, packages);
-    gBridge->Start();
-    return 1;
 }
 
 PLUGIN_API void XPluginDisable(void) {

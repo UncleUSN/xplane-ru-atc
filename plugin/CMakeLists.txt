@@ -184,6 +184,9 @@ add_custom_command(TARGET ru-atc-traffic POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_CURRENT_SOURCE_DIR}/ru-atc-traffic.cfg"
           "${RU_ATC_PACKAGE}/ru-atc-traffic.cfg"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_CURRENT_SOURCE_DIR}/csl/fallback"
+          "${RU_ATC_PACKAGE}/fallback"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_ATC_PACKAGE}/licenses"
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_CURRENT_SOURCE_DIR}/lib/XPMP2/LICENSE"

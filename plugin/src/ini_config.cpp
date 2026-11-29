@@ -123,10 +123,13 @@ std::string Join(const std::string& dir, const std::string& leaf) {
     return dir + sep + leaf;
 }
 
-std::string CslPathFromIniText(const std::string& text, const std::string& root) {
+std::string CslPathFromIniText(const std::string& text, const std::string& root, bool* seen) {
+    if (seen != nullptr) {
+        *seen = false;
+    }
     const std::string body = StripUtf8Bom(text);
     std::string chosen;
-    bool seen = false;
+    bool found = false;
     std::string line;
     for (std::size_t i = 0; i <= body.size(); ++i) {
         const bool end = i == body.size() || body[i] == '\n';
@@ -151,14 +154,17 @@ std::string CslPathFromIniText(const std::string& text, const std::string& root)
             continue;
         }
         const std::string value = Unquote(Trim(trimmed.substr(eq + 1)));
-        seen = true;
+        found = true;
+        if (seen != nullptr) {
+            *seen = true;
+        }
         if (value.empty() || IsAbsolute(value)) {
             chosen = value;
         } else {
             chosen = Join(root, value);
         }
     }
-    if (!seen) {
+    if (!found) {
         return {};
     }
     return chosen;
@@ -246,7 +252,11 @@ ListenPortParse ReadListenPortFile(const std::string& path, bool* missing) {
 
 std::string ReadCslPathFile(const std::string& iniPath,
                             const std::string& root,
-                            bool* missing) {
+                            bool* missing,
+                            bool* seen) {
+    if (seen != nullptr) {
+        *seen = false;
+    }
     std::ifstream input = OpenUtf8(iniPath);
     if (!input) {
         if (missing != nullptr) {
@@ -259,7 +269,7 @@ std::string ReadCslPathFile(const std::string& iniPath,
     }
     std::ostringstream buffer;
     buffer << input.rdbuf();
-    return CslPathFromIniText(buffer.str(), root);
+    return CslPathFromIniText(buffer.str(), root, seen);
 }
 
 }  // namespace ruatc

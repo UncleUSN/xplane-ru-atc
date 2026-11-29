@@ -1,0 +1,7 @@
+# Запасная модель, когда своего CSL нет. ICAO ZZZZ проигрывает точному совпадению.
+EXPORT_NAME ru_atc_fallback
+
+OBJ8_AIRCRAFT generic
+OBJ8 SOLID YES ru_atc_fallback:generic.obj
+ICAO ZZZZ
+VERT_OFFSET 0

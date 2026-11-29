@@ -3,13 +3,19 @@
 
 Шлёт hello, дожидается hello_ack и status с tcas=owned, создаёт один борт
 у UUEE и двигает его командой update на 10 Гц. Симулятор должен быть загружен,
-плагин ru-atc-traffic включён. Без CSL модель может не появиться: в Log.txt
-будет строка «борт … не создан», связь при этом жива.
+плагин ru-atc-traffic включён. Пока ждём TCAS, раз в секунду уходит heartbeat:
+иначе через 3 с плагин забудет сессию. t_s не шлётся: это часы сима, не
+секунды скрипта, и плагин сам ставит время приёма.
+
+Без своего CSL борт всё равно появляется запасной моделью (серый бокс),
+а в status поле csl равно none. Свой каталог — ключ csl_path в
+ru-atc-traffic.cfg рядом с плагином.
 
     python tools/plugin_smoke.py
     python tools/plugin_smoke.py --seconds 30
 
-Останов по Ctrl+C шлёт bye.
+Останов по Ctrl+C шлёт bye. Строки плагина в Log.txt начинаются с
+«RU ATC Traffic:».
 """
 
 from __future__ import annotations
@@ -148,14 +154,23 @@ def main() -> int:
             print("нет hello_ack. Плагин включён? X-Plane загружен? Порт 16420?", file=sys.stderr)
             return 1
         print(f"плагин {ack.get('plugin_version')}, сессия плагина {ack.get('plugin_session')}")
+        print("смотрите на запад от терминала UUEE, борт SBI213, курс 263")
 
         owned = None
+        told_csl = False
         deadline = time.monotonic() + 20
+        next_beat = 0.0
         while time.monotonic() < deadline and owned is None:
-            status = smoke.wait_op("status", 1.0)
-            if status is None:
-                smoke.send("status_req")
+            now = time.monotonic()
+            if now >= next_beat:
+                smoke.send("heartbeat")
+                next_beat = now + 1.0
+            status = smoke.recv(0.2)
+            if status is None or status.get("op") != "status" or status.get("session") != smoke.session:
                 continue
+            if not told_csl and status.get("csl") == "none":
+                print("своего CSL нет: борт будет запасным боксом, csl=none")
+                told_csl = True
             if status.get("tcas") == "owned":
                 owned = status
             else:
@@ -179,6 +194,13 @@ def main() -> int:
             lights={"taxi": True, "landing": False, "beacon": True, "strobe": False, "nav": True},
         )
         print("  -> spawn sbi213 у UUEE")
+        spawn_deadline = time.monotonic() + 1.0
+        while time.monotonic() < spawn_deadline:
+            message = smoke.recv(0.2)
+            if message and message.get("op") == "error":
+                print(f"ошибка плагина: {message.get('code')} {message.get('detail')}", file=sys.stderr)
+                if message.get("code") in {"tcas_busy", "too_many", "internal"}:
+                    return 1
         started = time.monotonic()
         period = 1.0 / UPDATE_HZ
         next_tick = started
@@ -189,7 +211,7 @@ def main() -> int:
                 break
             if now >= next_tick:
                 pose = position(elapsed)
-                smoke.send("update", id="sbi213", t_s=elapsed, **pose)
+                smoke.send("update", id="sbi213", **pose)
                 next_tick += period
             message = smoke.recv(max(0.0, min(period, next_tick - time.monotonic())))
             if message and message.get("op") == "error":
