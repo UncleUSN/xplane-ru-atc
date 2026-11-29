@@ -40,6 +40,6 @@
 
 * [Журнал изменений](CHANGELOG.md) — выпуск 0.3.3-beta и схема `R.X.Y-beta`.
 * [Как меняется версия](CONTRIBUTING.md).
-* [Плагин трафика](plugin/README.md) — каркас `ru-atc-traffic` для X-Plane 12. Сборка отдельно от программы.
+* [Плагин трафика](plugin/README.md) — `ru-atc-traffic` для X-Plane 12: UDP v1, борта XPMP2 и TCAS. Сборка отдельно от программы.
 * Лицензия проекта пока не выбрана, файла `LICENSE` нет.
 * [Лицензии библиотек и моделей](THIRD_PARTY_LICENSES.md).

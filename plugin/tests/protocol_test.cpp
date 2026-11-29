@@ -1,0 +1,630 @@
+#include "ini_config.h"
+#include "protocol_emit.h"
+#include "protocol_parse.h"
+#include "protocol_queue.h"
+#include "protocol_session.h"
+#include "udp_server.h"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+int gFailed = 0;
+
+void Expect(bool cond, const std::string& name) {
+    if (!cond) {
+        std::cerr << "FAIL " << name << "\n";
+        ++gFailed;
+    }
+}
+
+nlohmann::json LoadJson(const std::string& name) {
+    const std::string path = std::string(RU_ATC_PROTOCOL_DIR) + "/" + name;
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("нет файла " + path);
+    }
+    return nlohmann::json::parse(input);
+}
+
+std::string BytesOf(const nlohmann::json& message) {
+    return message.dump(-1, ' ', false);
+}
+
+const std::string kSession = "a1b2c3d4e5f60718";
+const std::string kOther = "0123456789abcdef";
+const std::string kPlugin = "0f1e2d3c4b5a6978";
+
+ruatc::Datagram Hello(std::uint32_t seq, const std::string& session = kSession) {
+    ruatc::Datagram datagram;
+    datagram.op = "hello";
+    datagram.seq = seq;
+    datagram.session = session;
+    return datagram;
+}
+
+ruatc::Command SpawnCmd(const std::string& id, double lat, double lon, double alt, double heading) {
+    ruatc::Command command;
+    command.kind = ruatc::Command::Kind::Spawn;
+    command.id = id;
+    command.icao_type = "B738";
+    command.callsign = "SBI213";
+    command.lat = lat;
+    command.lon = lon;
+    command.alt_ft = alt;
+    command.heading = heading;
+    return command;
+}
+
+ruatc::Datagram One(const std::string& op, std::uint32_t seq, ruatc::Command command,
+                    const std::string& session = kSession) {
+    ruatc::Datagram datagram;
+    datagram.op = op;
+    datagram.seq = seq;
+    datagram.session = session;
+    datagram.commands.push_back(std::move(command));
+    return datagram;
+}
+
+ruatc::ParseOutcome ParseText(const std::string& text) {
+    return ruatc::ParseDatagram(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+}
+
+void TestFraming() {
+    const auto good = ParseText(
+        "{\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\"}");
+    Expect(good.ok, "hello parses");
+    Expect(ParseText(std::string(ruatc::kMaxPacketBytes + 1, ' ')).code == "too_large", "too_large");
+    std::string nul = "{\"v\":1}";
+    nul.push_back('\0');
+    Expect(ParseText(nul).code == "nul", "nul");
+    Expect(ParseText("\xff").code == "bad_utf8", "bad_utf8");
+    Expect(ParseText(" {\"v\":1}").code == "bad_json", "leading space");
+    Expect(ParseText("\xef\xbb\xbf{\"v\":1}").code == "bad_json", "bom");
+    Expect(ParseText("[]").code == "bad_json", "array");
+    Expect(ParseText("{\"v\": NaN}").code == "bad_json", "nan");
+    Expect(ParseText("{\"v\": Infinity}").code == "bad_json", "inf");
+    Expect(ParseText("{\"v\":1}{\"v\":1}").code == "bad_json", "two values");
+    Expect(ParseText("{\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"A1B2C3D4E5F60718\",\"app\":\"ru-atc\"}").code ==
+               "schema",
+           "uppercase session");
+    auto mismatch = ParseText(
+        "{\"v\":2,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\"}");
+    Expect(mismatch.hello_version_mismatch && !mismatch.ok, "hello v2");
+    Expect(ParseText("{\"v\":2,\"op\":\"heartbeat\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\"}").code == "version",
+           "version");
+    Expect(ParseText("{\"v\":1,\"op\":\"ping\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\"}").code == "unknown_op",
+           "unknown op");
+    auto dup = ParseText(
+        "{\"v\":2,\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\",\"foo\":1}");
+    Expect(dup.ok, "duplicate key last wins and unknown field ignored");
+    std::string livery(64, 'A');
+    Expect(ParseText("{\"v\":1,\"op\":\"spawn\",\"seq\":2,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+                     "\"icao_type\":\"B738\",\"callsign\":\"SBI213\",\"livery\":\"" +
+                     livery + "\",\"lat\":55,\"lon\":37,\"alt_ft\":630,\"heading\":1}")
+               .ok,
+           "livery 64");
+    Expect(!ParseText("{\"v\":1,\"op\":\"spawn\",\"seq\":2,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+                      "\"icao_type\":\"B738\",\"callsign\":\"SBI213\",\"livery\":\"" +
+                      livery + "B\",\"lat\":55,\"lon\":37,\"alt_ft\":630,\"heading\":1}")
+                .ok,
+           "livery 65");
+    auto batch = ParseText(
+        "{\"v\":1,\"op\":\"batch\",\"seq\":4,\"session\":\"a1b2c3d4e5f60718\",\"msgs\":["
+        "{\"op\":\"spawn\",\"id\":\"sbi213\",\"icao_type\":\"B738\",\"callsign\":\"SBI213\",\"lat\":1,\"lon\":2,"
+        "\"alt_ft\":3,\"heading\":4},"
+        "{\"op\":\"update\",\"lat\":1}]}");
+    Expect(!batch.ok && batch.has_index && batch.index == 1, "batch second item rejects whole datagram");
+}
+
+void TestExamples() {
+    const auto examples = LoadJson("examples.json");
+    const std::set<std::string> incoming = {"hello", "spawn", "update", "remove", "heartbeat",
+                                            "bye", "status_req", "batch"};
+    for (const auto& item : examples["valid"]) {
+        const auto& message = item["message"];
+        if (!incoming.count(message["op"].get<std::string>())) {
+            continue;
+        }
+        const auto parsed = ParseText(BytesOf(message));
+        Expect(parsed.ok, "valid " + item["name"].get<std::string>());
+    }
+    for (const auto& item : examples["invalid"]) {
+        std::string raw;
+        if (item["message"].is_array() || item["message"].is_object()) {
+            raw = BytesOf(item["message"]);
+        } else {
+            raw = "null";
+        }
+        const auto parsed = ParseText(raw);
+        Expect(!parsed.ok, "invalid " + item["name"].get<std::string>());
+    }
+}
+
+void TestSeqCases() {
+    const auto constants = LoadJson("constants.json");
+    for (const auto& item : constants["seq_cases"]) {
+        if (item.contains("part")) {
+            continue;
+        }
+        ruatc::Session session(kPlugin);
+        const bool has_last = !item["last"].is_null();
+        const auto neu = item["new"].get<std::uint64_t>();
+        const bool accept = item["accept"].get<bool>();
+        if (!has_last) {
+            auto result = session.Ingest(Hello(static_cast<std::uint32_t>(neu)), 0, ruatc::TcasState::Owned);
+            Expect(result.send_hello_ack && session.LastSeq() == neu, "seq open");
+            Expect(accept, "seq null accepts");
+            continue;
+        }
+        const auto last = item["last"].get<std::uint64_t>();
+        session.Ingest(Hello(static_cast<std::uint32_t>(last)), 0, ruatc::TcasState::Owned);
+        ruatc::Datagram beat;
+        beat.op = "heartbeat";
+        beat.seq = static_cast<std::uint32_t>(neu);
+        beat.session = kSession;
+        auto result = session.Ingest(beat, 0, ruatc::TcasState::Owned);
+        Expect(!result.send_error, "seq heartbeat is silent");
+        if (accept) {
+            Expect(session.LastSeq() == neu, "seq advanced");
+        } else {
+            Expect(session.LastSeq() == last, "seq kept");
+        }
+    }
+
+    ruatc::Session parts(kPlugin);
+    parts.Ingest(Hello(9), 0, ruatc::TcasState::Owned);
+    ruatc::Datagram part1;
+    part1.op = "batch";
+    part1.seq = 10;
+    part1.part = 1;
+    part1.parts = 2;
+    part1.session = kSession;
+    part1.commands.push_back(SpawnCmd("a", 1, 2, 3, 4));
+    Expect(!parts.Ingest(part1, 0, ruatc::TcasState::Owned).send_error, "part 1");
+    Expect(parts.Aircraft().size() == 1 && parts.LastSeq() == 10, "part 1 applied");
+    ruatc::Datagram part2 = part1;
+    part2.part = 2;
+    part2.commands[0] = SpawnCmd("b", 1, 2, 3, 4);
+    part2.commands[0].id = "b";
+    Expect(!parts.Ingest(part2, 0, ruatc::TcasState::Owned).send_error, "part 2");
+    Expect(parts.Aircraft().size() == 2 && parts.LastSeq() == 10, "part 2 same seq");
+    Expect(!parts.Ingest(part1, 0, ruatc::TcasState::Owned).send_error, "duplicate part silent");
+    Expect(parts.Aircraft().size() == 2, "duplicate part not applied twice");
+    ruatc::Datagram mismatch = part2;
+    mismatch.parts = 3;
+    auto bad = parts.Ingest(mismatch, 0, ruatc::TcasState::Owned);
+    Expect(bad.send_error && bad.error.code == "schema", "parts mismatch");
+    Expect(parts.LastSeq() == 10 && parts.Aircraft().size() == 2, "mismatch keeps state");
+    ruatc::Datagram newer = part1;
+    newer.seq = 11;
+    newer.part = 1;
+    newer.parts = 2;
+    newer.commands[0].id = "c";
+    Expect(!parts.Ingest(newer, 0, ruatc::TcasState::Owned).send_error, "newer seq");
+    ruatc::Datagram late = part2;
+    auto dropped = parts.Ingest(late, 0, ruatc::TcasState::Owned);
+    Expect(!dropped.send_error && parts.Aircraft().size() == 3, "old part abandoned");
+}
+
+void TestHelloCases() {
+    const auto constants = LoadJson("constants.json");
+    for (const auto& item : constants["hello_cases"]) {
+        ruatc::Session session(kPlugin);
+        const bool has_session = item["has_session"].get<bool>();
+        const bool same = item["same_session"].get<bool>();
+        const std::string kind = item["seq_class"].get<std::string>();
+        const std::string effect = item["effect"].get<std::string>();
+        if (has_session) {
+            session.Ingest(Hello(10), 0, ruatc::TcasState::Owned);
+            auto spawned = One("spawn", 11, SpawnCmd("sbi213", 55, 37, 630, 260));
+            Expect(!session.Ingest(spawned, 1, ruatc::TcasState::Owned).send_error, "hello setup spawn");
+        }
+        std::uint32_t seq = 12;
+        if (kind == "duplicate") {
+            seq = 11;
+        } else if (kind == "older") {
+            seq = 9;
+        } else if (kind == "newer") {
+            seq = 12;
+        } else {
+            seq = 4;
+        }
+        const std::string session_id = !has_session || !same ? (has_session ? kOther : kSession) : kSession;
+        if (!has_session) {
+            seq = 4;
+        }
+        const ruatc::TcasState tcas =
+            effect == "open" ? ruatc::TcasState::Released : ruatc::TcasState::Owned;
+        auto result = session.Ingest(Hello(seq, session_id), 2, tcas);
+        Expect(result.send_hello_ack, "hello always acked " + effect);
+        if (effect == "open") {
+            Expect(session.HasSession() && session.Aircraft().empty() && result.acquire_tcas, "open");
+        } else if (effect == "replace") {
+            Expect(session.Aircraft().empty() && !result.release_tcas && !result.acquire_tcas, "replace");
+            Expect(session.LastSeq() == seq, "replace resets window");
+        } else if (effect == "ack_advance") {
+            Expect(session.Aircraft().size() == 1 && session.LastSeq() == seq, "ack advance");
+        } else if (effect == "ack_keep_last") {
+            Expect(session.Aircraft().size() == 1 && session.LastSeq() == 11, "ack keep");
+        } else {
+            Expect(false, "unknown hello effect");
+        }
+    }
+}
+
+void TestApplyRules() {
+    ruatc::Session session(kPlugin);
+    session.Ingest(Hello(1), 0, ruatc::TcasState::Released);
+    auto denied = One("spawn", 2, SpawnCmd("a", 1, 2, 3, 4));
+    auto busy = session.Ingest(denied, 0, ruatc::TcasState::Pending);
+    Expect(busy.send_error && busy.error.code == "tcas_busy" && session.Aircraft().empty(), "tcas busy");
+    Expect(session.LastSeq() == 1, "failed spawn does not move last");
+
+    auto again = session.Ingest(denied, 0, ruatc::TcasState::Owned);
+    Expect(!again.send_error && session.Aircraft().size() == 1, "retry same seq after failure");
+
+    ruatc::Command full = SpawnCmd("sbi213", 55.97, 37.41, 630, 263);
+    full.mode_s = 1234567;
+    full.on_ground = true;
+    full.flaps = 0.4;
+    full.lights.taxi = false;
+    auto spawned = One("spawn", 3, full);
+    Expect(!session.Ingest(spawned, 10, ruatc::TcasState::Owned).send_error, "spawn full");
+    Expect(session.Aircraft().back().gear == 1, "gear follows on_ground when omitted");
+    Expect(session.Aircraft().back().light_taxi == false, "spawn light overlay");
+    Expect(session.Aircraft().back().light_beacon == true, "spawn light default");
+
+    ruatc::Command repeat = SpawnCmd("sbi213", 55, 37, 700, 10);
+    auto replaced = One("spawn", 4, repeat);
+    Expect(!session.Ingest(replaced, 11, ruatc::TcasState::Owned).send_error, "respawn");
+    const auto& aircraft = session.Aircraft().back();
+    Expect(aircraft.mode_s == 1234567 && aircraft.mode_s_explicit, "mode_s kept");
+    Expect(aircraft.flaps == 0 && aircraft.on_ground == false && aircraft.gear == 0, "respawn defaults");
+
+    ruatc::Command other = SpawnCmd("other", 1, 2, 3, 4);
+    other.mode_s = 1234567;
+    auto clash = session.Ingest(One("spawn", 5, other), 12, ruatc::TcasState::Owned);
+    Expect(clash.send_error && clash.error.code == "mode_s_busy", "mode_s busy");
+    Expect(session.Aircraft().size() == 2 && session.LastSeq() == 4, "busy keeps previous");
+
+    ruatc::Command pose = SpawnCmd("sbi213", 56, 38, 1000, 20);
+    pose.kind = ruatc::Command::Kind::Update;
+    pose.lights.nav = false;
+    Expect(!session.Ingest(One("update", 5, pose), 13, ruatc::TcasState::Owned).send_error, "update");
+    Expect(session.Aircraft()[1].gear == 0 && session.Aircraft()[1].light_nav == false, "update keeps gear");
+    Expect(session.Aircraft()[1].light_beacon == true, "update keeps other lights");
+
+    ruatc::Datagram batch;
+    batch.op = "batch";
+    batch.seq = 6;
+    batch.session = kSession;
+    batch.commands.push_back(SpawnCmd("good", 1, 2, 3, 4));
+    ruatc::Command missing = pose;
+    missing.id = "nope";
+    batch.commands.push_back(missing);
+    batch.commands.push_back(SpawnCmd("later", 1, 2, 3, 4));
+    auto rolled = session.Ingest(batch, 14, ruatc::TcasState::Owned);
+    Expect(rolled.send_error && rolled.error.code == "unknown_id" && rolled.error.index == 1, "atomic index");
+    Expect(session.Aircraft().size() == 2 && session.LastSeq() == 5, "atomic rollback");
+
+    ruatc::Command gone = SpawnCmd("nope", 1, 2, 3, 4);
+    gone.kind = ruatc::Command::Kind::Remove;
+    Expect(!session.Ingest(One("remove", 6, gone), 15, ruatc::TcasState::Owned).send_error, "remove unknown");
+
+    auto wrong = One("update", 7, pose, kOther);
+    auto foreign = session.Ingest(wrong, 16, ruatc::TcasState::Owned);
+    Expect(foreign.send_error && foreign.error.code == "wrong_session", "wrong session");
+    Expect(session.Aircraft().size() == 2 && session.HasSession() && session.LastSeq() == 6, "wrong session keeps");
+
+    for (int i = 0; i < 61; ++i) {
+        auto cmd = SpawnCmd("n" + std::to_string(i), 1, 2, 3, 4);
+        cmd.mode_s = static_cast<std::uint32_t>(1000 + i);
+        Expect(!session.Ingest(One("spawn", static_cast<std::uint32_t>(8 + i), cmd), 0, ruatc::TcasState::Owned)
+                    .send_error,
+               "fill");
+    }
+    Expect(session.Aircraft().size() == 63, "63 aircraft");
+    auto extra = session.Ingest(One("spawn", 100, SpawnCmd("overflow", 1, 2, 3, 4)), 0, ruatc::TcasState::Owned);
+    Expect(extra.send_error && extra.error.code == "too_many" && session.Aircraft().size() == 63, "64th");
+
+    ruatc::Session fresh(kPlugin);
+    fresh.Ingest(Hello(1), 0, ruatc::TcasState::Owned);
+    ruatc::Datagram many;
+    many.op = "batch";
+    many.seq = 2;
+    many.session = kSession;
+    for (int i = 0; i < 64; ++i) {
+        auto cmd = SpawnCmd("b" + std::to_string(i), 1, 2, 3, 4);
+        cmd.mode_s = static_cast<std::uint32_t>(2000 + i);
+        many.commands.push_back(cmd);
+    }
+    auto all = fresh.Ingest(many, 0, ruatc::TcasState::Owned);
+    Expect(all.send_error && all.error.code == "too_many" && fresh.Aircraft().empty(), "batch of 64 rolls back");
+}
+
+void TestTimeoutAndPose() {
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    Expect(!session.PollTimeout(t0 + std::chrono::seconds(10)), "no session no timeout");
+    session.NoteSchemaRx(kSession, t0);
+    session.Ingest(Hello(1), 10, ruatc::TcasState::Owned);
+    auto spawned = One("spawn", 2, SpawnCmd("sbi213", 10, 20, 100, 350));
+    spawned.commands[0].t_s = 10;
+    session.NoteSchemaRx(kSession, t0);
+    Expect(!session.Ingest(spawned, 10, ruatc::TcasState::Owned).send_error, "pose spawn");
+    Expect(!session.PollTimeout(t0 + std::chrono::milliseconds(2999)), "2.999s keeps");
+    Expect(session.HasSession(), "still up");
+    Expect(session.PollTimeout(t0 + std::chrono::milliseconds(3000)), "3s timeout");
+    Expect(!session.HasSession() && session.Aircraft().empty() && session.TerminalLink() == "timeout",
+           "timeout clears");
+
+    ruatc::Session live(kPlugin);
+    live.NoteSchemaRx(kSession, t0);
+    live.Ingest(Hello(1), 0, ruatc::TcasState::Owned);
+    ruatc::Command from = SpawnCmd("sbi213", 55, 170, 0, 350);
+    from.pitch = 0;
+    from.roll = -170;
+    from.t_s = 10;
+    Expect(!live.Ingest(One("spawn", 2, from), 10, ruatc::TcasState::Owned).send_error, "arc spawn");
+    ruatc::Command to = from;
+    to.kind = ruatc::Command::Kind::Update;
+    to.lat = 57;
+    to.lon = -170;
+    to.alt_ft = 1000;
+    to.heading = 10;
+    to.pitch = 10;
+    to.roll = 170;
+    to.t_s = 12;
+    live.NoteSchemaRx(kSession, t0 + std::chrono::milliseconds(100));
+    Expect(!live.Ingest(One("update", 3, to), 12, ruatc::TcasState::Owned).send_error, "arc update");
+    ruatc::RenderPose pose;
+    Expect(live.SamplePose("sbi213", 11, false, pose), "sample");
+    Expect(std::abs(pose.lat - 56) < 1e-6, "lat lerp");
+    Expect(std::abs(pose.alt_ft - 500) < 1e-6, "alt lerp");
+    Expect(std::abs(pose.pitch - 5) < 1e-6, "pitch lerp");
+    Expect(std::abs(pose.heading - 0) < 1e-4, "heading short arc");
+    Expect(std::abs(std::abs(pose.lon) - 180) < 1e-3, "lon short arc");
+    Expect(std::abs(std::abs(pose.roll) - 180) < 1e-3, "roll short arc");
+    Expect(live.SamplePose("sbi213", 11, true, pose) && std::abs(pose.heading - 0) < 1e-4, "pause holds");
+    Expect(live.SamplePose("sbi213", 13, false, pose) && std::abs(pose.heading - 10) < 1e-4, "hold after");
+    Expect(std::abs(pose.lat - 57) < 1e-6, "hold last lat");
+    Expect(!live.PollTimeout(t0 + std::chrono::milliseconds(200)), "fresh stamp ignores sim jump");
+
+    auto bye = Hello(4);
+    bye.op = "bye";
+    auto end = live.Ingest(bye, 20, ruatc::TcasState::Owned);
+    Expect(end.release_tcas && end.send_status && !live.HasSession() && live.TerminalLink() == "idle", "bye");
+    Expect(live.Aircraft().empty(), "bye removes");
+    auto again = live.Ingest(Hello(1), 21, ruatc::TcasState::Released);
+    Expect(again.send_hello_ack && again.acquire_tcas && live.LastSeq() == 1, "hello after bye reopens");
+}
+
+void TestLimits() {
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    int emitted = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (session.AdmitLog(t0, "e" + std::to_string(i)).emit) {
+            ++emitted;
+        }
+    }
+    Expect(emitted == ruatc::kLogLinesPerSec, "log cap");
+    Expect(!session.AdmitLog(t0, "e0").emit, "same error within a second");
+    auto later = session.AdmitLog(t0 + std::chrono::milliseconds(1100), "e0");
+    Expect(later.emit && later.suppressed >= 1, "same error after a second");
+    int errors = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (session.AdmitErrorDatagram(t0)) {
+            ++errors;
+        }
+    }
+    Expect(errors == ruatc::kErrorDatagramsPerSec, "error datagram cap");
+
+    ruatc::IngressQueue queue;
+    for (int i = 1; i <= 300; ++i) {
+        ruatc::QueuedDatagram item;
+        item.datagram = One("update", static_cast<std::uint32_t>(i), SpawnCmd("sbi213", i, 2, 3, 4));
+        item.datagram.commands[0].kind = ruatc::Command::Kind::Update;
+        Expect(!queue.PushDatagram(std::move(item)), "update fits");
+    }
+    Expect(queue.DatagramCount() == 1, "updates coalesced");
+    auto drained = queue.DrainDatagrams();
+    Expect(drained.size() == 1 && drained[0].datagram.seq == 300, "latest update kept");
+
+    ruatc::QueuedDatagram left;
+    left.datagram = One("update", 1, SpawnCmd("a", 1, 2, 3, 4));
+    left.datagram.commands[0].kind = ruatc::Command::Kind::Update;
+    ruatc::QueuedDatagram mid;
+    mid.datagram = One("spawn", 2, SpawnCmd("a", 1, 2, 3, 4));
+    ruatc::QueuedDatagram right;
+    right.datagram = One("update", 3, SpawnCmd("a", 9, 2, 3, 4));
+    right.datagram.commands[0].kind = ruatc::Command::Kind::Update;
+    queue.PushDatagram(std::move(left));
+    queue.PushDatagram(std::move(mid));
+    queue.PushDatagram(std::move(right));
+    Expect(queue.DatagramCount() == 3, "spawn breaks coalesce");
+
+    ruatc::IngressQueue full;
+    for (int i = 1; i <= ruatc::kQueueLimit; ++i) {
+        ruatc::QueuedDatagram hello;
+        hello.datagram = Hello(static_cast<std::uint32_t>(i));
+        Expect(!full.PushDatagram(std::move(hello)), "hello queued");
+    }
+    ruatc::QueuedDatagram overflow;
+    overflow.datagram = Hello(1);
+    auto dropped = full.PushDatagram(std::move(overflow));
+    Expect(dropped.has_value() && full.DatagramCount() == static_cast<std::size_t>(ruatc::kQueueLimit),
+           "non-droppable over limit");
+}
+
+void TestEmitAndPort() {
+    const auto ack = nlohmann::json::parse(ruatc::EmitHelloAck(kSession, kPlugin, 2, false));
+    Expect(ack["op"] == "hello_ack" && ack["v"] == 1 && ack["v_ok"] == false, "hello_ack");
+    Expect(ack["plugin_version"] == ruatc::kPluginVersion && ack["supported"][0] == 1, "version in ack");
+    Expect(ack["plugin"] == "ru-atc-traffic", "plugin name");
+
+    ruatc::StatusView view;
+    view.session = kSession;
+    view.plugin_session = kPlugin;
+    view.seq = 3;
+    view.link = "timeout";
+    view.tcas = ruatc::TcasState::Owned;
+    view.aircraft_ids = {"sbi213"};
+    view.csl_packages = 2;
+    view.sim_time_s = 4;
+    const auto status = nlohmann::json::parse(ruatc::EmitStatus(view));
+    Expect(status["link"] == "timeout" && status["aircraft"] == 0 && status["tcas"] == "released",
+           "timeout status");
+    Expect(status["aircraft_ids"].empty(), "timeout ids");
+
+    view.link = "up";
+    view.tcas = ruatc::TcasState::Busy;
+    view.tcas_owner.clear();
+    view.csl_packages = 0;
+    view.aircraft_ids = {"sbi213"};
+    const auto busy = nlohmann::json::parse(ruatc::EmitStatus(view));
+    Expect(busy["tcas_owner"] == "unknown" && busy["csl"] == "none" && busy["csl_packages"] == 0, "busy owner");
+
+    auto port = ruatc::ListenPortFromText("# comment\nlisten_port=16420\n");
+    Expect(port.port == 16420 && !port.used_default, "cfg port");
+    auto missing = ruatc::ListenPortFromText("\n");
+    Expect(missing.used_default && missing.port == 16420, "cfg default");
+    auto bad = ruatc::ListenPortFromText("listen_port=70000\n");
+    Expect(bad.used_default && !bad.reason.empty(), "cfg range");
+    auto last = ruatc::ListenPortFromText("listen_port=1\nlisten_port=9\n");
+    Expect(last.port == 9, "cfg last key");
+}
+
+void TestUdp() {
+    ruatc::UdpServer server(0);
+    ruatc::Session session(kPlugin);
+    server.Start([&](const std::string& id, std::chrono::steady_clock::time_point stamp) {
+        session.NoteSchemaRx(id, stamp);
+    });
+    int port = 0;
+    for (int i = 0; i < 50 && port == 0; ++i) {
+        port = server.BoundPort();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Expect(port != 0, "udp bound");
+    if (port == 0) {
+        server.Stop();
+        return;
+    }
+#if defined(_WIN32)
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+    SOCKET sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#else
+    int sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#endif
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<std::uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+    const std::string hello =
+        "{\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\"}";
+    sendto(sock, hello.data(),
+#if defined(_WIN32)
+           static_cast<int>(hello.size()),
+#else
+           hello.size(),
+#endif
+           0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    const std::string junk = "\xff\xfe";
+    sendto(sock, junk.data(),
+#if defined(_WIN32)
+           static_cast<int>(junk.size()),
+#else
+           junk.size(),
+#endif
+           0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    bool saw_hello = false;
+    bool saw_utf8 = false;
+    for (int i = 0; i < 50 && !(saw_hello && saw_utf8); ++i) {
+        for (const auto& item : server.Queue().DrainDatagrams()) {
+            if (item.datagram.op == "hello" && item.datagram.session == kSession) {
+                saw_hello = true;
+            }
+        }
+        for (const auto& fault : server.Queue().DrainFaults()) {
+            if (fault.outcome.code == "bad_utf8") {
+                saw_utf8 = true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Expect(saw_hello, "udp hello");
+    Expect(saw_utf8, "udp garbage");
+    std::mt19937 rng(1);
+    for (int i = 0; i < 30; ++i) {
+        std::string blob(static_cast<std::size_t>(rng() % 80), '\0');
+        for (char& ch : blob) {
+            ch = static_cast<char>(rng() & 0xFF);
+        }
+        try {
+            ruatc::ParseDatagram(reinterpret_cast<const std::uint8_t*>(blob.data()), blob.size());
+        } catch (...) {
+            Expect(false, "parser threw");
+        }
+    }
+#if defined(_WIN32)
+    closesocket(sock);
+#else
+    ::close(sock);
+#endif
+    server.Stop();
+}
+
+}  // namespace
+
+int main() {
+    try {
+        TestFraming();
+        TestExamples();
+        TestSeqCases();
+        TestHelloCases();
+        TestApplyRules();
+        TestTimeoutAndPose();
+        TestLimits();
+        TestEmitAndPort();
+        TestUdp();
+    } catch (const std::exception& ex) {
+        std::cerr << "FAIL exception " << ex.what() << "\n";
+        return 1;
+    }
+    if (gFailed != 0) {
+        std::cerr << gFailed << " failed\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}

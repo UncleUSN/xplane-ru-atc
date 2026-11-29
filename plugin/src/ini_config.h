@@ -20,4 +20,14 @@ std::string ReadCslPathFile(const std::string& iniPath,
                             const std::string& root,
                             bool* missing);
 
+// listen_port из ru-atc-traffic.cfg. Нет ключа или число вне 1…65535 — порт 16420.
+struct ListenPortParse {
+    int port = 16420;
+    bool used_default = true;
+    std::string reason;
+};
+
+ListenPortParse ListenPortFromText(const std::string& text);
+ListenPortParse ReadListenPortFile(const std::string& path, bool* missing);
+
 }  // namespace ruatc
