@@ -78,6 +78,46 @@ bool HasNul(const std::uint8_t* data, std::size_t size) {
     return false;
 }
 
+// nlohmann разбирает рекурсией. 32 КБ скобок переполняют стек потока,
+// и это уже не исключение C++. Глубже контракта v1 кадр не бывает.
+constexpr int kMaxJsonDepth = 32;
+
+bool NestingOk(const std::uint8_t* data, std::size_t size) {
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (std::size_t i = 0; i < size; ++i) {
+        const unsigned char ch = data[i];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (ch == '\\') {
+                escape = true;
+                continue;
+            }
+            if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_string = true;
+            continue;
+        }
+        if (ch == '{' || ch == '[') {
+            ++depth;
+            if (depth > kMaxJsonDepth) {
+                return false;
+            }
+        } else if ((ch == '}' || ch == ']') && depth > 0) {
+            --depth;
+        }
+    }
+    return true;
+}
+
 bool IsHexSession(const std::string& text) {
     if (text.size() != 16) {
         return false;
@@ -580,7 +620,8 @@ ParseOutcome ParseDatagram(const std::uint8_t* data, std::size_t size) {
         }
         if (size > static_cast<std::size_t>(kMaxPacketBytes)) {
             ParseOutcome out = Fail("too_large", "32768");
-            if (!HasNul(data, size) && Utf8Ok(data, size) && size > 0 && data[0] == '{') {
+            if (!HasNul(data, size) && Utf8Ok(data, size) && size > 0 && data[0] == '{' &&
+                NestingOk(data, size)) {
                 try {
                     const json object = json::parse(data, data + size);
                     if (object.is_object()) {
@@ -598,6 +639,9 @@ ParseOutcome ParseDatagram(const std::uint8_t* data, std::size_t size) {
             return Fail("bad_utf8", "utf-8");
         }
         if (size == 0 || data[0] != '{') {
+            return Fail("bad_json", "json");
+        }
+        if (!NestingOk(data, size)) {
             return Fail("bad_json", "json");
         }
         const std::string text(reinterpret_cast<const char*>(data), size);

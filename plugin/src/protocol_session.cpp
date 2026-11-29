@@ -105,6 +105,7 @@ void PushKeyframe(AircraftModel& aircraft, AircraftModel::Kf next) {
     aircraft.has_pose = true;
     aircraft.has_commanded_t = true;
     aircraft.last_commanded_t = next.t;
+    ++aircraft.pose_generation;
 }
 
 double Lerp(double from, double to, double alpha) {
@@ -554,7 +555,12 @@ bool Session::SamplePose(const std::string& id, double sim_now, bool paused, Ren
     if (aircraft == nullptr || !aircraft->has_pose) {
         return false;
     }
-    if (aircraft->shown_valid && (paused || sim_now == aircraft->shown_sim_t)) {
+    // Пауза держит уже показанную кинематику: сим-время стоит, поза не шагает.
+    // Новая команда в тот же sim_now, пока симулятор не на паузе, кэш не оставляет.
+    const bool cache_hit = aircraft->shown_valid &&
+                           (paused || (sim_now == aircraft->shown_sim_t &&
+                                       aircraft->shown_generation == aircraft->pose_generation));
+    if (cache_hit) {
         out.lat = aircraft->shown.lat;
         out.lon = aircraft->shown.lon;
         out.alt_ft = aircraft->shown.alt_ft;
@@ -576,6 +582,8 @@ bool Session::SamplePose(const std::string& id, double sim_now, bool paused, Ren
                 alpha = 1;
             }
             const AircraftModel::Kf& prev = aircraft->prev;
+            // Широта линейно. Курс, долгота и крен — короткой дугой:
+            // 359→1 даёт +2°, 179→−179 не идёт через нулевой меридиан.
             shown.lat = Lerp(prev.lat, curr.lat, alpha);
             shown.alt_ft = Lerp(prev.alt_ft, curr.alt_ft, alpha);
             shown.pitch = Lerp(prev.pitch, curr.pitch, alpha);
@@ -596,6 +604,7 @@ bool Session::SamplePose(const std::string& id, double sim_now, bool paused, Ren
         aircraft->shown = shown;
         aircraft->shown_sim_t = sim_now;
         aircraft->shown_valid = true;
+        aircraft->shown_generation = aircraft->pose_generation;
         out.lat = shown.lat;
         out.lon = shown.lon;
         out.alt_ft = shown.alt_ft;

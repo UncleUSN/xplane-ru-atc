@@ -142,6 +142,47 @@ void TestFraming() {
         "\"alt_ft\":3,\"heading\":4},"
         "{\"op\":\"update\",\"lat\":1}]}");
     Expect(!batch.ok && batch.has_index && batch.index == 1, "batch second item rejects whole datagram");
+    Expect(ParseText("{\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\","
+                     "\"note\":\"{{{{{{{{{{{{\"}")
+               .ok,
+           "braces inside a string are not nesting");
+    Expect(ParseText(std::string(40, '{')).code == "bad_json", "deep nesting is bad_json");
+    Expect(ParseText(std::string(static_cast<std::size_t>(ruatc::kMaxPacketBytes), '[')).code == "bad_json",
+           "max-size nesting does not crash");
+    std::string too_deep(static_cast<std::size_t>(ruatc::kMaxPacketBytes) + 64, '[');
+    Expect(ParseText(too_deep).code == "too_large", "deep oversize is too_large");
+    const std::string parts8 =
+        "{\"v\":1,\"op\":\"batch\",\"seq\":4,\"session\":\"a1b2c3d4e5f60718\",\"part\":8,\"parts\":8,\"msgs\":["
+        "{\"op\":\"remove\",\"id\":\"sbi213\"}]}";
+    Expect(ParseText(parts8).ok, "parts 8");
+    Expect(!ParseText("{\"v\":1,\"op\":\"batch\",\"seq\":4,\"session\":\"a1b2c3d4e5f60718\",\"part\":1,\"parts\":9,"
+                      "\"msgs\":[{\"op\":\"remove\",\"id\":\"sbi213\"}]}")
+                .ok,
+           "parts 9");
+    std::mt19937 rng(7);
+    for (int i = 0; i < 200; ++i) {
+        const std::size_t n = static_cast<std::size_t>(rng() % 300);
+        std::string blob(n, '\0');
+        for (char& ch : blob) {
+            ch = static_cast<char>(rng() & 0xFF);
+        }
+        if (i == 3 && !blob.empty()) {
+            blob[blob.size() / 2] = '\0';
+        }
+        if (i == 4) {
+            blob = "\xc0\x80";
+        }
+        if (i == 5) {
+            blob = "{\"v\":1";
+        }
+        try {
+            ruatc::ParseDatagram(reinterpret_cast<const std::uint8_t*>(blob.data()), blob.size());
+        } catch (...) {
+            Expect(false, "fuzz parser threw");
+        }
+    }
+    Expect(ParseText("{\"v\":1,\"op\":\"hello\",\"seq\":1,\"session\":\"a1b2c3d4e5f60718\",\"app\":\"ru-atc\"}").ok,
+           "parser still accepts hello after fuzz");
 }
 
 void TestExamples() {
@@ -368,6 +409,34 @@ void TestApplyRules() {
     }
     auto all = fresh.Ingest(many, 0, ruatc::TcasState::Owned);
     Expect(all.send_error && all.error.code == "too_many" && fresh.Aircraft().empty(), "batch of 64 rolls back");
+
+    // Часть 1 уже легла. Часть 2 с ошибкой не откатывает её и сама не применяется.
+    ruatc::Session split(kPlugin);
+    split.Ingest(Hello(1), 0, ruatc::TcasState::Owned);
+    ruatc::Datagram good_part;
+    good_part.op = "batch";
+    good_part.seq = 2;
+    good_part.part = 1;
+    good_part.parts = 2;
+    good_part.session = kSession;
+    good_part.commands.push_back(SpawnCmd("keep", 1, 2, 3, 4));
+    Expect(!split.Ingest(good_part, 0, ruatc::TcasState::Owned).send_error, "split part 1");
+    ruatc::Datagram bad_part = good_part;
+    bad_part.part = 2;
+    bad_part.commands.clear();
+    bad_part.commands.push_back(SpawnCmd("also", 1, 2, 3, 4));
+    ruatc::Command unknown = SpawnCmd("missing", 9, 9, 9, 9);
+    unknown.kind = ruatc::Command::Kind::Update;
+    bad_part.commands.push_back(unknown);
+    auto rejected = split.Ingest(bad_part, 0, ruatc::TcasState::Owned);
+    Expect(rejected.send_error && rejected.error.code == "unknown_id" && rejected.error.index == 1,
+           "bad part rejected");
+    Expect(split.Aircraft().size() == 1 && split.Aircraft()[0].id == "keep", "earlier part stays");
+    Expect(split.LastSeq() == 2, "failed part does not move last");
+    ruatc::Datagram retry = bad_part;
+    retry.commands.pop_back();
+    Expect(!split.Ingest(retry, 0, ruatc::TcasState::Owned).send_error, "part retry");
+    Expect(split.Aircraft().size() == 2, "retried part applied");
 }
 
 void TestTimeoutAndPose() {
@@ -417,6 +486,39 @@ void TestTimeoutAndPose() {
     Expect(live.SamplePose("sbi213", 13, false, pose) && std::abs(pose.heading - 10) < 1e-4, "hold after");
     Expect(std::abs(pose.lat - 57) < 1e-6, "hold last lat");
     Expect(!live.PollTimeout(t0 + std::chrono::milliseconds(200)), "fresh stamp ignores sim jump");
+
+    ruatc::Session wrap(kPlugin);
+    wrap.NoteSchemaRx(kSession, t0);
+    wrap.Ingest(Hello(1), 0, ruatc::TcasState::Owned);
+    ruatc::Command west = SpawnCmd("sbi213", 10, 179, 100, 359);
+    west.roll = -170;
+    west.on_ground = false;
+    west.t_s = 0;
+    Expect(!wrap.Ingest(One("spawn", 2, west), 0, ruatc::TcasState::Owned).send_error, "wrap spawn");
+    ruatc::Command east = west;
+    east.kind = ruatc::Command::Kind::Update;
+    east.lat = 12;
+    east.lon = -179;
+    east.heading = 1;
+    east.roll = 170;
+    east.on_ground = true;
+    east.t_s = 2;
+    Expect(!wrap.Ingest(One("update", 3, east), 2, ruatc::TcasState::Owned).send_error, "wrap update");
+    Expect(wrap.SamplePose("sbi213", 1, false, pose), "wrap sample");
+    Expect(std::abs(pose.heading) < 1e-3 || std::abs(pose.heading - 360) < 1e-3, "heading 359 to 1");
+    Expect(std::abs(std::abs(pose.lon) - 180) < 1e-2, "lon 179 to -179 short arc");
+    Expect(std::abs(pose.lat - 11) < 1e-6, "lat stays linear");
+    Expect(pose.on_ground, "on_ground jumps while the pose interpolates");
+    const double frozen_heading = pose.heading;
+    ruatc::Command later = east;
+    later.lat = 40;
+    later.heading = 90;
+    later.t_s = 1;
+    Expect(!wrap.Ingest(One("update", 4, later), 1, ruatc::TcasState::Owned).send_error, "same tick update");
+    Expect(wrap.SamplePose("sbi213", 1, true, pose) && std::abs(pose.heading - frozen_heading) < 1e-4,
+           "pause does not step onto the new pose");
+    Expect(wrap.SamplePose("sbi213", 1, false, pose) && std::abs(pose.lat - 40) < 1e-4,
+           "same sim tick shows the new pose");
 
     auto bye = Hello(4);
     bye.op = "bye";
@@ -596,11 +698,46 @@ void TestUdp() {
             Expect(false, "parser threw");
         }
     }
+    ruatc::Peer nowhere;
+    inet_pton(AF_INET, "127.0.0.1", &nowhere.addr_be);
+    nowhere.port = 1;
+    server.Send(nowhere, "x");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const std::string again =
+        "{\"v\":1,\"op\":\"heartbeat\",\"seq\":2,\"session\":\"a1b2c3d4e5f60718\"}";
+    sendto(sock, again.data(),
+#if defined(_WIN32)
+           static_cast<int>(again.size()),
+#else
+           again.size(),
+#endif
+           0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    bool saw_beat = false;
+    for (int i = 0; i < 50 && !saw_beat; ++i) {
+        for (const auto& item : server.Queue().DrainDatagrams()) {
+            if (item.datagram.op == "heartbeat") {
+                saw_beat = true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Expect(saw_beat, "recv error does not stop the socket thread");
+
 #if defined(_WIN32)
     closesocket(sock);
 #else
     ::close(sock);
 #endif
+    server.Stop();
+    server.Start([&](const std::string& id, std::chrono::steady_clock::time_point stamp) {
+        session.NoteSchemaRx(id, stamp);
+    });
+    port = 0;
+    for (int i = 0; i < 50 && port == 0; ++i) {
+        port = server.BoundPort();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Expect(port != 0, "udp rebind after stop");
     server.Stop();
 }
 

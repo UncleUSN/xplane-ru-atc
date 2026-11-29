@@ -153,6 +153,10 @@ struct AircraftModel {
     bool has_shown = false;
     double shown_sim_t = 0;
     bool shown_valid = false;
+    // Новая поза сбрасывает кэш кадра. Иначе повторный вызов в тот же sim_now
+    // рисует предыдущую точку, хотя update уже принят.
+    std::uint32_t pose_generation = 0;
+    std::uint32_t shown_generation = 0;
 };
 
 struct RenderPose {
