@@ -28,6 +28,13 @@ struct CslPackage {
 std::vector<CslPackage> DiscoverCslPackages(const std::string& plugin_root,
                                             const std::string& settings_path);
 
+// Путь для XPMPLoadCSLPackage и для каталога Resources у XPMPMultiplayerInit.
+// В CslPackage::path слэши прямые: так путь удобно сравнивать и писать в лог.
+// XPMP2 3.7.0 читает каталог пакета через XPLMGetDirectoryContents. На Windows
+// этой функции нужны обратные слэши и путь без хвостового разделителя, иначе
+// список файлов пуст и xsb_aircraft.txt «не находится».
+std::string CslPathForLoader(const std::string& utf8_path);
+
 // Виртуальный путь библиотеки X-Plane для статичного борта без анимации.
 // Узкофюзеляжный, тяжёлый или лёгкий — по типу ICAO. Неизвестный тип — узкофюзеляжный.
 const char* FallbackLibraryObject(const std::string& icao);

@@ -176,6 +176,11 @@ void StaticDraw::Apply(Plane& plane) {
     double z = 0;
     XPLMWorldToLocal(plane.pose.lat, plane.pose.lon, alt_m, &x, &y, &z);
     if (plane.pose.on_ground && probe_ != nullptr) {
+        // Проба идёт только вниз. Старт чуть выше борта: если начать с километра,
+        // луч сначала попадёт в крышу терминала, а не в перрон. Пяти метров хватает,
+        // чтобы поднять модель, которая на несколько метров ниже сетки, и не задеть
+        // кровлю. Выше борта проба не смотрит — это не Y-проба XPMP2 «только если ниже»:
+        // у статичного объекта начало координат на колёсах, его надо поставить на сетку.
         XPLMProbeInfo_t info{};
         info.structSize = sizeof(info);
         const XPLMProbeResult hit = XPLMProbeTerrainXYZ(

@@ -591,7 +591,13 @@ std::vector<std::string> LoadCslPackages(const std::string& root) {
     }
     for (const ruatc::CslPackage& package : found) {
         Debug("чтение CSL (" + package.origin + ") " + package.name + " из " + package.path);
-        const char* error = XPMPLoadCSLPackage(package.path.c_str());
+        // Прямые слэши из обхода каталога XPLMGetDirectoryContents на Windows не читает.
+        const std::string load_path = ruatc::CslPathForLoader(package.path);
+        if (load_path.empty()) {
+            Debug("пустой путь CSL, пакет пропущен: " + package.name);
+            continue;
+        }
+        const char* error = XPMPLoadCSLPackage(load_path.c_str());
         if (error != nullptr && error[0] != '\0') {
             Debug(std::string("CSL не загружен: ") + error);
             continue;
@@ -649,7 +655,8 @@ PLUGIN_API int XPluginEnable(void) {
     }
     try {
         const std::string root = PluginRoot();
-        const std::string resources = ruatc::Join(root, "Resources");
+        // Тот же вид пути, что у пакетов: родной разделитель и без хвостового слэша.
+        const std::string resources = ruatc::CslPathForLoader(ruatc::Join(root, "Resources"));
         Debug("инициализация XPMP2, ресурсы " + resources);
         const char* error = XPMPMultiplayerInit(ruatc::kLogPrefix, resources.c_str(), PrefsCallback,
                                                 kDefaultIcao, ruatc::kLogPrefix);

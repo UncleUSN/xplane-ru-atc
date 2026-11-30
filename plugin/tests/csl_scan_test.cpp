@@ -124,6 +124,18 @@ void TestDiscovery() {
     const auto* boeing_pkg = FindName(packages, "BB_Boeing");
     Expect(boeing_pkg != nullptr && boeing_pkg->origin == "plugin", "boeing origin");
     Expect(boeing_pkg != nullptr && boeing_pkg->path.find("BB_Boeing") != std::string::npos, "boeing path");
+    Expect(boeing_pkg != nullptr && boeing_pkg->path.find('\\') == std::string::npos,
+           "stored path keeps forward slashes");
+    if (boeing_pkg != nullptr) {
+        const std::string loader = ruatc::CslPathForLoader(boeing_pkg->path);
+        Expect(!loader.empty() && loader.back() != '/' && loader.back() != '\\',
+               "loader path has no trailing separator");
+#if defined(_WIN32)
+        Expect(loader.find('/') == std::string::npos, "loader path uses backslashes");
+#else
+        Expect(loader.find('\\') == std::string::npos, "loader path stays posix");
+#endif
+    }
     const auto* legacy_pkg = FindName(packages, "Legacy");
     Expect(legacy_pkg != nullptr && legacy_pkg->origin == "resources", "legacy origin");
     const auto* custom_pkg = FindName(packages, "MyPack");
@@ -156,6 +168,64 @@ void TestDiscovery() {
     fs::remove_all(root);
 }
 
+bool CaseSensitiveTree(const fs::path& dir) {
+    const fs::path lower = dir / "casesens_a";
+    const fs::path upper = dir / "casesens_A";
+    fs::create_directories(lower);
+    std::error_code error;
+    fs::create_directories(upper);
+    const fs::path canon_lower = fs::weakly_canonical(lower, error);
+    const fs::path canon_upper = fs::weakly_canonical(upper, error);
+    const bool distinct = !error && !canon_lower.empty() && canon_lower != canon_upper;
+    fs::remove_all(lower, error);
+    fs::remove_all(upper, error);
+    return distinct;
+}
+
+void TestExactFolderWins() {
+    const fs::path root = fs::temp_directory_path() / "ru-atc-csl-case";
+    fs::remove_all(root);
+    if (!CaseSensitiveTree(root)) {
+        fs::remove_all(root);
+        std::cout << "skip exact-folder test: filesystem folds case\n";
+        return;
+    }
+    const fs::path plugin = root / "X-Plane" / "Resources" / "plugins" / "ru-atc-traffic";
+    WriteFile(plugin / "csl" / "FromExact" / "xsb_aircraft.txt", "ICAO B738\n");
+    WriteFile(plugin / "CSL" / "FromOther" / "xsb_aircraft.txt", "ICAO A320\n");
+    const auto packages = ruatc::DiscoverCslPackages(plugin.generic_string(), "");
+    Expect(FindName(packages, "FromExact") != nullptr, "exact csl folder is used");
+    Expect(FindName(packages, "FromOther") == nullptr, "CSL is not used when csl exists");
+    fs::remove_all(root);
+}
+
+void TestLoaderPath() {
+    ExpectEq(ruatc::CslPathForLoader(""), "", "empty loader path");
+    ExpectEq(ruatc::CslPathForLoader("C:/XP/csl/BB/"),
+#if defined(_WIN32)
+             "C:\\XP\\csl\\BB",
+#else
+             "C:/XP/csl/BB",
+#endif
+             "strip trailing slash");
+    ExpectEq(ruatc::CslPathForLoader("C:\\XP\\csl\\BB\\"),
+#if defined(_WIN32)
+             "C:\\XP\\csl\\BB",
+#else
+             "C:\\XP\\csl\\BB",
+#endif
+             "already native");
+#if defined(_WIN32)
+    ExpectEq(ruatc::CslPathForLoader("C:/"), "C:\\", "drive root kept");
+    ExpectEq(ruatc::CslPathForLoader("C:\\"), "C:\\", "drive root backslash kept");
+    ExpectEq(ruatc::CslPathForLoader("\\\\server\\share\\csl\\"), "\\\\server\\share\\csl",
+             "unc trailing slash");
+#else
+    ExpectEq(ruatc::CslPathForLoader("/opt/csl/BB/"), "/opt/csl/BB", "posix trailing slash");
+    ExpectEq(ruatc::CslPathForLoader("/"), "/", "posix root kept");
+#endif
+}
+
 void TestFallbackChoice() {
     ExpectEq(ruatc::FallbackLibraryObject("B738"), "lib/airport/aircraft/airliners/jet_c.obj", "B738");
     ExpectEq(ruatc::FallbackLibraryObject("b738"), "lib/airport/aircraft/airliners/jet_c.obj", "b738");
@@ -181,6 +251,8 @@ void TestFallbackChoice() {
 int main() {
     try {
         TestDiscovery();
+        TestExactFolderWins();
+        TestLoaderPath();
         TestFallbackChoice();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL exception " << ex.what() << "\n";

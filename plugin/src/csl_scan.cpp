@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -154,6 +155,7 @@ std::optional<fs::path> FindChild(const fs::path& dir, const std::string& name) 
     if (dir.empty() || !fs::is_directory(dir, error)) {
         return std::nullopt;
     }
+    std::vector<fs::path> matches;
     fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, error);
     const fs::directory_iterator end;
     for (; !error && it != end; it.increment(error)) {
@@ -162,10 +164,30 @@ std::optional<fs::path> FindChild(const fs::path& dir, const std::string& name) 
             continue;
         }
         if (EqualsAscii(PathToUtf8(it->path().filename()), name)) {
-            return it->path();
+            matches.push_back(it->path());
         }
     }
-    return std::nullopt;
+    if (matches.empty()) {
+        return std::nullopt;
+    }
+    // На Linux csl и CSL — разные каталоги. Порядок directory_iterator не задан,
+    // поэтому сначала точное написание (его и просит вызов), иначе стабильное имя.
+    std::sort(matches.begin(), matches.end(), [](const fs::path& left, const fs::path& right) {
+        const std::string a = PathToUtf8(left.filename());
+        const std::string b = PathToUtf8(right.filename());
+        const std::string folded_a = LowerAscii(a);
+        const std::string folded_b = LowerAscii(b);
+        if (folded_a != folded_b) {
+            return folded_a < folded_b;
+        }
+        return a < b;
+    });
+    for (const fs::path& match : matches) {
+        if (PathToUtf8(match.filename()) == name) {
+            return match;
+        }
+    }
+    return matches.front();
 }
 
 bool HasAircraftIndex(const fs::path& dir) {
@@ -222,7 +244,14 @@ void Walk(const fs::path& dir, const std::string& origin, int depth, std::vector
         }
     }
     std::sort(children.begin(), children.end(), [](const fs::path& left, const fs::path& right) {
-        return LowerAscii(PathToUtf8(left.filename())) < LowerAscii(PathToUtf8(right.filename()));
+        const std::string a = PathToUtf8(left.filename());
+        const std::string b = PathToUtf8(right.filename());
+        const std::string folded_a = LowerAscii(a);
+        const std::string folded_b = LowerAscii(b);
+        if (folded_a != folded_b) {
+            return folded_a < folded_b;
+        }
+        return a < b;
     });
     for (const fs::path& child : children) {
         Walk(child, origin, depth + 1, out, seen);
@@ -259,6 +288,25 @@ std::string UniqueName(const std::string& base, const std::string& origin, std::
 }
 
 }  // namespace
+
+std::string CslPathForLoader(const std::string& utf8_path) {
+    std::string path = utf8_path;
+#if defined(_WIN32)
+    for (char& ch : path) {
+        if (ch == '/') {
+            ch = '\\';
+        }
+    }
+#endif
+    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) {
+        // «C:\» без хвостового слэша превращается в «C:» — это текущий каталог диска, не корень.
+        if (path.size() == 3 && path[1] == ':') {
+            break;
+        }
+        path.pop_back();
+    }
+    return path;
+}
 
 std::vector<CslPackage> DiscoverCslPackages(const std::string& plugin_root,
                                             const std::string& settings_path) {

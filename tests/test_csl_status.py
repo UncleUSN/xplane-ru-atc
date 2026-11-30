@@ -135,6 +135,17 @@ def test_app_warns_once(cfg):
     assert app.ui_q.empty()
 
 
+def test_generic_obj_ships_its_texture():
+    root = Path(__file__).resolve().parents[1]
+    folder = root / "plugin" / "csl" / "fallback"
+    obj = (folder / "generic.obj").read_text(encoding="utf-8")
+    assert "TEXTURE fallback.png" in obj
+    assert "POINT_COUNTS" in obj
+    assert "TRIS" in obj
+    texture = folder / "fallback.png"
+    assert texture.is_file() and texture.stat().st_size > 0
+
+
 def test_csl_wiki_page_is_linked():
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "wiki" / "Установка-CSL.md").read_text(encoding="utf-8")

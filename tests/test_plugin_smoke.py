@@ -343,3 +343,39 @@ def test_smoke_can_spawn_both_types_or_one():
     assert abs(apart - smoke.SIDE_M) < 1
     assert "csl=none" in smoke.format_csl({"csl": "none"})
     assert "BB_Boeing" in smoke.format_csl({"csl": "ok", "csl_packages": 1, "csl_names": ["BB_Boeing"]})
+
+
+def _pair_distance(elapsed: float) -> tuple[float, dict, dict]:
+    planes = smoke.planes_for("both")
+    left = smoke.position_for(elapsed, planes[0]["side_m"])
+    right = smoke.position_for(elapsed, planes[1]["side_m"])
+    return _haversine_m(left["lat"], left["lon"], right["lat"], right["lon"]), left, right
+
+
+def test_two_aircraft_stay_60m_apart_on_the_ground():
+    # Центры в 60 м (по 30 м в стороны от стоянки). Размах B738/A320 около 36 м.
+    apart, left, right = _pair_distance(0)
+    assert left["on_ground"] is True and right["on_ground"] is True
+    assert left["alt_ft"] == smoke.UUEE_ALT and right["alt_ft"] == smoke.UUEE_ALT
+    assert left["heading"] == smoke.UUEE_HDG and right["heading"] == smoke.UUEE_HDG
+    assert abs(apart - 60.0) < 1.0
+    assert apart > 40.0
+    track = _bearing(left["lat"], left["lon"], right["lat"], right["lon"])
+    side = (smoke.UUEE_HDG + 90.0) % 360.0
+    assert abs((track - side + 180) % 360 - 180) < 2
+    later, left_later, right_later = _pair_distance(10)
+    assert left_later["on_ground"] is True and right_later["on_ground"] is True
+    assert abs(later - 60.0) < 1.0
+    for pose in (left, right, left_later, right_later):
+        for name, lat1, lon1, lat2, lon2, width in _RUNWAYS:
+            clearance = _cross_track_m(pose["lat"], pose["lon"], lat1, lon1, lat2, lon2)
+            assert clearance > width / 2 + 70, name
+
+
+def test_unknown_type_exits_before_the_socket():
+    code = smoke.main(["--type", "B737", "--listen-port", "0", "--seconds", "0"])
+    assert code == 1
+    code = smoke.main(
+        ["--type", " B738 ", "--listen-port", "0", "--plugin-port", "9", "--hello-timeout", "0", "--seconds", "0"]
+    )
+    assert code == 2

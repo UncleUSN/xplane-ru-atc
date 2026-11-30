@@ -133,7 +133,7 @@ X-Plane 12/Resources/plugins/<любое имя>/win_x64/ru-atc-traffic.xpl
 3. `csl_path` в `ru-atc-traffic.cfg`: родитель пакетов или одна папка с индексом.
 4. `LiveTraffic/Resources/CSL`, `LiveTraffic/Resources/ShippedCSL` и `xPilot/Resources/CSL` рядом в `Resources/plugins`.
 
-Имена `csl`, `Resources`, `CSL`, `LiveTraffic` и `xPilot` ищутся без учёта регистра. Папка `fallback` пакетом не считается. Каждый найденный каталог передаётся в `XPMPLoadCSLPackage`. Тип и авиакомпания уходят в XPMP2 как есть: точное совпадение, затем `related.txt` и `Doc8643.txt` из `Resources` плагина.
+Имена `csl`, `Resources`, `CSL`, `LiveTraffic` и `xPilot` ищутся без учёта регистра. Если на диске два варианта одного имени, берётся точное написание. Папка `fallback` пакетом не считается. Каждый найденный каталог передаётся в `XPMPLoadCSLPackage`: на Windows путь переводится на обратные слэши без хвостового разделителя, иначе `XPLMGetDirectoryContents` внутри XPMP2 3.7.0 не видит `xsb_aircraft.txt`. Тип и авиакомпания уходят в XPMP2 как есть: точное совпадение, затем `related.txt` и `Doc8643.txt` из `Resources` плагина.
 
 Пустое `csl_path` — нормально. Если ключ записан несколько раз, берётся последняя строка. Файл — UTF-8; метка BOM в начале, как у Блокнота, не мешает. Пробелы в пути допустимы, кавычки вокруг значения снимаются. Ошибку чтения одного пакета плагин пишет в лог и всё равно остаётся включённым. Старый `ru-atc-traffic.ini` с тем же ключом ещё работает, пока в cfg ключа нет.
 
