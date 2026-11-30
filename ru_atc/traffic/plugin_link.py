@@ -467,6 +467,35 @@ def receive_datagrams(sock: socket.socket, bufsize: int) -> Iterator[tuple[bytes
         yield item
 
 
+# Страница вики «Установка CSL». Поле csl_names старый плагин может не прислать.
+CSL_WIKI_URL = "https://github.com/UncleUSN/xplane-ru-atc/wiki/Установка-CSL"
+
+
+def csl_warning(status: dict | None) -> str | None:
+    """Русское предупреждение, если плагин явно сообщил ``csl: none``.
+
+    Нет ключа ``csl`` — это старый кадр, предупреждения нет.
+    ``csl: ok`` и неизвестное значение тоже молчат.
+    """
+    if not isinstance(status, dict) or status.get("csl") != "none":
+        return None
+    return (
+        "Нет пакетов CSL: борта рисуются статичными моделями X-Plane, без анимации. "
+        "Как поставить Bluebell или подключить пакеты LiveTraffic и xPilot: "
+        + CSL_WIKI_URL
+    )
+
+
+def csl_names_from_status(status: dict | None) -> list[str] | None:
+    """Имена пакетов, если поле есть и это массив строк. Иначе None."""
+    if not isinstance(status, dict) or "csl_names" not in status:
+        return None
+    names = status.get("csl_names")
+    if isinstance(names, list) and all(isinstance(item, str) for item in names):
+        return list(names)
+    return None
+
+
 class PluginLink:
     """Сокет программы: слушает свой порт и с него же шлёт плагину.
 
@@ -529,6 +558,9 @@ class PluginLink:
         self._link: str | None = None
         self._plugin_ids: list[str] = []
         self._status: dict | None = None
+        self._csl: str | None = None
+        self._csl_packages: int | None = None
+        self._csl_names: list[str] | None = None
         self._errors: list[dict] = []
         self._desired: dict[str, dict] = {}
         self._queue: list[dict] = []
@@ -588,6 +620,18 @@ class PluginLink:
     @property
     def status(self) -> dict | None:
         return self._status
+
+    @property
+    def csl(self) -> str | None:
+        return self._csl
+
+    @property
+    def csl_packages(self) -> int | None:
+        return self._csl_packages
+
+    @property
+    def csl_names(self) -> list[str] | None:
+        return None if self._csl_names is None else list(self._csl_names)
 
     @property
     def next_seq(self) -> int:
@@ -966,6 +1010,10 @@ class PluginLink:
         if not isinstance(ids, list):
             return
         self._status = message
+        self._csl = message.get("csl") if message.get("csl") in ("ok", "none") else None
+        packages = message.get("csl_packages")
+        self._csl_packages = packages if isinstance(packages, int) and not isinstance(packages, bool) else None
+        self._csl_names = csl_names_from_status(message)
         self._tcas = message.get("tcas")
         self._link = link
         self._plugin_ids = [item for item in ids if isinstance(item, str)]

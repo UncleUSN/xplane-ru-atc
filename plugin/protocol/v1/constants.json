@@ -28,6 +28,8 @@
   "id_max_len": 32,
   "callsign_max_len": 8,
   "livery_max_len": 64,
+  "csl_name_max_len": 64,
+  "csl_names_max": 32,
   "detail_max_len": 200,
   "session_hex_len": 16,
   "seq_modulus": 4294967296,

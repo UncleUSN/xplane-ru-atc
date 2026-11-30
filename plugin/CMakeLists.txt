@@ -89,6 +89,16 @@ else()
   target_link_libraries(ru-atc-protocol PUBLIC Threads::Threads)
 endif()
 
+add_library(ru-atc-csl STATIC src/csl_scan.cpp)
+set_target_properties(ru-atc-csl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(ru-atc-csl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(ru-atc-csl PUBLIC cxx_std_17)
+if(MSVC)
+  target_compile_options(ru-atc-csl PRIVATE /W4 /utf-8 /EHsc)
+else()
+  target_compile_options(ru-atc-csl PRIVATE -Wall -Wextra -fvisibility=hidden)
+endif()
+
 add_library(ru-atc-ini STATIC src/ini_config.cpp)
 # Статическая библиотека попадает в .xpl (shared). Без PIC GNU ld это отвергает.
 set_target_properties(ru-atc-ini PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -103,6 +113,7 @@ endif()
 add_library(ru-atc-traffic MODULE
   src/plugin.cpp
   src/traffic_aircraft.cpp
+  src/static_draw.cpp
 )
 
 target_include_directories(ru-atc-traffic PRIVATE ${XPlaneSDK_INCLUDE_DIRS})
@@ -129,7 +140,7 @@ else()
   target_compile_options(ru-atc-traffic PRIVATE -Wall -Wextra -fvisibility=hidden)
 endif()
 
-target_link_libraries(ru-atc-traffic PRIVATE ru-atc-ini ru-atc-protocol XPMP2)
+target_link_libraries(ru-atc-traffic PRIVATE ru-atc-ini ru-atc-csl ru-atc-protocol XPMP2)
 
 if(WIN32)
   target_link_libraries(ru-atc-traffic PRIVATE XPlaneSDK::XPLM ws2_32 iphlpapi)
@@ -187,6 +198,10 @@ add_custom_command(TARGET ru-atc-traffic POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           "${CMAKE_CURRENT_SOURCE_DIR}/csl/fallback"
           "${RU_ATC_PACKAGE}/fallback"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_ATC_PACKAGE}/csl"
+  COMMAND ${CMAKE_COMMAND} -E copy
+          "${CMAKE_CURRENT_SOURCE_DIR}/csl/README.txt"
+          "${RU_ATC_PACKAGE}/csl/README.txt"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_ATC_PACKAGE}/licenses"
   COMMAND ${CMAKE_COMMAND} -E copy
           "${CMAKE_CURRENT_SOURCE_DIR}/lib/XPMP2/LICENSE"
@@ -203,6 +218,14 @@ add_custom_command(TARGET ru-atc-traffic POST_BUILD
 
 add_executable(ru-atc-ini-test tests/ini_config_test.cpp)
 target_link_libraries(ru-atc-ini-test PRIVATE ru-atc-ini)
+
+add_executable(ru-atc-csl-test tests/csl_scan_test.cpp)
+target_link_libraries(ru-atc-csl-test PRIVATE ru-atc-csl)
+if(MSVC)
+  target_compile_options(ru-atc-csl-test PRIVATE /W4 /utf-8 /EHsc)
+else()
+  target_compile_options(ru-atc-csl-test PRIVATE -Wall -Wextra)
+endif()
 
 add_executable(ru-atc-protocol-test tests/protocol_test.cpp)
 target_link_libraries(ru-atc-protocol-test PRIVATE ru-atc-protocol ru-atc-ini)
@@ -225,4 +248,5 @@ endif()
 
 enable_testing()
 add_test(NAME ini_config COMMAND ru-atc-ini-test)
+add_test(NAME csl_scan COMMAND ru-atc-csl-test)
 add_test(NAME protocol COMMAND ru-atc-protocol-test)

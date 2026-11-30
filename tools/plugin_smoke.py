@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Ручная проверка плагина в X-Plane 12.4.
 
-Шлёт hello, дожидается hello_ack и status с tcas=owned, создаёт один борт
-у UUEE и двигает его командой update на 10 Гц. Симулятор должен быть загружен,
+Шлёт hello, дожидается hello_ack и status с tcas=owned, создаёт борта
+у UUEE и двигает их командой update на 10 Гц. Симулятор должен быть загружен,
 плагин ru-atc-traffic включён. Пока ждём TCAS, раз в секунду уходит heartbeat:
 иначе через 3 с плагин забудет сессию. t_s не шлётся: это часы сима, не
 секунды скрипта, и плагин сам ставит время приёма.
 
-Без своего CSL борт всё равно появляется запасной моделью (серый бокс),
-а в status поле csl равно none. Свой каталог — ключ csl_path в
-ru-atc-traffic.cfg рядом с плагином.
+По умолчанию у стоянки два борта: B738 (SBI738) и A320 (AFL320), центры в 60 м
+друг от друга (по 30 м в стороны от курса). С пакетами csl/BB_Boeing и csl/BB_Airbus оба типа совпадают
+точно. Без CSL оба рисуются статичной моделью, в status поле csl равно none.
+Один тип: --type B738 или --type A320.
 
     python tools/plugin_smoke.py
-    python tools/plugin_smoke.py --seconds 30
+    python tools/plugin_smoke.py --type A320 --seconds 30
 
 Hello повторяется раз в секунду до 30 с. Если порт закрыт, Windows 10054
 не печатает трассировку: код выхода 2 и строка про Plugin Admin и Log.txt.
@@ -282,6 +283,52 @@ def _fly(
 
 
 UUEE_LAT, UUEE_LON = _advance(STAND_D1_LAT, STAND_D1_LON, UUEE_HDG, APRON_OFFSET_M)
+# Два борта рядом: центры в 60 м, крылья не накладываются. Сторона — вправо от курса.
+SIDE_M = 30.0
+
+SMOKE_PLANES = (
+    {"id": "sbi738", "icao_type": "B738", "airline": "SBI", "callsign": "SBI738", "side_m": -SIDE_M},
+    {"id": "afl320", "icao_type": "A320", "airline": "AFL", "callsign": "AFL320", "side_m": SIDE_M},
+)
+
+
+def planes_for(kind: str) -> list[dict]:
+    """both — B738 и A320. Иначе один тип, без бокового сдвига, на самой стоянке."""
+    key = (kind or "both").strip().upper()
+    if key == "BOTH":
+        return [dict(item) for item in SMOKE_PLANES]
+    for item in SMOKE_PLANES:
+        if item["icao_type"] == key:
+            one = dict(item)
+            one["side_m"] = 0.0
+            return [one]
+    raise ValueError("тип должен быть B738, A320 или both")
+
+
+def plane_delta(side_m: float) -> tuple[float, float]:
+    if abs(side_m) < 1e-9:
+        return 0.0, 0.0
+    lat, lon = _advance(UUEE_LAT, UUEE_LON, (UUEE_HDG + 90.0) % 360.0, side_m)
+    return lat - UUEE_LAT, lon - UUEE_LON
+
+
+def position_for(elapsed: float, side_m: float = 0.0) -> dict:
+    pose = position(elapsed)
+    dlat, dlon = plane_delta(side_m)
+    pose["lat"] += dlat
+    pose["lon"] += dlon
+    return pose
+
+
+def format_csl(status: dict) -> str:
+    if status.get("csl") == "none":
+        return "своего CSL нет: борта будут статичными моделями X-Plane, csl=none"
+    names = status.get("csl_names")
+    count = status.get("csl_packages")
+    if isinstance(names, list) and names:
+        shown = ", ".join(str(name) for name in names)
+        return f"CSL пакетов {count}: {shown}"
+    return f"CSL: {status.get('csl')}, пакетов {count}"
 
 
 def position(elapsed: float) -> dict:
@@ -323,10 +370,15 @@ def position(elapsed: float) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Один борт у UUEE для проверки ru-atc-traffic")
+    parser = argparse.ArgumentParser(description="Борта у UUEE для проверки ru-atc-traffic")
     parser.add_argument("--plugin-port", type=int, default=PLUGIN_PORT)
     parser.add_argument("--listen-port", type=int, default=LISTEN_PORT)
-    parser.add_argument("--seconds", type=float, default=60, help="сколько секунд двигать борт")
+    parser.add_argument("--seconds", type=float, default=60, help="сколько секунд двигать борта")
+    parser.add_argument(
+        "--type",
+        default="both",
+        help="B738, A320 или both (по умолчанию оба, рядом на стоянке)",
+    )
     parser.add_argument(
         "--hello-timeout",
         type=float,
@@ -334,6 +386,11 @@ def main(argv: list[str] | None = None) -> int:
         help="сколько секунд повторять hello, если плагин молчит",
     )
     args = parser.parse_args(argv)
+    try:
+        planes = planes_for(args.type)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     try:
         smoke = Smoke(args.plugin_port, args.listen_port)
@@ -359,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
             print(plugin_silent_message(PLUGIN_HOST, args.plugin_port), file=sys.stderr)
             return 2
         print(f"плагин {ack.get('plugin_version')}, сессия плагина {ack.get('plugin_session')}")
-        print("смотрите на стоянку 1 терминала D, борт SBI213, курс 263, сначала руление")
+        shown = ", ".join(f"{item['callsign']} ({item['icao_type']})" for item in planes)
+        print(f"смотрите на стоянку 1 терминала D: {shown}, курс 263, сначала руление")
 
         owned = None
         told_csl = False
@@ -373,8 +431,8 @@ def main(argv: list[str] | None = None) -> int:
             status = smoke.recv(0.2)
             if status is None or status.get("op") != "status" or status.get("session") != smoke.session:
                 continue
-            if not told_csl and status.get("csl") == "none":
-                print("своего CSL нет: борт будет запасным боксом, csl=none")
+            if not told_csl and status.get("csl") in ("none", "ok"):
+                print(format_csl(status))
                 told_csl = True
             if status.get("tcas") == "owned":
                 owned = status
@@ -384,21 +442,23 @@ def main(argv: list[str] | None = None) -> int:
             print("TCAS так и не стал owned. Отключите другой трафик и повторите.", file=sys.stderr)
             return 1
 
-        smoke.send(
-            "spawn",
-            id="sbi213",
-            icao_type="B738",
-            airline="SBI",
-            callsign="SBI213",
-            lat=UUEE_LAT,
-            lon=UUEE_LON,
-            alt_ft=UUEE_ALT,
-            heading=UUEE_HDG,
-            on_ground=True,
-            gear=1,
-            lights={"taxi": True, "landing": False, "beacon": True, "strobe": False, "nav": True},
-        )
-        print("  -> spawn sbi213 у UUEE")
+        for plane in planes:
+            pose = position_for(0, plane["side_m"])
+            smoke.send(
+                "spawn",
+                id=plane["id"],
+                icao_type=plane["icao_type"],
+                airline=plane["airline"],
+                callsign=plane["callsign"],
+                lat=pose["lat"],
+                lon=pose["lon"],
+                alt_ft=UUEE_ALT,
+                heading=UUEE_HDG,
+                on_ground=True,
+                gear=1,
+                lights={"taxi": True, "landing": False, "beacon": True, "strobe": False, "nav": True},
+            )
+            print(f"  -> spawn {plane['id']} {plane['icao_type']} у UUEE")
         spawn_deadline = time.monotonic() + 1.0
         while time.monotonic() < spawn_deadline:
             message = smoke.recv(0.2)
@@ -415,8 +475,9 @@ def main(argv: list[str] | None = None) -> int:
             if elapsed >= args.seconds:
                 break
             if now >= next_tick:
-                pose = position(elapsed)
-                smoke.send("update", id="sbi213", **pose)
+                for plane in planes:
+                    pose = position_for(elapsed, plane["side_m"])
+                    smoke.send("update", id=plane["id"], **pose)
                 next_tick += period
             message = smoke.recv(max(0.0, min(period, next_tick - time.monotonic())))
             if message and message.get("op") == "error":

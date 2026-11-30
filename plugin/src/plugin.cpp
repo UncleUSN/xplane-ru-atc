@@ -1,9 +1,11 @@
 // Плагин трафика: UDP v1 в отдельном потоке, борта XPMP2 только из flight loop.
 
+#include "csl_scan.h"
 #include "ini_config.h"
 #include "protocol_emit.h"
 #include "protocol_limits.h"
 #include "protocol_session.h"
+#include "static_draw.h"
 #include "traffic_aircraft.h"
 #include "udp_server.h"
 
@@ -20,20 +22,12 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace {
 
@@ -43,7 +37,6 @@ constexpr const char* kDescription =
 constexpr const char* kDefaultIcao = "B738";
 constexpr const char* kIniName = "ru-atc-traffic.ini";
 constexpr const char* kCfgName = "ru-atc-traffic.cfg";
-constexpr const char* kFallbackDir = "fallback";
 
 bool gXpmpReady = false;
 std::string gPluginSession;
@@ -76,52 +69,6 @@ std::string MakePluginSession() {
         std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(ticks));
         return buf;
     }
-}
-
-std::filesystem::path PathFromUtf8(const std::string& text) {
-#if defined(_WIN32)
-    if (text.empty()) {
-        return {};
-    }
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-                                         static_cast<int>(text.size()), nullptr, 0);
-    if (size <= 0) {
-        return std::filesystem::path(text);
-    }
-    std::wstring wide(static_cast<std::size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-                        wide.data(), size);
-    return std::filesystem::path(wide);
-#else
-    return std::filesystem::path(text);
-#endif
-}
-
-int CountCslPackages(const std::string& root) {
-    namespace fs = std::filesystem;
-    const fs::path base = PathFromUtf8(root);
-    std::error_code error;
-    if (root.empty() || !fs::exists(base, error)) {
-        return 0;
-    }
-    int count = 0;
-    const auto walk = [&](auto&& self, const fs::path& dir, int depth) -> void {
-        if (depth > 5) {
-            return;
-        }
-        std::error_code local;
-        for (fs::directory_iterator it(dir, local), end; !local && it != end; it.increment(local)) {
-            const fs::path entry = it->path();
-            std::error_code status_error;
-            if (it->is_directory(status_error)) {
-                self(self, entry, depth + 1);
-            } else if (entry.filename() == "xsb_aircraft.txt") {
-                ++count;
-            }
-        }
-    };
-    walk(walk, base, 0);
-    return count;
 }
 
 std::string PluginRoot() {
@@ -200,11 +147,19 @@ std::string CurrentOwner() {
 
 class Bridge : public ruatc::PoseSink {
 public:
-    Bridge(int port, int csl_packages)
-        : port_(port), csl_packages_(csl_packages), session_(gPluginSession), udp_(port_) {
+    Bridge(int port, std::vector<std::string> csl_names, std::string plugin_root)
+        : port_(port),
+          csl_names_(std::move(csl_names)),
+          plugin_root_(std::move(plugin_root)),
+          session_(gPluginSession),
+          udp_(port_) {
         session_.SetOutSeq(gNextOutSeq);
         dr_time_ = XPLMFindDataRef("sim/time/total_running_time_sec");
         dr_paused_ = XPLMFindDataRef("sim/time/paused");
+        if (csl_names_.empty()) {
+            static_draw_ = std::make_unique<ruatc::StaticDraw>(plugin_root_);
+            Debug("пакетов CSL нет, борта — статичные объекты библиотеки X-Plane");
+        }
     }
 
     void Start() {
@@ -233,6 +188,10 @@ public:
         }
         udp_.Stop();
         planes_.clear();
+        if (static_draw_) {
+            static_draw_->Shutdown();
+            static_draw_.reset();
+        }
         ReleaseTcas();
         gNextOutSeq = session_.PeekOutSeq();
         ruatc::SetPoseSink(nullptr);
@@ -329,6 +288,7 @@ private:
                 now - last_status_ >= std::chrono::duration<double>(ruatc::kStatusPeriodS)) {
                 SendStatus(peer_);
             }
+            RefreshStatic();
         } catch (const std::exception& ex) {
             Debug(std::string("flight loop: ") + ex.what());
         } catch (...) {
@@ -405,6 +365,10 @@ private:
     }
 
     bool SyncAircraft() {
+        if (static_draw_) {
+            RefreshStatic();
+            return true;
+        }
         std::map<std::string, const ruatc::AircraftModel*> wanted;
         for (const auto& model : session_.Aircraft()) {
             wanted.emplace(model.id, &model);
@@ -525,7 +489,8 @@ private:
         view.loaded = true;
         view.sim_time_s = SimTime();
         view.paused = Paused();
-        view.csl_packages = csl_packages_;
+        view.csl_packages = static_cast<int>(csl_names_.size());
+        view.csl_names = csl_names_;
         view.tcas = tcas_;
         view.tcas_owner = tcas_owner_;
         view.aircraft_ids = session_.AircraftIds();
@@ -565,8 +530,33 @@ private:
         Debug(line);
     }
 
+    void RefreshStatic() {
+        if (!static_draw_) {
+            return;
+        }
+        std::vector<std::string> ids;
+        for (const auto& model : session_.Aircraft()) {
+            ids.push_back(model.id);
+            ruatc::RenderPose pose;
+            if (!session_.SamplePose(model.id, SimTime(), Paused(), pose)) {
+                pose.lat = model.curr.lat;
+                pose.lon = model.curr.lon;
+                pose.alt_ft = model.curr.alt_ft;
+                pose.heading = model.curr.heading;
+                pose.pitch = model.curr.pitch;
+                pose.roll = model.curr.roll;
+                pose.on_ground = model.on_ground;
+                pose.gear = model.gear;
+            }
+            static_draw_->Update(model.id, model.icao_type, pose);
+        }
+        static_draw_->Retain(ids);
+    }
+
     int port_ = ruatc::kPluginPort;
-    int csl_packages_ = 0;
+    std::vector<std::string> csl_names_;
+    std::string plugin_root_;
+    std::unique_ptr<ruatc::StaticDraw> static_draw_;
     std::string create_error_;
     ruatc::Session session_;
     ruatc::UdpServer udp_;
@@ -588,36 +578,43 @@ void PlanesAvailable(void* /*refcon*/) {
     }
 }
 
-void LoadFallback(const std::string& root) {
-    // Без единого CSL XPMP2 бросает исключение из конструктора Aircraft.
-    // Пакет fallback — одна модель ZZZZ. Точное совпадение чужого ICAO её побеждает.
-    const std::string path = ruatc::Join(root, kFallbackDir);
-    const char* error = XPMPLoadCSLPackage(path.c_str());
-    if (error != nullptr && error[0] != '\0') {
-        Debug(std::string("запасная модель не загружена: ") + error);
-        return;
+std::vector<std::string> LoadCslPackages(const std::string& root) {
+    // XPMPLoadCSLPackage — точка входа XPMP2. Подбор модели по типу и авиакомпании
+    // делает библиотека: related.txt и Doc8643.txt лежат в Resources плагина.
+    // Каталоги только читаются, пакеты LiveTraffic и xPilot не копируются и не правятся.
+    const std::string settings = ReadCslPath(root);
+    const std::vector<ruatc::CslPackage> found = ruatc::DiscoverCslPackages(root, settings);
+    std::vector<std::string> names;
+    if (found.empty()) {
+        Debug("пакеты CSL не найдены (csl, Resources/CSL, csl_path, LiveTraffic, xPilot)");
+        return names;
     }
-    Debug("запасная модель загружена");
-}
-
-int LoadCsl(const std::string& root) {
-    const std::string path = ReadCslPath(root);
-    if (path.empty()) {
-        Debug("путь CSL не задан (csl_path в " + std::string(kCfgName) + ")");
-        return 0;
+    for (const ruatc::CslPackage& package : found) {
+        Debug("чтение CSL (" + package.origin + ") " + package.name + " из " + package.path);
+        // Прямые слэши из обхода каталога XPLMGetDirectoryContents на Windows не читает.
+        const std::string load_path = ruatc::CslPathForLoader(package.path);
+        if (load_path.empty()) {
+            Debug("пустой путь CSL, пакет пропущен: " + package.name);
+            continue;
+        }
+        const char* error = XPMPLoadCSLPackage(load_path.c_str());
+        if (error != nullptr && error[0] != '\0') {
+            Debug(std::string("CSL не загружен: ") + error);
+            continue;
+        }
+        names.push_back(package.name);
     }
-    Debug("чтение CSL из " + path);
-    const char* error = XPMPLoadCSLPackage(path.c_str());
-    if (error != nullptr && error[0] != '\0') {
-        Debug(std::string("CSL не загружен: ") + error);
-        return 0;
+    if (names.empty()) {
+        Debug("ни один пакет CSL не открылся");
+        return names;
     }
-    int packages = CountCslPackages(path);
-    if (packages <= 0 && XPMPGetNumberOfInstalledModels() > 0) {
-        packages = 1;
+    std::string list = names.front();
+    for (std::size_t i = 1; i < names.size(); ++i) {
+        list += ", ";
+        list += names[i];
     }
-    Debug("CSL прочитан, пакетов " + std::to_string(packages));
-    return packages < 0 ? 0 : packages;
+    Debug("CSL прочитан, пакетов " + std::to_string(names.size()) + ": " + list);
+    return names;
 }
 
 }  // namespace
@@ -658,7 +655,8 @@ PLUGIN_API int XPluginEnable(void) {
     }
     try {
         const std::string root = PluginRoot();
-        const std::string resources = ruatc::Join(root, "Resources");
+        // Тот же вид пути, что у пакетов: родной разделитель и без хвостового слэша.
+        const std::string resources = ruatc::CslPathForLoader(ruatc::Join(root, "Resources"));
         Debug("инициализация XPMP2, ресурсы " + resources);
         const char* error = XPMPMultiplayerInit(ruatc::kLogPrefix, resources.c_str(), PrefsCallback,
                                                 kDefaultIcao, ruatc::kLogPrefix);
@@ -668,15 +666,14 @@ PLUGIN_API int XPluginEnable(void) {
             return 0;
         }
         gXpmpReady = true;
-        const int packages = LoadCsl(root);
-        LoadFallback(root);
+        const std::vector<std::string> names = LoadCslPackages(root);
         bool missing = false;
         const ruatc::ListenPortParse port =
             ruatc::ReadListenPortFile(ruatc::Join(root, kCfgName), &missing);
         if (port.used_default) {
             Debug(port.reason + ", порт " + std::to_string(port.port));
         }
-        gBridge = new Bridge(port.port, packages);
+        gBridge = new Bridge(port.port, names, root);
         gBridge->Start();
         return 1;
     } catch (const std::exception& ex) {

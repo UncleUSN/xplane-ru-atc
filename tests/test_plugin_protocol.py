@@ -59,6 +59,9 @@ def test_schema_limits_match_constants(schema, constants):
     assert defs["errorCode"]["enum"] == constants["error_codes"]
     assert defs["batchCore"]["properties"]["msgs"]["maxItems"] == constants["max_batch_messages"]
     assert defs["statusCore"]["properties"]["csl"]["enum"] == constants["csl_values"]
+    assert defs["statusCore"]["properties"]["csl_names"]["maxItems"] == constants["csl_names_max"]
+    assert defs["statusCore"]["properties"]["csl_names"]["items"]["maxLength"] == constants["csl_name_max_len"]
+    assert "csl_names" not in defs["statusCore"]["required"]
     assert defs["statusCore"]["properties"]["tcas"]["enum"] == constants["tcas_values"]
     assert defs["statusCore"]["properties"]["link"]["enum"] == constants["link_values"]
     assert defs["helloCore"]["properties"]["app"]["const"] == constants["app_name"]
@@ -343,6 +346,7 @@ def _worst_status(constants, session):
         "paused": True,
         "csl": "ok",
         "csl_packages": 999,
+        "csl_names": ["N" * constants["csl_name_max_len"] for _ in range(constants["csl_names_max"])],
         "tcas": "busy",
         "tcas_owner": "O" * 256,
         "aircraft": constants["max_aircraft"],

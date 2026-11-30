@@ -614,6 +614,23 @@ void TestEmitAndPort() {
     view.aircraft_ids = {"sbi213"};
     const auto busy = nlohmann::json::parse(ruatc::EmitStatus(view));
     Expect(busy["tcas_owner"] == "unknown" && busy["csl"] == "none" && busy["csl_packages"] == 0, "busy owner");
+    Expect(busy["csl_names"].empty(), "none clears names");
+
+    view.csl_packages = 2;
+    view.csl_names = {"BB_Airbus", "BB_Boeing"};
+    view.tcas = ruatc::TcasState::Owned;
+    view.tcas_owner.clear();
+    const auto named = nlohmann::json::parse(ruatc::EmitStatus(view));
+    Expect(named["csl"] == "ok" && named["csl_packages"] == 2, "named packages");
+    Expect(named["csl_names"].size() == 2 && named["csl_names"][0] == "BB_Airbus" &&
+               named["csl_names"][1] == "BB_Boeing",
+           "csl names");
+    std::string long_name(80, 'B');
+    view.csl_names = {long_name, ""};
+    view.csl_packages = 1;
+    const auto clipped = nlohmann::json::parse(ruatc::EmitStatus(view));
+    Expect(clipped["csl_names"].size() == 1 && clipped["csl_names"][0].get<std::string>().size() == 64,
+           "csl name clipped");
 
     auto port = ruatc::ListenPortFromText("# comment\nlisten_port=16420\n");
     Expect(port.port == 16420 && !port.used_default, "cfg port");

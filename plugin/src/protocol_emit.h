@@ -18,6 +18,7 @@ struct StatusView {
     double sim_time_s = 0;
     bool paused = false;
     int csl_packages = 0;
+    std::vector<std::string> csl_names;
     TcasState tcas = TcasState::Released;
     std::string tcas_owner;
     std::vector<std::string> aircraft_ids;
