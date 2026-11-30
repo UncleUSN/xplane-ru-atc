@@ -71,6 +71,9 @@ def run_tk(app):
     nav_var = tk.StringVar(value="")
     tk.Label(full, textvariable=nav_var, fg="#808080", bg=bg, font=small, anchor="w", justify="left",
              wraplength=1060).pack(fill="x", padx=12)
+    csl_var = tk.StringVar(value="")
+    tk.Label(full, textvariable=csl_var, fg="#ce9178", bg=bg, font=font, anchor="w", justify="left",
+             wraplength=1060).pack(fill="x", padx=12)
 
     log = scrolledtext.ScrolledText(full, bg="#111", fg=fg, font=font, wrap="word", height=20)
     log.pack(fill="both", expand=True, padx=8, pady=4)
@@ -139,6 +142,9 @@ def run_tk(app):
     tk.Label(compact, textvariable=c_plan, fg="#c586c0", bg="#101010", font=small, anchor="w").pack(fill="x", padx=4)
     c_nav = tk.StringVar(value="")
     tk.Label(compact, textvariable=c_nav, fg="#808080", bg="#101010", font=small, anchor="w").pack(fill="x", padx=4)
+    c_csl = tk.StringVar(value="")
+    tk.Label(compact, textvariable=c_csl, fg="#ce9178", bg="#101010", font=small, anchor="w",
+             justify="left", wraplength=420).pack(fill="x", padx=4)
 
     # перетаскивание безрамочной панели мышью
     drag = {"x": 0, "y": 0}
@@ -191,6 +197,10 @@ def run_tk(app):
                 elif kind == "info":
                     add(f"ℹ {p}", "info")
                 elif kind == "hint_text":
+                    add(f"⚠ {p}", "hint")
+                elif kind == "csl_warning":
+                    csl_var.set(str(p))
+                    c_csl.set(str(p))
                     add(f"⚠ {p}", "hint")
                 elif kind == "ui_cmd":
                     win.command(p)

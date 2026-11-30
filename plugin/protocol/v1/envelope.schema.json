@@ -283,6 +283,11 @@
         "paused": {"type": "boolean"},
         "csl": {"enum": ["ok", "none"]},
         "csl_packages": {"type": "integer", "minimum": 0},
+        "csl_names": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "minLength": 1, "maxLength": 64}
+        },
         "tcas": {"enum": ["owned", "busy", "released", "pending"]},
         "tcas_owner": {"type": "string", "maxLength": 256},
         "aircraft": {"$ref": "#/$defs/aircraftCount"},
@@ -392,7 +397,10 @@
             "required": ["csl"]
           },
           "then": {
-            "properties": {"csl_packages": {"const": 0}}
+            "properties": {
+              "csl_packages": {"const": 0},
+              "csl_names": {"maxItems": 0}
+            }
           }
         }
       ]

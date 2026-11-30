@@ -55,6 +55,7 @@ class App:
     def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False):
         self.cfg = cfg
         self.plugin_link = None
+        self._csl_warned = False
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
@@ -234,7 +235,22 @@ class App:
                 for txt in self.pilot_bot.step(s):
                     self.pilot_says(txt)
             self.ui_q.put(("state", (s, self.ctl.status(), getattr(self.source, "error", None))))
+            self._note_csl()
             time.sleep(0.5)
+
+    def _note_csl(self) -> None:
+        """Один раз показать, что плагин рисует борта без CSL."""
+        link = self.plugin_link
+        if link is None or self._csl_warned:
+            return
+        from .traffic.plugin_link import csl_warning
+
+        text = csl_warning(getattr(link, "status", None))
+        if not text:
+            return
+        self._csl_warned = True
+        log.warning("%s", text)
+        self.ui_q.put(("csl_warning", text))
 
     def _load_navdata(self) -> None:
         from .navdata.service import prepare_navdata

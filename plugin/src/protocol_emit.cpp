@@ -22,6 +22,20 @@ std::string Dump(const json& value) {
     return value.dump(-1, ' ', false);
 }
 
+std::string ClipName(std::string text) {
+    if (text.size() <= static_cast<std::size_t>(kCslNameMaxLen)) {
+        return text;
+    }
+    text.resize(static_cast<std::size_t>(kCslNameMaxLen));
+    while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) {
+        text.pop_back();
+    }
+    if (!text.empty() && (static_cast<unsigned char>(text.back()) & 0x80) != 0) {
+        text.pop_back();
+    }
+    return text;
+}
+
 json ErrorItem(const StatusError& error) {
     json item = json::object();
     item["code"] = error.code;
@@ -87,6 +101,18 @@ std::string EmitStatus(const StatusView& view) {
         owner = "unknown";
     }
     const char* csl = packages > 0 ? "ok" : "none";
+    json names = json::array();
+    if (packages > 0) {
+        for (const std::string& raw : view.csl_names) {
+            if (names.size() >= static_cast<std::size_t>(kCslNamesMax)) {
+                break;
+            }
+            std::string name = ClipName(raw);
+            if (!name.empty()) {
+                names.push_back(std::move(name));
+            }
+        }
+    }
     if (static_cast<int>(ids.size()) > kMaxAircraft) {
         ids.resize(static_cast<std::size_t>(kMaxAircraft));
     }
@@ -115,6 +141,7 @@ std::string EmitStatus(const StatusView& view) {
     message["paused"] = view.paused;
     message["csl"] = csl;
     message["csl_packages"] = packages;
+    message["csl_names"] = std::move(names);
     message["tcas"] = TcasName(tcas);
     message["tcas_owner"] = owner;
     message["aircraft"] = static_cast<int>(ids.size());

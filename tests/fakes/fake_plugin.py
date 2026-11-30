@@ -101,6 +101,8 @@ class FakePlugin:
         self.link = "idle"
         self.csl = "ok"
         self.csl_packages = 1
+        # None — поле не слать, как плагин без csl_names. Список — слать, в том числе пустой.
+        self.csl_names: list[str] | None = None
         self.sim_time_s = 0
         self.paused = False
         self.peer = None
@@ -163,6 +165,20 @@ class FakePlugin:
         self._check_silence()
         self._retry_tcas()
         self._periodic_status()
+
+    def set_csl(self, csl: str, packages: int | None = None, names: list[str] | None = None) -> None:
+        """Состояние CSL в следующем status. ``none`` обнуляет число пакетов."""
+        if csl not in ("ok", "none"):
+            raise ValueError(csl)
+        self.csl = csl
+        if csl == "none":
+            self.csl_packages = 0
+            self.csl_names = [] if names is None else list(names)
+        else:
+            self.csl_packages = 1 if packages is None else int(packages)
+            self.csl_names = list(names) if names is not None else []
+        if self.session and self.peer:
+            self._send(self._status_message(self.session))
 
     def set_tcas(self, tcas: str, owner: str = "") -> None:
         if tcas not in self.c["tcas_values"]:
@@ -419,7 +435,7 @@ class FakePlugin:
 
     def _status_message(self, session: str) -> dict:
         ids = list(self.aircraft)
-        return {
+        message = {
             "v": self.c["protocol"],
             "op": "status",
             "seq": self._take_tx(),
@@ -439,6 +455,9 @@ class FakePlugin:
             "link": self.link,
             "errors": [dict(item) for item in self._error_items],
         }
+        if self.csl_names is not None:
+            message["csl_names"] = list(self.csl_names)
+        return message
 
     def _remember(self, item: dict) -> None:
         self._error_items.append(dict(item))

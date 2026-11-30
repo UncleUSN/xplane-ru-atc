@@ -328,3 +328,18 @@ def test_climb_uses_fpm_and_keeps_horizontal_speed():
     assert abs(moved - expect) / expect < 0.03
     climb = math.degrees(math.atan2(gained * 0.3048, moved))
     assert climb < 20
+
+
+def test_smoke_can_spawn_both_types_or_one():
+    both = smoke.planes_for("both")
+    assert [item["icao_type"] for item in both] == ["B738", "A320"]
+    assert both[0]["side_m"] == -smoke.SIDE_M
+    assert both[1]["side_m"] == smoke.SIDE_M
+    only = smoke.planes_for("a320")
+    assert len(only) == 1 and only[0]["icao_type"] == "A320" and only[0]["side_m"] == 0
+    home = smoke.position(0)
+    shifted = smoke.position_for(0, smoke.SIDE_M)
+    apart = _haversine_m(home["lat"], home["lon"], shifted["lat"], shifted["lon"])
+    assert abs(apart - smoke.SIDE_M) < 1
+    assert "csl=none" in smoke.format_csl({"csl": "none"})
+    assert "BB_Boeing" in smoke.format_csl({"csl": "ok", "csl_packages": 1, "csl_names": ["BB_Boeing"]})
