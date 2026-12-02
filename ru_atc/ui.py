@@ -21,6 +21,11 @@ def run_tk(app):
     root = tk.Tk()
     root.title(window_title())
     root.configure(bg="#1e1e1e")
+    menubar = tk.Menu(root)
+    traffic_menu = tk.Menu(menubar, tearoff=0)
+    traffic_menu.add_command(label="Сценарий UUEE", command=app.start_traffic_poc)
+    menubar.add_cascade(label="Трафик", menu=traffic_menu)
+    root.configure(menu=menubar)
     fg, bg = "#e0e0e0", "#1e1e1e"
     font = ("Segoe UI", 10) if sys.platform == "win32" else ("DejaVu Sans", 10)
     small = (font[0], 9)
