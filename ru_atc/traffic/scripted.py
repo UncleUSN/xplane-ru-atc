@@ -5,8 +5,10 @@
 это поле не уходит, плагин сам ставит время приёма.
 
 Курс на отрезке, у которого есть длина, — азимут от левой точки к правой.
-Нос смотрит вдоль маршрута и не доворачивает заранее на длинной прямой.
-Если точки совпадают, курс идёт короткой дугой от одного заданного
+На длинной прямой нос не уходит к следующему повороту: к новому азимуту
+он доворачивает короткой дугой только у узла, не дольше четырёх секунд
+и не больше половины соседних отрезков. Через 0°/360° дуга идёт коротким
+путём. Если точки совпадают, курс идёт короткой дугой от одного заданного
 значения к другому. После последней точки поза держится.
 
 Шасси, закрылки, признак земли и огни — флаги точки, время которой уже
@@ -49,6 +51,10 @@ _LIGHT_DEFAULTS = {
 }
 # Короче метра — это стоянка или доворот на месте, курс берём из точки.
 _STILL_M = 1.0
+# Доворот у узла. Дальше по длинной прямой нос уже смотрит вдоль неё.
+_TURN_WINDOW_S = 4.0
+# Меньше градуса сглаживать нечего: это шум азимута, не поворот.
+_HEADING_BLEND_DEG = 1.0
 
 
 @dataclass(frozen=True)
@@ -125,11 +131,23 @@ def describe(scenario: Scenario) -> str:
     return f"Сценарий {where}: " + ", ".join(parts) + "."
 
 
+def _scenario_file(path: Path | str) -> Path:
+    """Файл сценария. Строка с ``\\`` — путь Windows, не имя с обратной чертой."""
+    file = Path(path)
+    if file.exists() or "\\" not in str(path):
+        return file
+    alt = Path(str(path).replace("\\", "/"))
+    return alt if alt.exists() else file
+
+
 def load_scenario(path: Path | str) -> Scenario:
     """Прочитать сценарий. Ошибка — ``ValueError`` по-русски, без частичного борта."""
-    file = Path(path)
+    file = _scenario_file(path)
     try:
-        raw = yaml.safe_load(file.read_text(encoding="utf-8"))
+        # utf-8-sig: редактор Windows может сохранить сценарий с BOM.
+        raw = yaml.safe_load(file.read_text(encoding="utf-8-sig"))
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"сценарий не в UTF-8: {file}") from exc
     except OSError as exc:
         raise ValueError(f"сценарий не читается: {file}") from exc
     if not isinstance(raw, dict):
@@ -182,10 +200,7 @@ def sample_aircraft(aircraft: ScriptedAircraft, t_s: float) -> Waypoint:
     u = 0.0 if span <= 0 else (t_s - left.t_s) / span
     lat = left.lat + (right.lat - left.lat) * u
     lon = _lerp_circle(left.lon, right.lon, u, 180.0)
-    if _meters(left.lat, left.lon, right.lat, right.lon) >= _STILL_M:
-        heading = bearing_deg(left.lat, left.lon, right.lat, right.lon)
-    else:
-        heading = _lerp_circle(left.heading, right.heading, u, 0.0)
+    heading = _heading_at(points, index, t_s, u)
     return Waypoint(
         t_s=t_s,
         lat=lat,
@@ -232,6 +247,9 @@ class ScriptedTraffic:
     ``clock`` — монотонные секунды. ``start`` поднимает поток. Без ``start``
     кадр считается вызовом ``tick``: так тест не ждёт настоящие секунды.
     ``seek`` сдвигает только часы сценария, сокет не трогает.
+    ``close`` останавливает поток и шлёт ``remove`` по каждому борту: пока
+    сокет жив, борта не остаются в симе до таймаута. ``bye`` при выходе
+    программы снимает их ещё раз.
     """
 
     def __init__(
@@ -250,6 +268,8 @@ class ScriptedTraffic:
         self._spawned: set[str] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._tick_lock = threading.Lock()
+        self._closed = False
         self._reported = False
         self._done = False
 
@@ -262,7 +282,7 @@ class ScriptedTraffic:
             self._done = False
 
     def start(self) -> None:
-        if self._thread is not None:
+        if self._closed or self._thread is not None:
             return
         self._origin = self._clock()
         self._stop.clear()
@@ -275,9 +295,24 @@ class ScriptedTraffic:
         self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        with self._tick_lock:
+            self._closed = True
+            spawned = list(self._spawned)
+            self._spawned.clear()
+        for ident in spawned:
+            try:
+                self.link.remove(ident)
+            except Exception:
+                log.exception("снятие борта %s", ident)
 
     def tick(self) -> None:
         """Один кадр: по спавну на борт, дальше ``update`` текущей позы."""
+        with self._tick_lock:
+            if self._closed:
+                return
+            self._tick_locked()
+
+    def _tick_locked(self) -> None:
         now = self.elapsed()
         if not self._done and now >= self.scenario.duration_s:
             self._done = True
@@ -362,8 +397,8 @@ def _aircraft(item, index: int, constants: dict) -> ScriptedAircraft:
         raise ValueError(f"{ident}: нужна хотя бы одна точка")
     points = tuple(_point(raw, ident, i) for i, raw in enumerate(points_raw))
     for prev, nxt in zip(points, points[1:]):
-        if nxt.t_s < prev.t_s:
-            raise ValueError(f"{ident}: время точек идёт назад")
+        if nxt.t_s <= prev.t_s:
+            raise ValueError(f"{ident}: время точек должно расти")
     return ScriptedAircraft(
         ident, icao, callsign, points,
         airline=airline, mode_s=mode_s,
@@ -442,3 +477,39 @@ def _lerp_circle(a: float, b: float, u: float, center: float) -> float:
     if center == 0.0:
         return value % 360.0
     return (value + 180.0) % 360.0 - 180.0
+
+
+def _segment_heading(left: Waypoint, right: Waypoint, u: float) -> float:
+    if _meters(left.lat, left.lon, right.lat, right.lon) >= _STILL_M:
+        return bearing_deg(left.lat, left.lon, right.lat, right.lon) % 360.0
+    return _lerp_circle(left.heading, right.heading, u, 0.0) % 360.0
+
+
+def _heading_at(points: tuple[Waypoint, ...], index: int, t_s: float, u: float) -> float:
+    """Азимут отрезка. На узле с новым курсом — короткая дуга, не скачок."""
+    heading = _segment_heading(points[index], points[index + 1], u)
+    for node in (index, index + 1):
+        blended = _corner_heading(points, node, t_s)
+        if blended is not None:
+            return blended % 360.0
+    return heading % 360.0
+
+
+def _corner_heading(points: tuple[Waypoint, ...], node: int, t_s: float) -> float | None:
+    if not 0 < node < len(points) - 1:
+        return None
+    prev, here, nxt = points[node - 1], points[node], points[node + 1]
+    arrive = _segment_heading(prev, here, 1.0)
+    leave = _segment_heading(here, nxt, 0.0)
+    delta = (leave - arrive + 180.0) % 360.0 - 180.0
+    if abs(delta) < _HEADING_BLEND_DEG:
+        return None
+    before = here.t_s - prev.t_s
+    after = nxt.t_s - here.t_s
+    window = min(_TURN_WINDOW_S, before / 2.0, after / 2.0)
+    if window <= 1e-9:
+        return None
+    dt = t_s - here.t_s
+    if abs(dt) > window:
+        return None
+    return _lerp_circle(arrive, leave, (dt + window) / (2.0 * window), 0.0)

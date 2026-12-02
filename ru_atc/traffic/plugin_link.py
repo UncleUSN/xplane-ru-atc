@@ -788,12 +788,22 @@ class PluginLink:
             if stored is not None:
                 _merge_pose(stored, body)
             for message in self._queue:
-                if message.get("op") == "spawn" and message.get("id") == body["id"]:
+                if message.get("id") != body["id"]:
+                    continue
+                if message.get("op") == "spawn":
                     kept = message["op"]
                     message.clear()
                     message.update(self._desired.get(body["id"], body))
                     message["op"] = kept
                     return
+                if message.get("op") == "update":
+                    _merge_pose(message, body)
+                    return
+            # Пока слоты не наши, поза остаётся в _desired: повторный spawn
+            # возьмёт её. update на уже снятый борт бракует всю датаграмму,
+            # вместе с ним и новый spawn.
+            if not self._up or self._tcas != "owned":
+                return
             outgoing = dict(body)
             outgoing["op"] = "update"
             self._queue.append(outgoing)
@@ -1022,7 +1032,15 @@ class PluginLink:
             self._drop_link()
             return
         if self._tcas == "owned" and link == "up":
-            self._reconcile(set(self._plugin_ids))
+            known = set(self._plugin_ids)
+            # update борта, которого плагин уже снял, нельзя слать вместе со spawn.
+            self._queue = [
+                message for message in self._queue
+                if message.get("op") != "update" or message.get("id") in known
+            ]
+            self._reconcile(known)
+            return
+        self._queue = [message for message in self._queue if message.get("op") != "update"]
 
     def _on_error(self, message: dict) -> None:
         self._errors.append(message)
