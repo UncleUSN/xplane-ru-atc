@@ -39,8 +39,9 @@ def apply_raw(state: SimState, raw: Dict[str, float]) -> SimState:
     if "xpdr_code" in raw: state.xpdr_code = int(round(float(raw["xpdr_code"])))
     if "xpdr_mode" in raw: state.xpdr_mode = int(round(float(raw["xpdr_mode"])))
     if "com1_raw" in raw:
-        state.com1_reported = _reported_number(raw["com1_raw"])
-        state.com1_khz = normalize_com_khz(raw["com1_raw"])
+        reported = _reported_number(raw["com1_raw"])
+        state.com1_reported = reported
+        state.com1_khz = normalize_com_khz(reported)
     if "com1_stby_raw" in raw: state.com1_stby_khz = normalize_com_khz(raw["com1_stby_raw"])
     for k in ("beacon", "strobe", "landing_lights", "taxi_light", "nav_lights"):
         if k in raw:

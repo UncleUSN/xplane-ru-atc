@@ -71,3 +71,6 @@ def test_com_normalization():
     assert normalize_com_khz(118025000) == 118025
     assert normalize_com_khz(11802500) == 118025
     assert normalize_com_khz(11802) == 118020  # старый шаг 10 кГц, дальше притянется к 118.025
+    # Web API иногда отдаёт значение списком. В кГц берётся первый элемент, не падает float(list).
+    listed = apply_raw(SimState(), {"com1_raw": [120875]})
+    assert listed.com1_khz == 120875 and listed.com1_reported == 120875.0

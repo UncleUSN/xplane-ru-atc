@@ -764,7 +764,9 @@ class Controller:
         ]
         notes = []
         seen = set()
-        pool: List[Unit] = list(self.airspace.units_on_freq(s.com1_khz))
+        # Сначала те, кто реально на канале (включая АТИС), потом органы своего поля,
+        # чтобы в восьми строках было видно и «совпал, не слышно», и чужую частоту Деливери.
+        pool: List[Unit] = list(self._owners(s.com1_khz))
         field = self._active_field(s) or self._hint_airport(s)
         if field is not None:
             pool.extend(field.units.values())
@@ -812,6 +814,8 @@ class Controller:
             for unit in field.units.values():
                 if id(unit) in seen or not unit.matches_khz(s.com1_khz):
                     continue
+                if not self._receivable(s, unit):
+                    continue
                 found.append(unit)
         return found
 
@@ -854,11 +858,14 @@ class Controller:
 
     def responding_unit(self, s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
         on_freq = self._pick_candidate(self._candidates(s), s, needed)
-        if not self.strict_freq:
-            # Выключенная проверка не должна глушить первый выход на связь.
-            # Если на частоте кто-то есть и его слышно — отвечает он.
-            # Нет никого — прежнее поведение: нужный по фразе или текущий орган.
-            return on_freq or needed or self.controlling
+        if self.strict_freq:
+            return on_freq
+        # Проверка выключена. Просьба с известным органом («прошу разрешение»,
+        # «руление») и уже открытый сеанс идут без оглядки на COM1, как раньше.
+        # Первый выход на связь такого органа не имеет: иначе «здравствуйте»
+        # на частоте Деливери оставалось без ответа, хотя станция в подсказке была.
+        if needed is not None or self.controlling is not None:
+            return needed or self.controlling
         return on_freq
 
     # Адрес станции, не кусок другой фразы: «подхожу» — не Подход, «второй круг» — не Круг,
@@ -985,9 +992,12 @@ class Controller:
                     # На пустой частоте букву плана не закрываем: «информация Альфа»
                     # на 128.300 со стоянки UUEE не должна гасить напоминание Шереметьево.
                     out.append(Hint(text=self._nofreq_text(s), t=s.t, key="nofreq"))
-                    diag = self._nofreq_diag(s)
-                    log.info("Частота: %s", diag)
-                    out.append(Hint(text=diag, t=s.t, key="nofreq_diag"))
+                    # Одна диагностика на канал, не на каждую передачу: иначе окно
+                    # забивается одной и той же строкой COM1 raw=...
+                    if self.cooldown_ok(f"nofreq_diag:{int(s.com1_khz)}", s, 45):
+                        diag = self._nofreq_diag(s)
+                        log.info("Частота: %s", diag)
+                        out.append(Hint(text=diag, t=s.t, key="nofreq_diag"))
                     return out
             spoken = self._addressed_role(msg)
             if spoken and spoken != unit.type and unit.type != "atis":

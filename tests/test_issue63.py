@@ -8,6 +8,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from ru_atc.airspace import (
     _COM_GRID, com_channel_khz, com_match, destination, radio_horizon_km, service_cap_km,
 )
@@ -418,6 +420,98 @@ def test_empty_frequency_prints_one_diagnostic_line(cfg, airspace):
     assert "UUEE" in diag and "земля 1" in diag
     assert "strict 1" in diag
     assert "Шереметьево-Деливери" in diag and "канал не совпал" in diag
+    # Подсказка для пилота остаётся. Вторая передача на том же канале диагностику не повторяет.
+    human = _hints(ev, "nofreq")[0].text
+    assert human.startswith("На частоте 123.450 никто не отвечает")
+    assert "COM1 raw=" not in human
+    state = src.snapshot()
+    state.t = state.t + 5
+    repeat = ctl.on_pilot("сибирь 501 здравствуйте", state)
+    assert _hints(repeat, "nofreq")
+    assert _hints(repeat, "nofreq_diag") == []
+    state.t = state.t + 50
+    later = ctl.on_pilot("сибирь 501 здравствуйте", state)
+    assert _hints(later, "nofreq_diag")
+
+
+def _strict(cfg, airspace, strict):
+    cfg["atc"]["strict_frequency"] = strict
+    return _scenario(cfg, airspace)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_uuee_stand_both_frequency_modes(cfg, airspace, strict):
+    """Стоянка D: оба режима. Просьба с известным органом при strict=false частоту не смотрит."""
+    delivery = _strict(cfg, airspace, strict)
+    for khz in (128600, 120875):
+        ev = delivery.on_pilot(_DELIVERY, _parked(delivery, khz))
+        assert _hints(ev, "nofreq") == [], (strict, khz)
+        assert tx(ev) and tx(ev)[0].unit.callsign == "Шереметьево-Деливери"
+
+    start = _strict(cfg, airspace, strict)
+    wrong = start.on_pilot(_DELIVERY, _parked(start, 118700))
+    assert tx(wrong) == []
+    assert _hints(wrong, "wrong_station")
+    assert _hints(wrong, "nofreq_diag") == []
+
+    ask = _strict(cfg, airspace, strict)
+    said = tx(ask.on_pilot("прошу разрешение до пулково", _parked(ask, 118700)))
+    assert said
+    if strict:
+        assert said[0].unit.type == "tower" and "Деливери" in said[0].display
+    else:
+        assert said[0].unit.type == "delivery"
+
+    foreign = _strict(cfg, airspace, strict)
+    missed = foreign.on_pilot("здравствуйте", _parked(foreign, 128300, t=40))
+    assert tx(missed) == []
+    assert "Домодедово" in _hints(missed, "nofreq")[0].text
+    diag = _hints(missed, "nofreq_diag")[0].text
+    assert "Домодедово-АТИС" in diag and "не слышно" in diag
+    assert _hints(foreign.on_pilot("здравствуйте", _parked(foreign, 128300, t=50)), "nofreq_diag") == []
+
+    own = _strict(cfg, airspace, strict)
+    played = _atis_lines(own.update(_parked(own, 129000)))
+    assert played and "Шереметьево" in played[0].display and "Домодедово" not in played[0].display
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_frequency_modes_airborne_blind_and_other_fields(cfg, airspace, strict):
+    ctl = _strict(cfg, airspace, strict)
+    lat, lon = destination(ctl.dep.lat, ctl.dep.lon, 0, 90)
+    near = ctl.on_pilot(
+        "шереметьево подход здравствуйте",
+        _parked(ctl, 126600, lat=lat, lon=lon, on_ground=False, agl_ft=15000, alt_msl_ft=15000))
+    assert tx(near) and tx(near)[0].unit.type == "approach"
+    far_ctl = _strict(cfg, airspace, strict)
+    far_lat, far_lon = destination(far_ctl.dep.lat, far_ctl.dep.lon, 0, 140)
+    far = far_ctl.on_pilot(
+        "шереметьево подход здравствуйте",
+        _parked(far_ctl, 126600, lat=far_lat, lon=far_lon, on_ground=False,
+                agl_ft=15000, alt_msl_ft=15000, t=20))
+    assert tx(far) == [] and _hints(far, "nofreq")
+
+    blind = _strict(cfg, airspace, strict)
+    ev = blind.on_pilot(_DELIVERY, _parked(blind, 128600, lat=0.0, lon=0.0))
+    assert tx(ev) and tx(ev)[0].unit.airport == "UUEE"
+    silent = blind.update(_parked(blind, 128300, lat=0.0, lon=0.0, t=15))
+    assert _atis_lines(silent) == []
+
+    pulkovo = _strict(cfg, airspace, strict)
+    pulkovo.dep = airspace.airports["ULLI"]
+    pulkovo.arr = airspace.airports["UUEE"]
+    ulli = pulkovo.dep
+    hello = pulkovo.on_pilot(
+        "пулково деливери здравствуйте",
+        _parked(pulkovo, ulli.unit("delivery").khz, lat=ulli.lat, lon=ulli.lon, t=30))
+    assert tx(hello) and tx(hello)[0].unit.airport == "ULLI"
+
+    zhuk = _strict(cfg, airspace, strict)
+    uubw = airspace.airports["UUBW"]
+    center = zhuk.on_pilot(
+        "москва контроль здравствуйте",
+        _parked(zhuk, 127000, lat=uubw.lat, lon=uubw.lon, t=40))
+    assert tx(center) and tx(center)[0].unit.callsign == "Москва-Контроль"
 
 
 def test_zhukovsky_without_units_still_reaches_moscow_control(cfg, airspace):
