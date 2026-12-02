@@ -58,3 +58,19 @@ def test_com_normalization():
     assert normalize_com_khz(118700) == 118700
     assert normalize_com_khz(118700000) == 118700
     assert normalize_com_khz(11870) == 118700
+    # Канал 8.33 в кГц, герцы, единицы 10 Гц и старый dataref с шагом 10 кГц.
+    assert normalize_com_khz(120875) == 120875
+    assert normalize_com_khz(128600) == 128600
+    assert normalize_com_khz(128600000) == 128600
+    assert normalize_com_khz(12860000) == 128600
+    assert normalize_com_khz(12860) == 128600
+    # 118.025 и 118.030 — соседние каналы. UDP отдаёт float, Web API — int, оба в кГц.
+    assert normalize_com_khz(118025) == 118025
+    assert normalize_com_khz(118025.0) == 118025
+    assert normalize_com_khz(118030) == 118030
+    assert normalize_com_khz(118025000) == 118025
+    assert normalize_com_khz(11802500) == 118025
+    assert normalize_com_khz(11802) == 118020  # старый шаг 10 кГц, дальше притянется к 118.025
+    # Web API иногда отдаёт значение списком. В кГц берётся первый элемент, не падает float(list).
+    listed = apply_raw(SimState(), {"com1_raw": [120875]})
+    assert listed.com1_khz == 120875 and listed.com1_reported == 120875.0

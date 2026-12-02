@@ -1,9 +1,12 @@
 """Подмешать кэш X-Plane в учебное воздушное пространство.
 
 Позывной органа, который уже описан в ``data/airports.yaml``, не меняется.
-Меняется частота, если она есть в выигравшем ``apt.dat``. Вышка, руление,
-деливери и подход из ``atc.dat`` важнее ``apt.dat`` — так делает сам X-Plane
-для вышки. Нет частоты в данных — остаётся yaml.
+Меняется частота, если она есть в выигравшем ``apt.dat``. Вышка, руление
+и деливери из ``atc.dat`` с тем же ICAO важнее ``apt.dat``. Подход из
+``atc.dat`` заменяет apt.dat только если это APP именно этого аэродрома.
+Общая зона на несколько полей и центр частоту подхода не переписывают:
+она остаётся в «также». Нет частоты в данных — остаётся yaml.
+Вторая и следующие частоты одного вида из apt.dat тоже остаются в «также».
 
 Секторы РЦ из ``atc.dat`` (приоритет 0) и CTR/FIR из OpenAir (приоритет 1)
 добавляются к секторам yaml (приоритет 2). TopLevel из ``atc_regions.dat``
@@ -41,6 +44,27 @@ def norm_rwy(value: str) -> str:
     return f"{int(match.group(1)):02d}{match.group(2) or ''}"
 
 
+def _add_alias(airport: Airport, kind: str, mhz: float, source: str, notes: List[str],
+               quiet: bool) -> None:
+    """Ещё одна частота того же органа. Основную не меняет."""
+    unit_type = KIND_UNIT.get(kind)
+    if not unit_type:
+        return
+    existing = airport.units.get(unit_type)
+    if existing is None:
+        _set_freq(airport, kind, mhz, source, notes, quiet)
+        return
+    if abs(existing.freq - mhz) < 0.0005:
+        return
+    if any(abs(old - mhz) < 0.0005 for old in existing.aliases):
+        return
+    existing.aliases.append(mhz)
+    if not quiet:
+        notes.append(
+            f"{airport.icao} {existing.callsign}: {source} {mhz:.3f} — "
+            f"зона нескольких аэродромов, в эфире остаётся {existing.freq:.3f}, также {mhz:.3f}")
+
+
 def _set_freq(airport: Airport, kind: str, mhz: float, source: str, notes: List[str],
               quiet: bool) -> None:
     unit_type = KIND_UNIT.get(kind)
@@ -65,18 +89,23 @@ def _set_freq(airport: Airport, kind: str, mhz: float, source: str, notes: List[
         notes.append(f"{airport.icao}: добавлен {callsign} {mhz:.3f} ({source})")
 
 
-def update_airport(airport: Airport, cache: NavCache, quiet: bool = False) -> List[str]:
+def update_airport(airport: Airport, cache: NavCache, quiet: bool = False,
+                   fields: Optional[List[Tuple[str, float, float]]] = None) -> List[str]:
     notes: List[str] = []
-    comms = cache.comms(airport.icao)
-    atis = comms.get("atis")
-    if atis:
-        airport.atis_mhz = float(atis[0])
+    grouped = cache.frequencies(airport.icao)
+    atis_rows = grouped.get("atis") or []
+    if atis_rows:
+        airport.atis_mhz = float(atis_rows[0][0])
         if airport.icao in HOME and not quiet:
-            notes.append(f"{airport.icao} АТИС {atis[0]:.3f} ({atis[2] or 'apt.dat'})")
-    for kind, (mhz, _name, source) in comms.items():
-        if kind == "atis":
+            notes.append(f"{airport.icao} АТИС {atis_rows[0][0]:.3f} ({atis_rows[0][2] or 'apt.dat'})")
+    for kind, rows in grouped.items():
+        if kind == "atis" or not rows:
             continue
+        mhz, _name, source = rows[0]
         _set_freq(airport, kind, mhz, source or "apt.dat", notes, quiet)
+        for extra_mhz, _extra_name, extra_source in rows[1:]:
+            _add_alias(airport, kind, extra_mhz, extra_source or "apt.dat", notes, quiet=True)
+    comms = {kind: rows[0] for kind, rows in grouped.items() if rows}
     for role, kind in (("twr", "tower"), ("del", "delivery"), ("gnd", "ground")):
         override = cache.role_override(airport.icao, role, kind)
         if override:
@@ -85,9 +114,12 @@ def update_airport(airport: Airport, cache: NavCache, quiet: bool = False) -> Li
             if apt and abs(apt[0] - mhz) >= 0.0005 and not quiet:
                 notes.append(f"{airport.icao} {kind}: apt.dat {apt[0]:.3f}, atc.dat {mhz:.3f} — в эфире atc.dat")
             _set_freq(airport, kind, mhz, source, notes, quiet=True)
-    tracon = cache.tracon_override(airport.icao, airport.lat, airport.lon)
-    if tracon:
-        _set_freq(airport, "approach", tracon[0], tracon[1], notes, quiet)
+    primary, alias = cache.approach_from_atc(
+        airport.icao, airport.lat, airport.lon, fields or [])
+    if primary:
+        _set_freq(airport, "approach", primary[0], primary[1], notes, quiet)
+    if alias:
+        _add_alias(airport, "approach", alias, "atc.dat", notes, quiet)
     for runway in list(airport.runways):
         ils = cache.localizer_mhz(airport.icao, runway.id)
         if ils:
@@ -113,8 +145,9 @@ def apply_navdata(airspace: Airspace, cache: NavCache) -> List[str]:
     """Частоты и секторы. Возвращает короткие строки для окна и журнала."""
     notes: List[str] = []
     changed = 0
+    fields = [(ap.icao, ap.lat, ap.lon) for ap in airspace.airports.values()]
     for airport in airspace.airports.values():
-        airport_notes = update_airport(airport, cache, quiet=airport.icao not in HOME)
+        airport_notes = update_airport(airport, cache, quiet=airport.icao not in HOME, fields=fields)
         changed += len(airport_notes)
         if airport.icao in HOME:
             # Первые строки — что сменил apt.dat. «в эфире» и atc.dat дописываем всегда:

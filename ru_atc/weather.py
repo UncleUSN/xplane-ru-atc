@@ -63,12 +63,28 @@ class Weather:
         return any(v is not None for v in (self.qnh_hpa, self.wind_dir, self.visibility_m, self.temp_c)) or bool(self.clouds)
 
     def signature(self) -> tuple:
-        """Грубый отпечаток: буква АТИС меняется, когда меняется он, и раз в час."""
+        """Отпечаток сводки теми же округлениями, что и произносимый текст.
+
+        Ветер 249° и 251° оба звучат как 250, видимость 9999 и 10000 — как «более 10 км».
+        Буква АТИС от такого дрожания не меняется. Нижняя граница облаков — как в тексте, до 30 м.
+        """
         wind = None
         if self.wind_dir is not None or self.wind_ms is not None:
-            wind = (None if self.wind_dir is None else int(self.wind_dir) // 10, self.wind_ms, self.wind_gust_ms)
-        vis = None if self.visibility_m is None else int(self.visibility_m) // 1000
-        clouds = tuple((c.coverage, None if c.base_ft is None else int(c.base_ft) // 500) for c in self.clouds)
+            direction = None
+            if self.wind_dir is not None:
+                direction = int(round(self.wind_dir / 10.0) * 10) % 360 or 360
+            wind = (direction, self.wind_ms, self.wind_gust_ms)
+        if self.visibility_m is None:
+            vis = None
+        elif self.visibility_m >= 9999:
+            vis = "10+"
+        elif self.visibility_m >= 5000 and int(self.visibility_m) % 1000 == 0:
+            vis = ("km", int(self.visibility_m) // 1000)
+        else:
+            vis = ("m", int(self.visibility_m))
+        clouds = tuple(
+            (c.coverage, None if not c.base_ft else int(round(c.base_ft * 0.3048 / 30.0) * 30))
+            for c in self.clouds)
         return (wind, vis, clouds, self.temp_c, self.dew_c, self.qnh_hpa, self.cavok)
 
 

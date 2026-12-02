@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..airspace import Sector, bearing_deg, destination, haversine_km, pick_sector, point_in_polygon
-from ..airspace import _ring_area
+from ..airspace import _ring_area, com_channel_khz, mhz_to_khz
 from .names import control_callsign
 from .parse_apt import parse_apt_file
 from .parse_atc import parse_atc_file, parse_openair_file
@@ -178,12 +178,82 @@ class Corridor:
         return "Рядом: " + " | ".join(bits)
 
 
+def select_approach_override(rows: Sequence[dict], icao: str, lat: Optional[float], lon: Optional[float],
+                             fields: Sequence[Tuple[str, float, float]] = (),
+                             ) -> Tuple[Optional[Tuple[float, str]], Optional[float]]:
+    """Какую частоту подхода из atc.dat ставить основной, а какую только «также».
+
+    ``rows`` — контроллеры кэша (role, icao, freq, polygon, toplevel).
+    Центр (ctr) и TopLevel не заменяют подход аэродрома.
+    Запись с ICAO этого аэродрома или полигон, в котором из каталога только он, —
+    его APP: частота становится основной, прежняя остаётся в «также» у вызывающего.
+    Полигон, в котором из каталога ровно один аэродром, — его APP.
+    Два и больше — общая зона (TMA): частоту apt.dat не трогаем, atc.dat пишется как «также».
+    Ноль аэродромов каталога внутри (или каталога нет) тоже не заменяет apt.dat.
+    """
+    code = (icao or "").upper()
+    explicit: List[dict] = []
+    local: List[dict] = []
+    regional: List[dict] = []
+    for row in rows:
+        if (row.get("role") or "") != "tracon" or not row.get("freq"):
+            continue
+        if row.get("toplevel"):
+            continue
+        row_icao = (row.get("icao") or "").upper()
+        if row_icao and row_icao == code:
+            explicit.append(row)
+            continue
+        poly = row.get("polygon") or []
+        if lat is None or lon is None or len(poly) < 3:
+            continue
+        if not point_in_polygon(lat, lon, poly):
+            continue
+        if not fields:
+            regional.append(row)
+            continue
+        inside = 0
+        for _field_icao, flat, flon in fields:
+            if flat is None or flon is None:
+                continue
+            if point_in_polygon(float(flat), float(flon), poly):
+                inside += 1
+        # Ровно один аэродром каталога внутри полигона — это его APP.
+        # Ноль (точка аэродрома внутри, а каталог — нет) не заменяет apt.dat:
+        # такой полигон не доказал, что зона только его.
+        if inside == 1:
+            local.append(row)
+        else:
+            regional.append(row)
+
+    def _area(row: dict) -> float:
+        poly = row.get("polygon") or []
+        if len(poly) < 3:
+            return 0.0
+        return _ring_area(poly)
+
+    def _best(items: List[dict]) -> Optional[dict]:
+        if not items:
+            return None
+        return min(items, key=_area)
+
+    chosen = _best(explicit) or _best(local)
+    regional_row = _best(regional)
+    primary = (float(chosen["freq"]), "atc.dat") if chosen else None
+    alias = float(regional_row["freq"]) if regional_row else None
+    if primary and alias is not None and abs(primary[0] - alias) < 0.0005:
+        alias = None
+    return primary, alias
+
+
 class NavCache:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
-        self._lock = threading.Lock()
+        # RLock: select_sector держит замок и зовёт sectors(), тот — _controllers_rows.
+        self._lock = threading.RLock()
         self._sectors: Optional[List[Sector]] = None
         self._controllers: Optional[List[dict]] = None
+        self._atis_channels: Optional[Dict[int, str]] = None
 
     def close(self) -> None:
         try:
@@ -192,7 +262,11 @@ class NavCache:
             pass
 
     def _controllers_rows(self) -> List[dict]:
-        if self._controllers is None:
+        if self._controllers is not None:
+            return self._controllers
+        with self._lock:
+            if self._controllers is not None:
+                return self._controllers
             rows = []
             for row in self.db.execute("SELECT * FROM controllers"):
                 item = dict(row)
@@ -204,11 +278,17 @@ class NavCache:
                 item["extra_freqs"] = [float(x) for x in extra.split(",") if x]
                 rows.append(item)
             self._controllers = rows
-        return self._controllers
+            return rows
 
     def sectors(self) -> List[Sector]:
         if self._sectors is not None:
             return self._sectors
+        with self._lock:
+            if self._sectors is not None:
+                return self._sectors
+            return self._build_sectors()
+
+    def _build_sectors(self) -> List[Sector]:
         built: List[Sector] = []
         for row in self._controllers_rows():
             if row["role"] != "ctr" or not row["freq"] or len(row["polygon"]) < 3:
@@ -261,22 +341,41 @@ class NavCache:
         out["toplevel"] = sum(1 for s in self.sectors() if s.priority == 3)
         return out
 
-    def atis_icao(self, khz: int) -> Optional[str]:
-        """Аэродром, чей АТИС (ряд 1050) совпал с частотой COM1, кГц."""
-        best, best_d = None, 99
-        for row in self.db.execute("SELECT airport, mhz FROM frequencies WHERE kind='atis'"):
-            delta = abs(int(round(float(row["mhz"]) * 1000)) - int(khz))
-            if delta <= 5 and delta < best_d:
-                best, best_d = row["airport"], delta
-        return best
+    def _atis_channel_index(self) -> Dict[int, str]:
+        """Канал АТИС → первый ICAO. Строится один раз: в кэше тысячи рядов 1050."""
+        if self._atis_channels is not None:
+            return self._atis_channels
+        with self._lock:
+            if self._atis_channels is not None:
+                return self._atis_channels
+            found: Dict[int, str] = {}
+            for row in self.db.execute("SELECT airport, mhz FROM frequencies WHERE kind='atis'"):
+                channel = com_channel_khz(mhz_to_khz(row["mhz"]))
+                found.setdefault(channel, row["airport"])
+            self._atis_channels = found
+            return found
 
-    def comms(self, icao: str) -> Dict[str, Tuple[float, str, str]]:
-        found: Dict[str, Tuple[float, str, str]] = {}
+    def atis_icao(self, khz: int) -> Optional[str]:
+        """Аэродром, чей АТИС (ряд 1050) попал в тот же канал COM, что и COM1.
+
+        Близость по координатам здесь не проверяется: вызывающий решает,
+        слышно ли этот аэродром с места самолёта. При двух аэродромах на одном
+        канале остаётся первый в кэше; органы из каталога программы ищутся отдельно.
+        """
+        return self._atis_channel_index().get(com_channel_khz(int(khz)))
+
+    def frequencies(self, icao: str) -> Dict[str, List[Tuple[float, str, str]]]:
+        """Все частоты вида по порядку apt.dat. Первая — основная, как у X-Plane."""
+        found: Dict[str, List[Tuple[float, str, str]]] = {}
         for row in self.db.execute(
                 "SELECT kind, mhz, name, source FROM frequencies WHERE airport=? ORDER BY rowid",
                 (icao.upper(),)):
-            found.setdefault(row["kind"], (float(row["mhz"]), row["name"] or "", row["source"] or ""))
+            found.setdefault(row["kind"], []).append(
+                (float(row["mhz"]), row["name"] or "", row["source"] or ""))
         return found
+
+    def comms(self, icao: str) -> Dict[str, Tuple[float, str, str]]:
+        return {kind: rows[0] for kind, rows in self.frequencies(icao).items() if rows}
 
     def localizer_mhz(self, icao: str, runway: str) -> Optional[float]:
         want = _norm_rwy(runway)
@@ -299,25 +398,20 @@ class NavCache:
                 return float(row["freq"]), "atc.dat"
         return None
 
+    def approach_from_atc(self, icao: str, lat: Optional[float], lon: Optional[float],
+                           fields: Sequence[Tuple[str, float, float]] = (),
+                           ) -> Tuple[Optional[Tuple[float, str]], Optional[float]]:
+        """Подход из atc.dat: (замена основной частоты или None, «также» или None).
+
+        Свой APP аэродрома (ICAO совпал, либо полигон накрывает только его) заменяет
+        частоту apt.dat. Центр (role ctr) сюда не входит. Общая зона на несколько
+        аэродромов основную частоту не переписывает: её частота остаётся «также».
+        """
+        return select_approach_override(self._controllers_rows(), icao, lat, lon, fields)
+
     def tracon_override(self, icao: str, lat: Optional[float], lon: Optional[float]) -> Optional[Tuple[float, str]]:
-        explicit = None
-        best = None
-        best_area = 1e18
-        for row in self._controllers_rows():
-            if row["role"] != "tracon" or not row["freq"]:
-                continue
-            if (row["icao"] or "").upper() == icao.upper() and row["icao"]:
-                explicit = (float(row["freq"]), "atc.dat")
-                break
-            poly = row["polygon"]
-            if lat is None or lon is None or len(poly) < 3:
-                continue
-            if point_in_polygon(lat, lon, poly):
-                area = _ring_area(poly)
-                if area < best_area:
-                    best_area = area
-                    best = (float(row["freq"]), "atc.dat")
-        return explicit or best
+        primary, _alias = self.approach_from_atc(icao, lat, lon, ())
+        return primary
 
     def transition_alt(self, icao: str) -> Optional[int]:
         row = self.db.execute(
