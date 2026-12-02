@@ -741,16 +741,81 @@ class Controller:
         bits.append(tail)
         return " ".join(bits)
 
+    def _nofreq_diag(self, s: SimState) -> str:
+        """Одна строка в окно, когда на частоте никто не ответил.
+
+        Сырое значение COM1, канал, точка, ближайший аэродром, земля и высота,
+        и по каждой станции на этом канале — почему она не выбрана.
+        """
+        channel = com_channel_khz(int(s.com1_khz or 0))
+        near = ""
+        if self._position_known(s):
+            ap, dist = self.airspace.nearest_airport(s.lat, s.lon)
+            if ap is not None:
+                near = f"{ap.icao} {dist:.1f} км"
+        else:
+            near = "нет"
+        bits = [
+            f"COM1 raw={getattr(s, 'com1_reported', 0):g} norm={int(s.com1_khz)} ch={channel}",
+            f"точка {s.lat:.5f} {s.lon:.5f}",
+            f"ближайший {near or '-'}",
+            f"земля {int(bool(s.on_ground))} AGL {s.agl_ft:.0f} ft",
+            f"strict {int(bool(self.strict_freq))}",
+        ]
+        notes = []
+        seen = set()
+        pool: List[Unit] = list(self.airspace.units_on_freq(s.com1_khz))
+        field = self._active_field(s) or self._hint_airport(s)
+        if field is not None:
+            pool.extend(field.units.values())
+        for unit in pool:
+            if id(unit) in seen:
+                continue
+            seen.add(id(unit))
+            matched = unit.matches_khz(s.com1_khz)
+            heard = self._receivable(s, unit)
+            if matched and heard:
+                why = "совпал и слышно"
+            elif matched:
+                why = "совпал, не слышно"
+            else:
+                why = "канал не совпал"
+            alias = ""
+            if unit.aliases:
+                alias = "+" + ",".join(f"{item:.3f}" for item in unit.aliases)
+            notes.append(f"{unit.callsign} {unit.freq:.3f}{alias}: {why}")
+            if len(notes) >= 8:
+                break
+        return " | ".join(bits) + " || " + ("; ".join(notes) if notes else "кандидатов нет")
+
     def _wrong_station_text(self, tuned: Unit, wanted: Unit) -> str:
         extra = ""
         if wanted.aliases:
             extra = " (также " + ", ".join(f"{alias:.3f}" for alias in wanted.aliases) + ")"
         return (f"Вы на частоте {tuned.callsign}, {wanted.callsign} — {wanted.freq:.3f}{extra}.")
 
-    def responding_unit(self, s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
-        if not self.strict_freq:
-            return needed or self.controlling
-        cands = [u for u in self.airspace.units_on_freq(s.com1_khz) if self._receivable(s, u)]
+    def _candidates(self, s: SimState) -> List[Unit]:
+        """Органы на канале COM1, которых отсюда слышно.
+
+        Сначала общий поиск, затем органы текущего поля напрямую: подсказка
+        перечисляет именно их, и выход на связь не должен их пропустить.
+        """
+        found: List[Unit] = []
+        seen = set()
+        for unit in self.airspace.units_on_freq(s.com1_khz):
+            if not self._receivable(s, unit):
+                continue
+            found.append(unit)
+            seen.add(id(unit))
+        field = self._active_field(s)
+        if field is not None:
+            for unit in field.units.values():
+                if id(unit) in seen or not unit.matches_khz(s.com1_khz):
+                    continue
+                found.append(unit)
+        return found
+
+    def _pick_candidate(self, cands: List[Unit], s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
         if not cands:
             return None
         tuned = com_channel_khz(s.com1_khz)
@@ -786,6 +851,15 @@ class Controller:
                 return self.airspace.airports[u.airport].distance_km(s.lat, s.lon)
             return 0.0 if (sec and u.sector_id == sec.id) else 500.0
         return min(cands, key=dist)
+
+    def responding_unit(self, s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
+        on_freq = self._pick_candidate(self._candidates(s), s, needed)
+        if not self.strict_freq:
+            # Выключенная проверка не должна глушить первый выход на связь.
+            # Если на частоте кто-то есть и его слышно — отвечает он.
+            # Нет никого — прежнее поведение: нужный по фразе или текущий орган.
+            return on_freq or needed or self.controlling
+        return on_freq
 
     # Адрес станции, не кусок другой фразы: «подхожу» — не Подход, «второй круг» — не Круг,
     # «предварительном старте» — не Старт. Окончания падежа остаются (подхода, кругу, старте).
@@ -911,6 +985,9 @@ class Controller:
                     # На пустой частоте букву плана не закрываем: «информация Альфа»
                     # на 128.300 со стоянки UUEE не должна гасить напоминание Шереметьево.
                     out.append(Hint(text=self._nofreq_text(s), t=s.t, key="nofreq"))
+                    diag = self._nofreq_diag(s)
+                    log.info("Частота: %s", diag)
+                    out.append(Hint(text=diag, t=s.t, key="nofreq_diag"))
                     return out
             spoken = self._addressed_role(msg)
             if spoken and spoken != unit.type and unit.type != "atis":

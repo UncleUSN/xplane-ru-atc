@@ -16,7 +16,7 @@ from ru_atc.model import SimState, normalize_com_khz
 from ru_atc.navdata.cache import SCHEMA_SQL, NavCache, select_approach_override
 from ru_atc.navdata.overlay import update_airport
 from ru_atc.phases import Phase
-from ru_atc.sources.base import apply_raw
+from ru_atc.sources.base import DataSource, apply_raw
 
 from conftest import make_ctl
 from test_controller import sim, tx
@@ -367,6 +367,57 @@ def test_airborne_range_keeps_center_and_cuts_the_tower(cfg, airspace):
     assert tx(ramp) == []
     ramp_hint = _hints(ramp, "nofreq")[0].text
     assert "Москва-Контроль" in ramp_hint and "отсюда не слышно" in ramp_hint
+
+
+class _Socket(DataSource):
+    """Тот же вход, что у Web API: decode_update уже разложил dataref, дальше _update_raw."""
+
+    def push(self, data):
+        self._update_raw(data)
+
+
+def test_socket_check_in_answers_when_frequency_check_is_off(cfg, airspace):
+    """Журнал со стоянки: «На частоте 120.875 никто не отвечает», хотя Деливери в списке.
+
+    Так бывает, когда atc.strict_frequency выключен. Раньше первый check_in
+    не выбирал станцию вообще: нужного органа у приветствия нет, текущего ещё нет.
+    """
+    cfg["atc"]["strict_frequency"] = False
+    ctl = _scenario(cfg, airspace)
+    src = _Socket()
+    src.push({
+        "lat": STAND[0], "lon": STAND[1], "on_ground": 1,
+        "agl_m": 2.0, "elev_m": 191.4,
+        "com1_raw": 120875,
+    })
+    snap = src.snapshot()
+    assert snap.com1_khz == 120875 and snap.com1_reported == 120875.0
+    assert snap.on_ground is True
+    ev = ctl.on_pilot(_DELIVERY, snap)
+    assert _hints(ev, "nofreq") == []
+    assert tx(ev) and tx(ev)[0].unit.callsign == "Шереметьево-Деливери"
+    src.push({"com1_raw": 128600.0})
+    again = ctl.on_pilot(_DELIVERY, src.snapshot())
+    assert _hints(again, "nofreq") == []
+    assert tx(again) and tx(again)[0].unit.type == "delivery"
+
+
+def test_empty_frequency_prints_one_diagnostic_line(cfg, airspace):
+    ctl = _scenario(cfg, airspace)
+    src = _Socket()
+    src.push({
+        "lat": STAND[0], "lon": STAND[1], "on_ground": 1,
+        "agl_m": 2.0, "elev_m": 191.4,
+        "com1_raw": 123450,
+    })
+    ev = ctl.on_pilot("сибирь 501 здравствуйте", src.snapshot())
+    assert _hints(ev, "nofreq")
+    diag = _hints(ev, "nofreq_diag")[0].text
+    assert "COM1 raw=123450" in diag
+    assert "norm=123450" in diag
+    assert "UUEE" in diag and "земля 1" in diag
+    assert "strict 1" in diag
+    assert "Шереметьево-Деливери" in diag and "канал не совпал" in diag
 
 
 def test_zhukovsky_without_units_still_reaches_moscow_control(cfg, airspace):

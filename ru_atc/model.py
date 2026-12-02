@@ -30,6 +30,7 @@ class SimState:
     xpdr_mode: int = 1             # 0 off,1 stby,2 on(A),3 alt(C),4 test,5 GND,6 TA,7 TA/RA
     com1_khz: int = 0              # активная частота COM1, кГц (напр. 118700)
     com1_stby_khz: int = 0
+    com1_reported: float = 0.0     # сырое значение dataref до перевода в кГц канала
     beacon: bool = False
     strobe: bool = False
     landing_lights: bool = False
