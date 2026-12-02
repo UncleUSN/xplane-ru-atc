@@ -1,7 +1,8 @@
 """АТИС: буква информации и русский текст сводки.
 
 Буква идёт по кругу A–Z (альфа … зулу). Первая за сеанс — альфа.
-Следующая — когда меняется отпечаток погоды или местный час.
+Следующая — когда меняется произносимый текст сводки (погода, ВПП) или местный час.
+Повтор той же сводки букву не сдвигает.
 
 Частота берётся из apt.dat (ряд 1050, в кэше navdata поле kind=atis)
 или из ``atis_freq`` в data/airports.yaml, если кэша ещё нет.
@@ -46,9 +47,16 @@ class AtisBoard:
     def __init__(self) -> None:
         self._state: Dict[str, dict] = {}
 
-    def current(self, icao: str, weather: Weather, hour: int) -> Tuple[int, str]:
+    def current(self, icao: str, weather: Weather, hour: int,
+                content: Optional[str] = None) -> Tuple[int, str]:
+        """Буква. ``content`` — произносимая сводка без буквы.
+
+        Если текст передан, буква следит за ним, а не за сырыми dataref.
+        Нет текста — запасной отпечаток погоды с теми же округлениями.
+        Час всё равно двигает букву, даже когда слова сводки те же.
+        """
         hour = int(hour) % 24
-        sig = weather.signature()
+        sig = content if content is not None else weather.signature()
         state = self._state.get(icao)
         if state is None:
             state = {"index": 0, "sig": sig, "hour": hour}

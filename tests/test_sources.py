@@ -58,3 +58,9 @@ def test_com_normalization():
     assert normalize_com_khz(118700) == 118700
     assert normalize_com_khz(118700000) == 118700
     assert normalize_com_khz(11870) == 118700
+    # Канал 8.33 в кГц, герцы, единицы 10 Гц и старый dataref с шагом 10 кГц.
+    assert normalize_com_khz(120875) == 120875
+    assert normalize_com_khz(128600) == 128600
+    assert normalize_com_khz(128600000) == 128600
+    assert normalize_com_khz(12860000) == 128600
+    assert normalize_com_khz(12860) == 128600
