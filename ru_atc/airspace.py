@@ -25,13 +25,20 @@ _NM_TO_KM = 1.852
 
 
 def _com_grid() -> Tuple[int, ...]:
-    """Номера каналов COM, кГц: 118000, 118005, 118010, 118015, 118025, …"""
+    """Номера каналов COM, кГц: 118000, 118005, 118010, 118015, 118025, …, 136975.
+
+    В каждом блоке 25 кГц четыре имени: N.000, N.005, N.010, N.015, затем следующий
+    блок с N.025. 118.020 и 118.045 в сетке нет. Выше 136.975 каналов нет.
+    """
     out: List[int] = []
     khz = 118000
-    while khz <= 136975:
+    last = 136975
+    while khz <= last:
         out.append(khz)
         for step in (5, 10, 15):
-            out.append(khz + step)
+            nxt = khz + step
+            if nxt <= last:
+                out.append(nxt)
         khz += 25
     return tuple(out)
 
@@ -102,6 +109,8 @@ def radio_horizon_km(agl_ft: float, antenna_ft: float = _ANTENNA_FT) -> float:
 
 
 # Потолок зоны обслуживания, км. Горизонт с эшелона шире, но вышка не отвечает за 200 км.
+# Подход 120 км, а не радиус из yaml (у Москвы он 70): передача на РЦ срабатывает
+# на границе радиуса, и ещё несколько десятков километров орган должен слышать вызов.
 SERVICE_CAP_KM = {
     "atis": 60.0,
     "delivery": 50.0,
@@ -115,6 +124,11 @@ SERVICE_CAP_KM = {
 
 
 def service_cap_km(unit_type: str, approach_radius_km: float = 0.0) -> float:
+    """Потолок зоны. Радиус подхода расширяет его, только если радиус больше потолка.
+
+    Меньший радиус зону не сужает: иначе Шереметьево-Подход замолкал бы ровно там,
+    где программа передаёт борт на РЦ, и на границе пилот оставался бы без ответа.
+    """
     cap = SERVICE_CAP_KM.get(unit_type, 80.0)
     if unit_type in ("approach", "departure", "radar") and approach_radius_km:
         cap = max(cap, float(approach_radius_km))

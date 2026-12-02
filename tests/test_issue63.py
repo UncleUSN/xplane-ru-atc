@@ -8,11 +8,15 @@
 import json
 import sqlite3
 
-from ru_atc.airspace import com_channel_khz, com_match
+from ru_atc.airspace import (
+    _COM_GRID, com_channel_khz, com_match, destination, radio_horizon_km, service_cap_km,
+)
 from ru_atc.events import Hint, Transmission
-from ru_atc.model import normalize_com_khz
+from ru_atc.model import SimState, normalize_com_khz
 from ru_atc.navdata.cache import SCHEMA_SQL, NavCache, select_approach_override
 from ru_atc.navdata.overlay import update_airport
+from ru_atc.phases import Phase
+from ru_atc.sources.base import apply_raw
 
 from conftest import make_ctl
 from test_controller import sim, tx
@@ -91,6 +95,18 @@ def test_channel_snap_keeps_adjacent_833_apart():
     assert com_match(120.875, normalize_com_khz(12087))
     assert not com_match(128.600, 128605)
     assert not com_match(118.000, 118005)
+    # 118.025 и 118.030 оба в сетке и отличаются на 5 кГц. Окно в 8 кГц их склеивало.
+    assert com_channel_khz(118025) == 118025
+    assert com_channel_khz(118030) == 118030
+    assert com_channel_khz(normalize_com_khz(11802)) == 118025
+    assert com_channel_khz(normalize_com_khz(11803)) == 118030
+    assert not com_match(118.025, 118030)
+    assert not com_match(118.030, normalize_com_khz(118025))
+    assert 136980 not in _COM_GRID and 136975 in _COM_GRID
+    assert radio_horizon_km(0) > 30
+    assert service_cap_km("approach", 70) == 120
+    assert service_cap_km("approach", 150) == 150
+    assert service_cap_km("tower", 70) == 60
 
 
 def test_uuee_delivery_answers_on_primary_alias_and_rounded_channel(cfg, airspace):
@@ -178,6 +194,11 @@ def test_regional_tracon_does_not_replace_each_approach():
     assert primary == (126.000, "atc.dat")
     primary, _alias = select_approach_override([local], "UUDD", 55.4088, 37.9063, fields)
     assert primary is None
+    # Точка UUEE внутри, но в каталоге только Пулково — это не «полигон одного поля».
+    primary, alias = select_approach_override(
+        [local], "UUEE", 55.9728, 37.4146, [("ULLI", 59.8, 30.26)])
+    assert primary is None
+    assert alias == 126.000
 
 
 def test_overlay_keeps_apt_approach_and_extra_delivery(cfg, airspace):
@@ -220,3 +241,141 @@ def test_overlay_keeps_apt_approach_and_extra_delivery(cfg, airspace):
         assert unit is not None and abs(unit.freq - apt_mhz) < 0.001
         assert any(abs(item - 118.550) < 0.001 for item in unit.aliases)
     cache.close()
+
+
+def _from_dataref(raw_com, **kw):
+    """COM1 как его отдают UDP (float) и Web API (int): килогерцы канала, не герцы."""
+    state = apply_raw(SimState(connected=True), {
+        "lat": STAND[0], "lon": STAND[1], "on_ground": 1,
+        "agl_m": 2.0, "elev_m": 191.4,
+        "com1_raw": raw_com,
+        "wind_dir": 249, "wind_ms": 5,
+        "qnh_pas": 103600, "vis_m": 9999, "temp_c": 5, "dew_c": 2,
+        "local_time_sec": 10 * 3600,
+    })
+    state.t = kw.pop("t", 10.0)
+    for key, value in kw.items():
+        setattr(state, key, value)
+    return state
+
+
+def test_terminal_d_session_through_dataref_units(cfg, airspace):
+    """Стоянка терминала D: пять частот из журнала, единицы UDP и Web API."""
+    ctl = _scenario(cfg, airspace)
+    # 128.600: кГц, float UDP, герцы, единицы 10 Гц, старый dataref 10 кГц.
+    for raw in (128600, 128600.0, 128600000, 12860000, 12860):
+        ev = ctl.on_pilot(_DELIVERY, _from_dataref(raw, t=10))
+        assert _hints(ev, "nofreq") == [] and _hints(ev, "wrong_station") == []
+        said = tx(ev)
+        assert said and said[0].unit.callsign == "Шереметьево-Деливери", raw
+    # 120.875 — «также», в том числе округление старого dataref вниз (12087 → 120.870).
+    for raw in (120875, 120875.0, 12087, 120870):
+        ev = ctl.on_pilot("как слышите", _from_dataref(raw, t=20))
+        assert tx(ev) and tx(ev)[0].unit.type == "delivery", raw
+    # 118.700 — Старт. Вызов Деливери, и с приветствием, и с запросом разрешения: голоса нет.
+    hello = ctl.on_pilot(_DELIVERY, _from_dataref(118700, t=30))
+    assert tx(hello) == []
+    assert "Вы на частоте Шереметьево-Старт" in _hints(hello, "wrong_station")[0].text
+    ask = ctl.on_pilot(
+        "шереметьево деливери сибирь 501 прошу разрешение до пулково",
+        _from_dataref(118700, t=40))
+    assert tx(ask) == []
+    text = _hints(ask, "wrong_station")[0].text
+    assert "Шереметьево-Деливери — 128.600" in text and "120.875" in text
+    assert ctl.handoff_to is None and ctl.take_tune() is None
+    assert ctl.radio_callsign == ("Сибирь", "501")
+    # Голое приветствие на Старте — это Старт, не подсказка.
+    plain = ctl.on_pilot("сибирь 501 здравствуйте", _from_dataref(118700, t=50))
+    assert tx(plain) and tx(plain)[0].unit.type == "tower"
+    # «Также» Старта, руления и подхода, включая общую зону 118.550.
+    for raw, kind in ((131500, "tower"), (123600, "ground"), (121800, "ground"),
+                      (126600, "approach"), (118550, "approach")):
+        ev = ctl.on_pilot("шереметьево здравствуйте", _from_dataref(raw, t=60))
+        assert tx(ev) and tx(ev)[0].unit.type == kind, raw
+    # 129.000 — свой АТИС. 128.300 — Домодедово, молчит, буква Шереметьево не закрывается.
+    atis = _atis_lines(ctl.update(_from_dataref(129000, t=70)))
+    assert len(atis) == 1 and "Шереметьево" in atis[0].display and "Альфа" in atis[0].display
+    foreign = ctl.update(_from_dataref(128300, t=80))
+    assert _atis_lines(foreign) == []
+    named = ctl.on_pilot("информацию Альфа получил", _from_dataref(128300, t=90))
+    assert tx(named) == []
+    assert ctl.atis_ack.get("UUEE") is None
+    assert "Домодедово-АТИС" in _hints(named, "nofreq")[0].text
+    assert "отсюда не слышно" in _hints(named, "nofreq")[0].text
+    assert "Москва-Контроль" not in _hints(named, "nofreq")[0].text
+    reminded = tx(ctl.on_pilot("прошу разрешение до пулково", _from_dataref(128600, t=100)))
+    assert reminded and "информация Альфа" in reminded[0].display
+
+
+def test_role_words_do_not_eat_plain_phraseology(cfg, airspace):
+    ctl = _scenario(cfg, airspace)
+    assert ctl._spoken_role("ухожу на второй круг") is None
+    assert ctl._spoken_role("подхожу к полосе") is None
+    assert ctl._spoken_role("на предварительном старте") is None
+    assert ctl._spoken_role("контролирую высоту") is None
+    assert ctl._spoken_role("шереметьево круг") == "radar"
+    assert ctl._spoken_role("шереметьево подход") == "approach"
+    assert ctl._spoken_role("шереметьево старт") == "tower"
+    assert ctl._spoken_role("москва контроль") == "control"
+    on_tower = _parked(ctl, 118700)
+    ev = ctl.on_pilot("сибирь 501 подхожу здравствуйте", on_tower)
+    assert _hints(ev, "wrong_station") == []
+    assert tx(ev) and tx(ev)[0].unit.type == "tower"
+    # Повтор с «руление» на частоте Деливери остаётся readback, а не сменой станции.
+    ctl.on_pilot("прошу разрешение до пулково", _parked(ctl, 128600, t=15))
+    assert ctl.pending is not None
+    closed = ctl.on_pilot("шереметьево руление подтверждаю", _parked(ctl, 128600, t=25))
+    assert ctl.pending is None
+    assert tx(closed)
+
+
+def test_no_position_uses_the_plan_and_not_the_gulf(cfg, airspace):
+    ctl = _scenario(cfg, airspace)
+    blind = _parked(ctl, 128600, lat=0.0, lon=0.0)
+    ev = ctl.on_pilot(_DELIVERY, blind)
+    assert tx(ev) and tx(ev)[0].unit.airport == "UUEE"
+    foreign = ctl.update(_parked(ctl, 128300, lat=0.0, lon=0.0, t=20))
+    assert _atis_lines(foreign) == []
+    # В крейсере без координат РЦ отвечает: полигон ещё не с чем сравнить.
+    ctl.tracker.phase = Phase.CRUISE
+    center = ctl.on_pilot("москва контроль здравствуйте", _parked(ctl, 127000, lat=0.0, lon=0.0, on_ground=False, t=30))
+    assert tx(center) and tx(center)[0].unit.type == "control"
+
+
+def test_airborne_range_keeps_center_and_cuts_the_tower(cfg, airspace):
+    ctl = _scenario(cfg, airspace)
+    uuee = ctl.dep
+
+    def airborne(khz, dist_km):
+        lat, lon = destination(uuee.lat, uuee.lon, 0, dist_km)
+        return _parked(ctl, khz, lat=lat, lon=lon, on_ground=False, agl_ft=15000,
+                       alt_msl_ft=15000, t=40)
+
+    # 90 км дальше радиуса подхода 70, но внутри потолка 120 — Подход ещё слышит.
+    near = ctl.on_pilot("шереметьево подход здравствуйте", airborne(126600, 90))
+    assert tx(near) and tx(near)[0].unit.type == "approach"
+    far = ctl.on_pilot("шереметьево подход здравствуйте", airborne(126600, 140))
+    assert tx(far) == [] and _hints(far, "nofreq")
+    # Вышка дальше 60 км молчит. РЦ над Шереметьево на 127.000 отвечает.
+    tower = ctl.on_pilot("шереметьево старт здравствуйте", airborne(118700, 70))
+    assert tx(tower) == []
+    overhead = _parked(ctl, 127000, on_ground=False, agl_ft=10000, alt_msl_ft=10000, t=50)
+    center = ctl.on_pilot("москва контроль здравствуйте", overhead)
+    assert tx(center) and tx(center)[0].unit.callsign == "Москва-Контроль"
+    # Свои частоты со стоянки по-прежнему не отдают РЦ: поле со службами его перекрывает.
+    ramp = ctl.on_pilot("москва контроль здравствуйте", _parked(ctl, 127000, t=60))
+    assert tx(ramp) == []
+    ramp_hint = _hints(ramp, "nofreq")[0].text
+    assert "Москва-Контроль" in ramp_hint and "отсюда не слышно" in ramp_hint
+
+
+def test_zhukovsky_without_units_still_reaches_moscow_control(cfg, airspace):
+    ctl = _scenario(cfg, airspace)
+    uubw = airspace.airports["UUBW"]
+    assert not uubw.units
+    parked = _parked(ctl, 127000, lat=uubw.lat, lon=uubw.lon, t=70)
+    ev = ctl.on_pilot("москва контроль здравствуйте", parked)
+    assert tx(ev) and tx(ev)[0].unit.callsign == "Москва-Контроль"
+    # Чужой АТИС и со стоянки Жуковского не звучит.
+    silent = ctl.update(_parked(ctl, 128300, lat=uubw.lat, lon=uubw.lon, t=80))
+    assert _atis_lines(silent) == []

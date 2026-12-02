@@ -187,9 +187,9 @@ def select_approach_override(rows: Sequence[dict], icao: str, lat: Optional[floa
     Центр (ctr) и TopLevel не заменяют подход аэродрома.
     Запись с ICAO этого аэродрома или полигон, в котором из каталога только он, —
     его APP: частота становится основной, прежняя остаётся в «также» у вызывающего.
-    Полигон, накрывающий два и больше аэродромов каталога, — общая зона (TMA):
-    частоту apt.dat не трогаем, atc.dat пишется как «также».
-    Без каталога аэродромов голый полигон тоже не заменяет apt.dat.
+    Полигон, в котором из каталога ровно один аэродром, — его APP.
+    Два и больше — общая зона (TMA): частоту apt.dat не трогаем, atc.dat пишется как «также».
+    Ноль аэродромов каталога внутри (или каталога нет) тоже не заменяет apt.dat.
     """
     code = (icao or "").upper()
     explicit: List[dict] = []
@@ -218,7 +218,10 @@ def select_approach_override(rows: Sequence[dict], icao: str, lat: Optional[floa
                 continue
             if point_in_polygon(float(flat), float(flon), poly):
                 inside += 1
-        if inside <= 1:
+        # Ровно один аэродром каталога внутри полигона — это его APP.
+        # Ноль (точка аэродрома внутри, а каталог — нет) не заменяет apt.dat:
+        # такой полигон не доказал, что зона только его.
+        if inside == 1:
             local.append(row)
         else:
             regional.append(row)
@@ -246,9 +249,11 @@ def select_approach_override(rows: Sequence[dict], icao: str, lat: Optional[floa
 class NavCache:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
-        self._lock = threading.Lock()
+        # RLock: select_sector держит замок и зовёт sectors(), тот — _controllers_rows.
+        self._lock = threading.RLock()
         self._sectors: Optional[List[Sector]] = None
         self._controllers: Optional[List[dict]] = None
+        self._atis_channels: Optional[Dict[int, str]] = None
 
     def close(self) -> None:
         try:
@@ -257,7 +262,11 @@ class NavCache:
             pass
 
     def _controllers_rows(self) -> List[dict]:
-        if self._controllers is None:
+        if self._controllers is not None:
+            return self._controllers
+        with self._lock:
+            if self._controllers is not None:
+                return self._controllers
             rows = []
             for row in self.db.execute("SELECT * FROM controllers"):
                 item = dict(row)
@@ -269,11 +278,17 @@ class NavCache:
                 item["extra_freqs"] = [float(x) for x in extra.split(",") if x]
                 rows.append(item)
             self._controllers = rows
-        return self._controllers
+            return rows
 
     def sectors(self) -> List[Sector]:
         if self._sectors is not None:
             return self._sectors
+        with self._lock:
+            if self._sectors is not None:
+                return self._sectors
+            return self._build_sectors()
+
+    def _build_sectors(self) -> List[Sector]:
         built: List[Sector] = []
         for row in self._controllers_rows():
             if row["role"] != "ctr" or not row["freq"] or len(row["polygon"]) < 3:
@@ -326,17 +341,28 @@ class NavCache:
         out["toplevel"] = sum(1 for s in self.sectors() if s.priority == 3)
         return out
 
+    def _atis_channel_index(self) -> Dict[int, str]:
+        """Канал АТИС → первый ICAO. Строится один раз: в кэше тысячи рядов 1050."""
+        if self._atis_channels is not None:
+            return self._atis_channels
+        with self._lock:
+            if self._atis_channels is not None:
+                return self._atis_channels
+            found: Dict[int, str] = {}
+            for row in self.db.execute("SELECT airport, mhz FROM frequencies WHERE kind='atis'"):
+                channel = com_channel_khz(mhz_to_khz(row["mhz"]))
+                found.setdefault(channel, row["airport"])
+            self._atis_channels = found
+            return found
+
     def atis_icao(self, khz: int) -> Optional[str]:
         """Аэродром, чей АТИС (ряд 1050) попал в тот же канал COM, что и COM1.
 
         Близость по координатам здесь не проверяется: вызывающий решает,
-        слышно ли этот аэродром с места самолёта.
+        слышно ли этот аэродром с места самолёта. При двух аэродромах на одном
+        канале остаётся первый в кэше; органы из каталога программы ищутся отдельно.
         """
-        want = com_channel_khz(int(khz))
-        for row in self.db.execute("SELECT airport, mhz FROM frequencies WHERE kind='atis'"):
-            if com_channel_khz(mhz_to_khz(row["mhz"])) == want:
-                return row["airport"]
-        return None
+        return self._atis_channel_index().get(com_channel_khz(int(khz)))
 
     def frequencies(self, icao: str) -> Dict[str, List[Tuple[float, str, str]]]:
         """Все частоты вида по порядку apt.dat. Первая — основная, как у X-Plane."""

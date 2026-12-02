@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -459,8 +460,9 @@ class Controller:
         На земле в пределах 15 км от аэродрома отвечают только его органы.
         Чужой АТИС и чужая вышка молчат, даже если частота совпала.
         У поля без своих органов (региональный) на земле остаётся сектор РЦ.
-        В воздухе — радиовидимость и потолок зоны: вышка не дальше ~60 км,
-        подход — не дальше радиуса подхода. Сектор РЦ слышен внутри своего полигона.
+        В воздухе предел — меньшее из радиовидимости и потолка зоны: руление 40 км,
+        деливери 50, вышка и АТИС 60, круг 80, подход 120. Радиус подхода больше
+        потолка зону расширяет, меньший — не сужает. Сектор РЦ слышен внутри полигона.
         """
         field = self._active_field(s)
         if field is not None:
@@ -683,7 +685,8 @@ class Controller:
     def _where_text(self, s: SimState) -> str:
         field = self._active_field(s)
         if field is not None and self._position_known(s):
-            return f"Вы у {field.name} ({field.icao})"
+            # «у» требует родительного: Жуковского, Воронежа. Несклоняемые имена те же.
+            return f"Вы у {field.name_gen} ({field.icao})"
         if not self._position_known(s):
             ap = self.dep if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB) else self.arr
             return f"Положение самолёта ещё не пришло, аэродром по плану — {ap.name} ({ap.icao})"
@@ -722,6 +725,9 @@ class Controller:
             else:
                 heard = self._receivable(s, unit)
             if heard:
+                continue
+            # Чужой сектор на той же цифре (заглушка 128.300 южнее Москвы) — не наш РЦ.
+            if unit.type == "control" and self._position_known(s) and not self._control_covers(s, unit):
                 continue
             far.append(f"{unit.callsign} {unit.freq:.3f} отсюда не слышно")
         where = self._where_text(s)
@@ -781,29 +787,48 @@ class Controller:
             return 0.0 if (sec and u.sector_id == sec.id) else 500.0
         return min(cands, key=dist)
 
+    # Адрес станции, не кусок другой фразы: «подхожу» — не Подход, «второй круг» — не Круг,
+    # «предварительном старте» — не Старт. Окончания падежа остаются (подхода, кругу, старте).
     _ROLE_WORDS = (
-        ("delivery", r"деливери"),
-        ("ground", r"рулени|перрон"),
-        ("tower", r"вышк|башн|\bстарт"),
-        ("radar", r"\bкруг"),
-        ("approach", r"подход"),
-        ("departure", r"\bвыход"),
-        ("atis", r"\bатис\b"),
-        ("control", r"контрол"),
+        ("delivery", re.compile(r"деливери")),
+        ("ground", re.compile(r"рулени\w*|перрон(?:а|у|ом|е)?\b")),
+        ("tower", re.compile(
+            r"вышк\w*|башн\w*"
+            r"|(?<!предварительном )(?<!предварительный )(?<!предварительного )"
+            r"(?<!исполнительном )(?<!исполнительный )(?<!исполнительного )"
+            r"\bстарт(?:а|у|ом|е)?\b")),
+        ("radar", re.compile(r"(?<!второй )\bкруг(?:а|у|ом|е)?\b")),
+        ("approach", re.compile(r"\bподход(?:а|у|ом|е)?\b")),
+        ("departure", re.compile(r"\bвыход(?:а|у|ом|е)?\b")),
+        ("atis", re.compile(r"\bатис\b")),
+        ("control", re.compile(r"\bконтрол(?:ь|я|ю|ем|е)?\b")),
     )
+    # Эти намерения не сверяем со службой: повтор, буква АТИС, бедствие, запрос сводки.
+    _ROLE_SKIP_INTENTS = frozenset({
+        "wilco", "readback", "say_again", "atis_ack", "request_atis", "request_weather",
+        "emergency_mayday", "emergency_pan", "emergency_cancel", "going_around",
+    })
 
     def _spoken_role(self, norm: str) -> Optional[str]:
         """Первая названная служба. Нет слова — частоту не с чем сверять."""
-        import re
         hits = []
         for role, pat in self._ROLE_WORDS:
-            match = re.search(pat, norm or "")
+            match = pat.search(norm or "")
             if match:
                 hits.append((match.start(), role))
         if not hits:
             return None
         hits.sort()
         return hits[0][1]
+
+    def _addressed_role(self, msg: ParsedMessage) -> Optional[str]:
+        """Служба, к которой пилот обращается. «Условия выхода» — не вызов Выхода."""
+        if msg.intent in self._ROLE_SKIP_INTENTS:
+            return None
+        spoken = self._spoken_role(msg.norm)
+        if spoken == "departure" and msg.intent == "request_clearance":
+            return None
+        return spoken
 
     def needed_unit(self, msg: ParsedMessage, s: SimState) -> Optional[Unit]:
         it = msg.intent
@@ -883,11 +908,12 @@ class Controller:
                                 or msg.slots.get("atis") or "атис" in msg.norm):
                     unit = self._atis_unit(atis_ap)
                 else:
-                    self._observe_atis_report(msg, s, None)
+                    # На пустой частоте букву плана не закрываем: «информация Альфа»
+                    # на 128.300 со стоянки UUEE не должна гасить напоминание Шереметьево.
                     out.append(Hint(text=self._nofreq_text(s), t=s.t, key="nofreq"))
                     return out
-            spoken = self._spoken_role(msg.norm)
-            if msg.intent == "check_in" and spoken and spoken != unit.type and unit.type != "atis":
+            spoken = self._addressed_role(msg)
+            if spoken and spoken != unit.type and unit.type != "atis":
                 field = self._active_field(s) or (
                     self.airspace.airports.get(unit.airport) if unit.airport else None)
                 wanted = field.unit(spoken) if field is not None else None

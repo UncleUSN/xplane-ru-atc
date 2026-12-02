@@ -64,3 +64,10 @@ def test_com_normalization():
     assert normalize_com_khz(128600000) == 128600
     assert normalize_com_khz(12860000) == 128600
     assert normalize_com_khz(12860) == 128600
+    # 118.025 и 118.030 — соседние каналы. UDP отдаёт float, Web API — int, оба в кГц.
+    assert normalize_com_khz(118025) == 118025
+    assert normalize_com_khz(118025.0) == 118025
+    assert normalize_com_khz(118030) == 118030
+    assert normalize_com_khz(118025000) == 118025
+    assert normalize_com_khz(11802500) == 118025
+    assert normalize_com_khz(11802) == 118020  # старый шаг 10 кГц, дальше притянется к 118.025
