@@ -52,9 +52,11 @@ def make_source(cfg, controller, airspace, demo: bool):
 
 
 class App:
-    def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False):
+    def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False, traffic_poc: bool = False):
         self.cfg = cfg
+        self.traffic_poc = traffic_poc
         self.plugin_link = None
+        self.scripted = None
         self._csl_warned = False
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
@@ -299,13 +301,57 @@ class App:
         if self.fp_provider:
             self.fp_provider.start()
         self._start_plugin_link()
+        if self.traffic_poc:
+            self._start_scripted()
         self.stop_ev = threading.Event()
         threading.Thread(target=self.loop, args=(self.stop_ev,), daemon=True).start()
         threading.Thread(target=self.init_voice, daemon=True).start()
         threading.Thread(target=self._load_navdata, name="navdata", daemon=True).start()
 
+    def start_traffic_poc(self) -> None:
+        """Включить сокет плагина и заново проиграть сценарий UUEE."""
+        self.traffic_poc = True
+        traffic = self.cfg.get("traffic")
+        if not isinstance(traffic, dict):
+            traffic = {}
+            self.cfg["traffic"] = traffic
+        traffic["enabled"] = True
+        if self.plugin_link is None:
+            self._start_plugin_link()
+        self._start_scripted()
+
+    def _start_scripted(self) -> None:
+        self._stop_scripted()
+        if self.plugin_link is None:
+            log.warning("Сценарий UUEE не запущен: сокет плагина не открыт")
+            self.ui_q.put(("hint_text", "Сценарий UUEE не запущен: сокет плагина не открыт"))
+            return
+        try:
+            from .traffic.scripted import ScriptedTraffic, describe, load_scenario, poc_scenario_path
+            scenario = load_scenario(poc_scenario_path())
+        except Exception as exc:
+            log.exception("Сценарий UUEE")
+            self.ui_q.put(("hint_text", f"Сценарий UUEE не прочитан: {exc}"))
+            return
+        self.scripted = ScriptedTraffic(
+            self.plugin_link,
+            scenario,
+            on_status=lambda text: self.ui_q.put(("info", text)),
+        )
+        self.scripted.start()
+        text = describe(scenario)
+        log.info("%s", text)
+        self.ui_q.put(("info", text))
+
+    def _stop_scripted(self) -> None:
+        traffic = self.scripted
+        self.scripted = None
+        if traffic is not None:
+            traffic.close()
+
     def stop(self):
         self.stop_ev.set()
+        self._stop_scripted()
         self.source.stop()
         if self.fp_provider:
             self.fp_provider.stop()
@@ -476,11 +522,7 @@ def run_console(app: App):
     app.stop()
 
 
-def main(argv=None):
-    if argv is None:
-        argv = sys.argv[1:]
-    if "--smoke" in argv:
-        raise SystemExit(smoke_check())
+def parse_args(argv):
     ap = argparse.ArgumentParser(description="Русскоязычный голосовой диспетчер для X-Plane 12")
     ap.add_argument("-c", "--config", help="путь к config.yaml")
     ap.add_argument("--source", choices=["webapi", "udp", "mock"], help="источник данных")
@@ -492,8 +534,18 @@ def main(argv=None):
                     help="пересобрать кэш навигации X-Plane, даже если файлы не менялись")
     ap.add_argument("--dep", help="аэродром вылета (ICAO)")
     ap.add_argument("--arr", help="аэродром назначения (ICAO)")
+    ap.add_argument("--traffic-poc", action="store_true",
+                    help="три скриптовых борта в UUEE: руление к ВПП 24C, заход и стоянка")
     ap.add_argument("-v", "--verbose", action="store_true")
-    a = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--smoke" in argv:
+        raise SystemExit(smoke_check())
+    a = parse_args(argv)
     cache_problems = prepare_runtime_caches()
     cfg = load_config(a.config)
     if a.source:
@@ -508,10 +560,16 @@ def main(argv=None):
         cfg["ui"]["start_compact"] = True
     if a.rebuild_nav:
         cfg.setdefault("navdata", {})["rebuild"] = True
+    if a.traffic_poc:
+        traffic = cfg.get("traffic")
+        if not isinstance(traffic, dict):
+            traffic = {}
+            cfg["traffic"] = traffic
+        traffic["enabled"] = True
     logp = setup_logging(cfg.get("log_dir", "logs"), a.verbose)
     for item in cache_problems:
         log.warning("Каталог данных недоступен для записи (нужна папка программы, не профиль): %s", item)
-    app = App(cfg, demo=a.demo, no_voice=a.no_voice)
+    app = App(cfg, demo=a.demo, no_voice=a.no_voice, traffic_poc=a.traffic_poc)
     print(f"RU ATC {__version__}")
     print(f"Лог: {logp}")
     if a.console or (cfg.get("ui") or {}).get("mode") == "console":

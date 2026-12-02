@@ -1,0 +1,277 @@
+# Сценарий PoC: три борта в UUEE. Провод — протокол v1 (spawn/update), своего формата нет.
+# Координаты из apt.dat шлюза X-Plane, рекомендованный пакет 89298 (UUEE, WED 2.4, APT 1130):
+#   ряд 1: высота поля 628 ft;
+#   ряд 100: порог 24C 55.97802222 37.44188611, противоположный 06C 55.96980833 37.38690556;
+#   ряд 1300: стоянка 1 (tie_down) 55.96567131 37.39800704 курс 75,
+#             стоянка 12 (gate) 55.96248302 37.40004380 курс 164.7.
+# Руление — по рёбрам 1202/1206 той же сцены, без рёбер runway, от узла у стоянки 1
+# до узла 06C/24C_stop (55.97787828 37.44093867), спрямление не дальше 6 м от оси РД.
+# Курс захода 255.07 — истинный от порога 24C к порогу 06C. Глиссада 3°.
+# t_s на провод не уходит: это часы сценария, не sim/time.
+airport: UUEE
+elevation_ft: 628
+hz: 10
+aircraft:
+  - id: poc-taxi
+    role: taxi
+    note: рулит со стоянки 1 к ВПП 24C
+    icao_type: B738
+    airline: SBI
+    callsign: SBI738
+    mode_s: 5117381
+    points:
+
+      - t_s: 0.00
+        lat: 55.96567131
+        lon: 37.39800704
+        alt_ft: 628.0
+        gs_kt: 0
+        heading: 75.00
+        on_ground: true
+        gear: 1
+        lights: {taxi: false, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 4.00
+        lat: 55.96567131
+        lon: 37.39800704
+        alt_ft: 628.0
+        gs_kt: 0
+        heading: 75.00
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 5.57
+        lat: 55.96571043
+        lon: 37.39825688
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 74.37
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 8.22
+        lat: 55.96547463
+        lon: 37.39837343
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 164.54
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 12.30
+        lat: 55.96557215
+        lon: 37.39902428
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 75.01
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 16.74
+        lat: 55.96596948
+        lon: 37.39884059
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 345.49
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 196.06
+        lat: 55.97030247
+        lon: 37.42742590
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 74.83
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 204.99
+        lat: 55.97101533
+        lon: 37.42816901
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 30.26
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 207.37
+        lat: 55.97122715
+        lon: 37.42806732
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 344.96
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 301.56
+        lat: 55.97347293
+        lon: 37.44309795
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 75.04
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 309.16
+        lat: 55.97382352
+        lon: 37.44418701
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 60.09
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 317.95
+        lat: 55.97463377
+        lon: 37.44408275
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 355.88
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 326.65
+        lat: 55.97541191
+        lon: 37.44371878
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 345.33
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 336.52
+        lat: 55.97544713
+        lon: 37.44208997
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 272.21
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 363.73
+        lat: 55.97787828
+        lon: 37.44093867
+        alt_ft: 628.0
+        gs_kt: 20
+        heading: 345.16
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 369.73
+        lat: 55.97787828
+        lon: 37.44093867
+        alt_ft: 628.0
+        gs_kt: 0
+        heading: 345.16
+        on_ground: true
+        gear: 1
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+  - id: poc-app
+    role: approach
+    note: заходит на ВПП 24C
+    icao_type: A320
+    airline: AFL
+    callsign: AFL320
+    mode_s: 3200320
+    points:
+
+      - t_s: 0.00
+        lat: 55.99086163
+        lon: 37.52820534
+        alt_ft: 1583.3
+        gs_kt: 140
+        heading: 255.07
+        on_ground: false
+        gear: 0
+        pitch: 2
+        lights: {taxi: false, landing: false, beacon: true, strobe: true, nav: true}
+
+      - t_s: 36.00
+        lat: 55.98487741
+        lon: 37.48791590
+        alt_ft: 1137.5
+        gs_kt: 140
+        heading: 255.07
+        on_ground: false
+        gear: 1
+        flaps: 0.5
+        pitch: 2
+        lights: {taxi: false, landing: true, beacon: true, strobe: true, nav: true}
+
+      - t_s: 64.80
+        lat: 55.98016631
+        lon: 37.45626867
+        alt_ft: 787.2
+        gs_kt: 135
+        heading: 255.07
+        on_ground: false
+        gear: 1
+        flaps: 1
+        pitch: 1.5
+        lights: {taxi: false, landing: true, beacon: true, strobe: true, nav: true}
+
+      - t_s: 78.92
+        lat: 55.97802222
+        lon: 37.44188611
+        alt_ft: 628.0
+        gs_kt: 120
+        heading: 255.07
+        on_ground: true
+        gear: 1
+        flaps: 1
+        lights: {taxi: true, landing: true, beacon: true, strobe: false, nav: true}
+
+      - t_s: 84.32
+        lat: 55.97750739
+        lon: 37.43843453
+        alt_ft: 628.0
+        gs_kt: 40
+        heading: 255.07
+        on_ground: true
+        gear: 1
+        flaps: 0.4
+        lights: {taxi: true, landing: false, beacon: true, strobe: false, nav: true}
+
+      - t_s: 107.72
+        lat: 55.97694955
+        lon: 37.43469543
+        alt_ft: 628.0
+        gs_kt: 0
+        heading: 255.07
+        on_ground: true
+        gear: 1
+        lights: {taxi: false, landing: false, beacon: true, strobe: false, nav: true}
+
+  - id: poc-park
+    role: parked
+    note: стоит на стоянке 12
+    icao_type: B738
+    airline: SDM
+    callsign: SDM738
+    mode_s: 1000738
+    points:
+
+      - t_s: 0.00
+        lat: 55.96248302
+        lon: 37.40004380
+        alt_ft: 628.0
+        gs_kt: 0
+        heading: 164.70
+        on_ground: true
+        gear: 1
+        lights: {taxi: false, landing: false, beacon: true, strobe: false, nav: true}

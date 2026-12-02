@@ -91,6 +91,7 @@ sim:
 # Свой трафик через плагин ru-atc-traffic. false — сокет не открывается.
 # Адрес и порты по умолчанию совпадают с plugin/protocol/v1/constants.json.
 # Плагин слушает plugin_port, программа — listen_port и с него же отвечает.
+# Три борта в UUEE: python -m ru_atc --traffic-poc (флаг сам включает сокет).
 traffic:
   enabled: false
   plugin_host: 127.0.0.1
