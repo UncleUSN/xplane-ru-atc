@@ -31,6 +31,10 @@ public:
     // Число AI от флага не зависит: его меняет захват TCAS, и мы его возвращаем.
     void SetMute(bool mute);
 
+    // Слоты запросили или уже наши. Пока висит этот запрет,
+    // XPLMSetActiveAircraftCount не вызывается: ни чужие борта, ни XPMP2.
+    void HoldAi();
+
     // Вызвать, уже владея слотами, до XPMPMultiplayerEnable.
     void NoteBeforeXpmpEnable();
 
@@ -81,6 +85,8 @@ private:
     bool ai_held_ = false;
     int ai_active_ = 1;
     bool startup_pending_ = false;
+    // true с момента запроса слотов до EndSession. WriteAi в это время молчит.
+    bool ai_locked_ = false;
     double last_retry_s_ = -1.0;
 };
 

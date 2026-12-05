@@ -14,6 +14,16 @@
 #include <sstream>
 #include <string>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace ruatc {
 namespace {
 
@@ -29,6 +39,62 @@ float Clamp01(float value) {
         return 1.f;
     }
     return value;
+}
+
+#if defined(_WIN32)
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+        static_cast<int>(utf8.size()), nullptr, 0);
+    if (size <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<std::size_t>(size), L'\0');
+    const int written = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+        static_cast<int>(utf8.size()), wide.data(), size);
+    if (written <= 0) {
+        return {};
+    }
+    return wide;
+}
+#endif
+
+std::ifstream OpenRead(const std::string& path) {
+#if defined(_WIN32)
+    const std::wstring wide = Utf8ToWide(path);
+    if (!wide.empty()) {
+        return std::ifstream(wide.c_str());
+    }
+#endif
+    return std::ifstream(path.c_str());
+}
+
+std::ofstream OpenWrite(const std::string& path) {
+#if defined(_WIN32)
+    const std::wstring wide = Utf8ToWide(path);
+    if (!wide.empty()) {
+        return std::ofstream(wide.c_str(), std::ios::trunc);
+    }
+#endif
+    return std::ofstream(path.c_str(), std::ios::trunc);
+}
+
+void RemovePath(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
+#if defined(_WIN32)
+    const std::wstring wide = Utf8ToWide(path);
+    if (!wide.empty()) {
+        _wremove(wide.c_str());
+        return;
+    }
+#endif
+    std::remove(path.c_str());
 }
 
 }  // namespace
@@ -102,6 +168,11 @@ bool StockAtc::ReadAi(int& active) const {
 }
 
 bool StockAtc::WriteAi(int active) const {
+    // Запрет висит, пока сессия ждёт слоты или XPMP2 ими владеет.
+    // И когда слоты у другого плагина: его борта не обнуляем и не захватываем.
+    if (ai_locked_) {
+        return false;
+    }
     if (active < 1) {
         active = 1;
     }
@@ -132,39 +203,45 @@ bool StockAtc::ReadFile(FileState& out) const {
     if (path.empty()) {
         return false;
     }
-    std::ifstream in(path);
-    if (!in) {
+    try {
+        std::ifstream in = OpenRead(path);
+        if (!in) {
+            return false;
+        }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            std::istringstream row(line);
+            std::string key;
+            row >> key;
+            if (key == "radio") {
+                float value = 1.f;
+                if (row >> value && std::isfinite(value)) {
+                    out.has_radio = true;
+                    out.radio = Clamp01(value);
+                }
+            } else if (key == "atis") {
+                int value = 1;
+                if (row >> value) {
+                    out.has_atis = true;
+                    out.atis = value != 0 ? 1 : 0;
+                }
+            } else if (key == "ai") {
+                int value = 1;
+                if (row >> value) {
+                    out.has_ai = true;
+                    out.ai_active = value < 1 ? 1 : value;
+                }
+            }
+        }
+        return out.any();
+    } catch (const std::exception&) {
+        return false;
+    } catch (...) {
         return false;
     }
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') {
-            continue;
-        }
-        std::istringstream row(line);
-        std::string key;
-        row >> key;
-        if (key == "radio") {
-            float value = 1.f;
-            if (row >> value && std::isfinite(value)) {
-                out.has_radio = true;
-                out.radio = Clamp01(value);
-            }
-        } else if (key == "atis") {
-            int value = 1;
-            if (row >> value) {
-                out.has_atis = true;
-                out.atis = value != 0 ? 1 : 0;
-            }
-        } else if (key == "ai") {
-            int value = 1;
-            if (row >> value) {
-                out.has_ai = true;
-                out.ai_active = value < 1 ? 1 : value;
-            }
-        }
-    }
-    return out.any();
 }
 
 bool StockAtc::WriteFile(const FileState& state) const {
@@ -172,34 +249,43 @@ bool StockAtc::WriteFile(const FileState& state) const {
     if (path.empty()) {
         return false;
     }
-    if (!state.any()) {
-        RemoveRestoreFile();
-        return true;
-    }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
+    try {
+        if (!state.any()) {
+            RemoveRestoreFile();
+            return true;
+        }
+        std::ofstream out = OpenWrite(path);
+        if (!out) {
+            Log("не записан " + path);
+            return false;
+        }
+        out << "# исходные значения штатного ATC, вернуть при выходе\n";
+        if (state.has_radio) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(state.radio));
+            out << "radio " << buf << "\n";
+        }
+        if (state.has_atis) {
+            out << "atis " << (state.atis != 0 ? 1 : 0) << "\n";
+        }
+        if (state.has_ai) {
+            out << "ai " << state.ai_active << "\n";
+        }
+        return static_cast<bool>(out);
+    } catch (const std::exception&) {
+        Log("не записан " + path);
+        return false;
+    } catch (...) {
         Log("не записан " + path);
         return false;
     }
-    out << "# исходные значения штатного ATC, вернуть при выходе\n";
-    if (state.has_radio) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(state.radio));
-        out << "radio " << buf << "\n";
-    }
-    if (state.has_atis) {
-        out << "atis " << (state.atis != 0 ? 1 : 0) << "\n";
-    }
-    if (state.has_ai) {
-        out << "ai " << state.ai_active << "\n";
-    }
-    return static_cast<bool>(out);
 }
 
 void StockAtc::RemoveRestoreFile() const {
-    const std::string path = FilePath();
-    if (!path.empty()) {
-        std::remove(path.c_str());
+    try {
+        RemovePath(FilePath());
+    } catch (const std::exception&) {
+    } catch (...) {
     }
 }
 
@@ -376,7 +462,12 @@ void StockAtc::SetMute(bool mute) {
     }
 }
 
+void StockAtc::HoldAi() {
+    ai_locked_ = true;
+}
+
 void StockAtc::NoteBeforeXpmpEnable() {
+    HoldAi();
     if (ai_held_) {
         return;
     }
@@ -393,6 +484,8 @@ void StockAtc::NoteBeforeXpmpEnable() {
 }
 
 void StockAtc::EndSession() {
+    // Сначала снимаем запрет: число AI пишется уже после XPMPMultiplayerDisable.
+    ai_locked_ = false;
     const bool owed = want_mute_ || radio_held_ || atis_held_ || ai_held_ || startup_pending_;
     want_mute_ = false;
     startup_pending_ = false;

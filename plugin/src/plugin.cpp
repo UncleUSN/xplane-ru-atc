@@ -206,6 +206,11 @@ public:
     }
 
     void OnPlanesAvailable() {
+        // Обратный вызов может прийти уже после bye или тишины. Тогда слоты
+        // не забираем: сессии нет, XPMP2 включать некому.
+        if (!session_.HasSession() || tcas_ != ruatc::TcasState::Pending) {
+            return;
+        }
         const int owned = XPLMAcquirePlanes(nullptr, nullptr, nullptr);
         if (owned) {
             TakeTcas();
@@ -452,6 +457,9 @@ private:
             return;
         }
         last_acquire_ = now;
+        // Пока ждём обратный вызов, Poll не должен сам захватывать слоты,
+        // чтобы вернуть число AI: это сняло бы наш колбэк.
+        stock_.HoldAi();
         const int owned = XPLMAcquirePlanes(nullptr, &PlanesAvailable, nullptr);
         if (owned) {
             TakeTcas();
@@ -481,13 +489,15 @@ private:
         if (tcas_ != ruatc::TcasState::Owned && tcas_ != ruatc::TcasState::Pending) {
             return;
         }
+        // Сначала снимаем pending: XPLMReleasePlanes может синхронно вызвать
+        // наш обратный вызов, и тот не должен захватить слоты обратно.
+        tcas_ = ruatc::TcasState::Released;
+        tcas_owner_.clear();
         if (XPMPHasControlOfAIAircraft()) {
             XPMPMultiplayerDisable();
         } else {
             XPLMReleasePlanes();
         }
-        tcas_ = ruatc::TcasState::Released;
-        tcas_owner_.clear();
     }
 
     void SendHelloAck(const ruatc::Peer& peer, const std::string& session, bool v_ok) {

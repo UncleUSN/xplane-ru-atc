@@ -261,3 +261,83 @@ def test_window_warning_does_not_stop_the_controller(cfg):
     kind, payload = app.ui_q.get_nowait()
     assert kind == "tcas_warning"
     assert payload == ""
+
+
+def test_status_without_owner_is_still_accepted(constants):
+    """Старый плагин мог не прислать tcas_owner. Кадр не отбрасывается."""
+    import socket
+
+    from ru_atc.traffic.plugin_link import encode_datagram
+
+    link, fake, _clock = _pair(constants, tcas="owned")
+    try:
+        handshake(link, fake)
+        body = {
+            "v": 1,
+            "op": "status",
+            "seq": fake._tx_seq,
+            "session": link.session,
+            "plugin_session": fake.plugin_session,
+            "plugin": constants["plugin_name"],
+            "plugin_version": fake.plugin_version,
+            "loaded": True,
+            "sim_time_s": 1.0,
+            "paused": False,
+            "csl": "ok",
+            "csl_packages": 1,
+            "tcas": "busy",
+            "aircraft": 0,
+            "aircraft_ids": [],
+            "link": "up",
+            "errors": [],
+        }
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.sendto(encode_datagram(body), (constants["host"], link.listen_port))
+        finally:
+            sock.close()
+        link.poll()
+        assert link.up
+        assert link.tcas == "busy"
+        assert "unknown" in tcas_occupied_message(link.status)
+    finally:
+        link.close()
+        fake.close()
+
+
+def test_poc_still_spawns_and_stock_returns_once(constants):
+    from ru_atc.traffic.scripted import ScriptedTraffic, load_scenario, poc_scenario_path
+
+    link, fake, clock = _pair(constants, leave=False)
+    try:
+        handshake(link, fake)
+        traffic = ScriptedTraffic(link, load_scenario(poc_scenario_path()), clock=clock)
+        traffic.tick()
+        link.poll()
+        fake.poll()
+        assert set(fake.aircraft) == {"poc-taxi", "poc-app", "poc-park"}
+        assert fake.stock.radio_volume == 0.0
+        assert fake.stock.ai_count == 0
+        fake.set_tcas("busy", "LiveTraffic")
+        link.poll()
+        assert link.tcas == "busy"
+        assert fake.aircraft == {}
+        assert "poc-taxi" in link.desired_ids
+        clock.advance(1.0)
+        traffic.tick()
+        fake.poll()
+        link.poll()
+        fake.poll()
+        assert link.tcas == "owned"
+        assert set(fake.aircraft) == {"poc-taxi", "poc-app", "poc-park"}
+        link.close()
+        fake.poll()
+        assert fake.stock.radio_volume == 0.65
+        assert fake.stock.atis_enabled == 1
+        assert fake.stock.ai_count == 4
+        fake.stock.radio_volume = 0.33
+        fake.poll()
+        assert fake.stock.radio_volume == 0.33
+    finally:
+        link.close()
+        fake.close()

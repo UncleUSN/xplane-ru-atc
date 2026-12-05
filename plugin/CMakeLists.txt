@@ -248,6 +248,24 @@ else()
 endif()
 
 enable_testing()
+add_executable(ru-atc-stock-atc-test
+  tests/stock_atc_test.cpp
+  tests/xplm_stub.cpp
+  src/stock_atc.cpp
+)
+target_include_directories(ru-atc-stock-atc-test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/xplm_stub"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(ru-atc-stock-atc-test PRIVATE ru-atc-ini)
+target_compile_features(ru-atc-stock-atc-test PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(ru-atc-stock-atc-test PRIVATE /W4 /utf-8 /EHsc)
+else()
+  target_compile_options(ru-atc-stock-atc-test PRIVATE -Wall -Wextra)
+endif()
+
 add_test(NAME ini_config COMMAND ru-atc-ini-test)
 add_test(NAME csl_scan COMMAND ru-atc-csl-test)
 add_test(NAME protocol COMMAND ru-atc-protocol-test)
+add_test(NAME stock_atc COMMAND ru-atc-stock-atc-test)
