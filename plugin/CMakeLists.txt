@@ -112,6 +112,7 @@ endif()
 
 add_library(ru-atc-traffic MODULE
   src/plugin.cpp
+  src/stock_atc.cpp
   src/traffic_aircraft.cpp
   src/static_draw.cpp
 )

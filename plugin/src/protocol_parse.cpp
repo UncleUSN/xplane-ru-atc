@@ -230,6 +230,30 @@ ParseOutcome Fail(std::string code, std::string detail, const json* object = nul
     return out;
 }
 
+bool ReadStockAtc(const json& object, Datagram& datagram, std::string& detail) {
+    const auto it = object.find("stock_atc");
+    if (it == object.end()) {
+        return true;
+    }
+    if (!it->is_string()) {
+        detail = "stock_atc";
+        return false;
+    }
+    const std::string value = it->get<std::string>();
+    if (value == "mute") {
+        datagram.has_stock_atc = true;
+        datagram.mute_stock_atc = true;
+        return true;
+    }
+    if (value == "leave") {
+        datagram.has_stock_atc = true;
+        datagram.mute_stock_atc = false;
+        return true;
+    }
+    detail = "stock_atc";
+    return false;
+}
+
 bool TakeUint(const json& value, std::uint64_t& out) {
     if (!value.is_number_integer() || value.is_boolean()) {
         return false;
@@ -598,6 +622,9 @@ ParseOutcome ParseObject(const json& object) {
             datagram.part = 1;
             datagram.parts = 1;
         }
+    }
+    if (!ReadStockAtc(object, datagram, detail)) {
+        return Fail("schema", detail.empty() ? "stock_atc" : detail, &object);
     }
 
     ParseOutcome out;

@@ -58,6 +58,7 @@ class App:
         self.plugin_link = None
         self.scripted = None
         self._csl_warned = False
+        self._tcas_notice: str | None = None
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
@@ -193,6 +194,18 @@ class App:
         self.cfg.setdefault("radio", {})["auto_tune_com1"] = on
         self.ctl.auto_tune_com1 = on
 
+    def set_leave_stock_atc(self, leave: bool) -> None:
+        """Галка «Не трогать штатный ATC». В файл сама не пишется, голос не останавливает."""
+        on = bool(leave)
+        traffic = self.cfg.get("traffic")
+        if not isinstance(traffic, dict):
+            traffic = {}
+            self.cfg["traffic"] = traffic
+        traffic["leave_stock_atc"] = on
+        link = self.plugin_link
+        if link is not None:
+            link.set_leave_stock_atc(on)
+
     def pilot_says(self, text: str):
         with self.lock:
             s = self.source.snapshot()
@@ -238,6 +251,7 @@ class App:
                     self.pilot_says(txt)
             self.ui_q.put(("state", (s, self.ctl.status(), getattr(self.source, "error", None))))
             self._note_csl()
+            self._note_tcas()
             time.sleep(0.5)
 
     def _note_csl(self) -> None:
@@ -253,6 +267,19 @@ class App:
         self._csl_warned = True
         log.warning("%s", text)
         self.ui_q.put(("csl_warning", text))
+
+    def _note_tcas(self) -> None:
+        """Занятые слоты — строка в окне. Диспетчер при этом продолжает говорить."""
+        from .traffic.plugin_link import tcas_occupied_message
+
+        link = self.plugin_link
+        text = tcas_occupied_message(getattr(link, "status", None) if link is not None else None)
+        if text == self._tcas_notice:
+            return
+        self._tcas_notice = text
+        if text:
+            log.warning("%s", text)
+        self.ui_q.put(("tcas_warning", text or ""))
 
     def _load_navdata(self) -> None:
         from .navdata.service import prepare_navdata

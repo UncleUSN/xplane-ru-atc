@@ -6,6 +6,7 @@
 #include "protocol_limits.h"
 #include "protocol_session.h"
 #include "static_draw.h"
+#include "stock_atc.h"
 #include "traffic_aircraft.h"
 #include "udp_server.h"
 
@@ -154,6 +155,7 @@ public:
           session_(gPluginSession),
           udp_(port_) {
         session_.SetOutSeq(gNextOutSeq);
+        stock_.Bind(plugin_root_);
         dr_time_ = XPLMFindDataRef("sim/time/total_running_time_sec");
         dr_paused_ = XPLMFindDataRef("sim/time/paused");
         if (csl_names_.empty()) {
@@ -163,6 +165,7 @@ public:
     }
 
     void Start() {
+        stock_.Recover();
         ruatc::SetPoseSink(this);
         udp_.Start([this](const std::string& session, std::chrono::steady_clock::time_point stamp) {
             session_.NoteSchemaRx(session, stamp);
@@ -193,6 +196,7 @@ public:
             static_draw_.reset();
         }
         ReleaseTcas();
+        stock_.EndSession();
         gNextOutSeq = session_.PeekOutSeq();
         ruatc::SetPoseSink(nullptr);
     }
@@ -204,18 +208,14 @@ public:
     void OnPlanesAvailable() {
         const int owned = XPLMAcquirePlanes(nullptr, nullptr, nullptr);
         if (owned) {
-            tcas_ = ruatc::TcasState::Owned;
-            tcas_owner_.clear();
-            const char* message = XPMPMultiplayerEnable(nullptr, nullptr);
-            if (message != nullptr && message[0] != '\0') {
-                Debug(message);
-            }
+            TakeTcas();
         } else {
             tcas_ = ruatc::TcasState::Busy;
             tcas_owner_ = CurrentOwner();
             if (tcas_owner_.empty()) {
                 tcas_owner_ = "unknown";
             }
+            Debug("TCAS занят плагином " + tcas_owner_);
         }
         if (have_peer_ && session_.HasSession()) {
             SendStatus(peer_);
@@ -271,10 +271,12 @@ private:
             for (const auto& item : udp_.Queue().DrainDatagrams()) {
                 HandleDatagram(now, item);
             }
+            stock_.Poll(std::chrono::duration<double>(now.time_since_epoch()).count());
             if (session_.PollTimeout(now)) {
                 SyncAircraft();
                 ReleaseTcas();
-                Debug("тишина 3 с, борта сняты, TCAS отпущен");
+                stock_.EndSession();
+                Debug("тишина 3 с, борта сняты, TCAS отпущен, штатный ATC возвращён");
                 if (have_peer_) {
                     SendStatus(peer_);
                 }
@@ -330,6 +332,9 @@ private:
             peer_ = item.peer;
             have_peer_ = true;
         }
+        if (result.same_session && item.datagram.has_stock_atc && item.datagram.op != "bye") {
+            stock_.SetMute(item.datagram.mute_stock_atc);
+        }
         if (result.send_error) {
             LogError(now, result.error);
             if (!item.datagram.session.empty()) {
@@ -358,6 +363,9 @@ private:
         if (result.release_tcas) {
             planes_.clear();
             ReleaseTcas();
+        }
+        if (item.datagram.op == "bye" && result.same_session && !session_.HasSession()) {
+            stock_.EndSession();
         }
         if (result.send_status && have_peer_) {
             SendStatus(result.same_session ? item.peer : peer_);
@@ -446,17 +454,27 @@ private:
         last_acquire_ = now;
         const int owned = XPLMAcquirePlanes(nullptr, &PlanesAvailable, nullptr);
         if (owned) {
-            tcas_ = ruatc::TcasState::Owned;
-            tcas_owner_.clear();
-            const char* message = XPMPMultiplayerEnable(nullptr, nullptr);
-            if (message != nullptr && message[0] != '\0') {
-                Debug(message);
-            }
-            Debug("TCAS наш");
+            TakeTcas();
         } else {
             tcas_ = ruatc::TcasState::Pending;
-            Debug("TCAS занят, ждём обратный вызов");
+            tcas_owner_ = CurrentOwner();
+            if (tcas_owner_.empty()) {
+                tcas_owner_ = "unknown";
+            }
+            Debug("TCAS занят плагином " + tcas_owner_ + ", ждём обратный вызов");
         }
+    }
+
+    void TakeTcas() {
+        tcas_ = ruatc::TcasState::Owned;
+        tcas_owner_.clear();
+        // До XPMP2: библиотека сама ставит число бортов в 1 и при отдаче его не возвращает.
+        stock_.NoteBeforeXpmpEnable();
+        const char* message = XPMPMultiplayerEnable(nullptr, nullptr);
+        if (message != nullptr && message[0] != '\0') {
+            Debug(message);
+        }
+        Debug("TCAS наш");
     }
 
     void ReleaseTcas() {
@@ -566,6 +584,7 @@ private:
     ruatc::Peer peer_{};
     bool have_peer_ = false;
     XPLMFlightLoopID loop_ = nullptr;
+    ruatc::StockAtc stock_;
     XPLMDataRef dr_time_ = nullptr;
     XPLMDataRef dr_paused_ = nullptr;
     std::chrono::steady_clock::time_point last_status_{};
