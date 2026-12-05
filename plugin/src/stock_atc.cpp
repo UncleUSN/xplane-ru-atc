@@ -173,7 +173,7 @@ bool StockAtc::WriteFile(const FileState& state) const {
         return false;
     }
     if (!state.any()) {
-        DeleteFile();
+        RemoveRestoreFile();
         return true;
     }
     std::ofstream out(path, std::ios::trunc);
@@ -196,7 +196,7 @@ bool StockAtc::WriteFile(const FileState& state) const {
     return static_cast<bool>(out);
 }
 
-void StockAtc::DeleteFile() const {
+void StockAtc::RemoveRestoreFile() const {
     const std::string path = FilePath();
     if (!path.empty()) {
         std::remove(path.c_str());
@@ -275,7 +275,7 @@ void StockAtc::Recover() {
         radio_held_ = false;
         atis_held_ = false;
         ai_held_ = false;
-        DeleteFile();
+        RemoveRestoreFile();
         startup_pending_ = false;
         Log("штатный ATC восстановлен после прошлого запуска");
         return;
@@ -328,7 +328,7 @@ void StockAtc::Poll(double monotonic_s) {
     atis_held_ = false;
     ai_held_ = false;
     startup_pending_ = false;
-    DeleteFile();
+    RemoveRestoreFile();
     Log("штатный ATC восстановлен после прошлого запуска");
 }
 
@@ -418,7 +418,7 @@ void StockAtc::EndSession() {
         }
     }
     if (!radio_held_ && !atis_held_ && !ai_held_) {
-        DeleteFile();
+        RemoveRestoreFile();
         Log("штатный ATC восстановлен");
         return;
     }

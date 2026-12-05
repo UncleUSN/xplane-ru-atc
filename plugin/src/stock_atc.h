@@ -53,7 +53,8 @@ private:
 
     bool ReadFile(FileState& out) const;
     bool WriteFile(const FileState& state) const;
-    void DeleteFile() const;
+    // Не DeleteFile: на Windows это макрос WinAPI и ломает MSVC.
+    void RemoveRestoreFile() const;
     std::string FilePath() const;
 
     bool WriteRadio(float value) const;
