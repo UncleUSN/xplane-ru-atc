@@ -248,8 +248,10 @@ endif()
 add_executable(ru-atc-protocol-test tests/protocol_test.cpp)
 target_link_libraries(ru-atc-protocol-test PRIVATE ru-atc-protocol ru-atc-ini)
 file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/protocol/v1" RU_ATC_PROTOCOL_DIR)
+file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../ru_atc/__init__.py" RU_ATC_INIT_PY)
 target_compile_definitions(ru-atc-protocol-test PRIVATE
-  "RU_ATC_PROTOCOL_DIR=\"${RU_ATC_PROTOCOL_DIR}\"")
+  "RU_ATC_PROTOCOL_DIR=\"${RU_ATC_PROTOCOL_DIR}\""
+  "RU_ATC_INIT_PY=\"${RU_ATC_INIT_PY}\"")
 if(MSVC)
   target_compile_options(ru-atc-protocol-test PRIVATE /W4 /utf-8 /EHsc)
 else()

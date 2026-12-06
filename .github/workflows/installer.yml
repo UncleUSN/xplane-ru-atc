@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - "installer/**"
+      - "plugin/**"
       - ".github/workflows/installer.yml"
       - "ru_atc/__init__.py"
 

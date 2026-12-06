@@ -46,6 +46,9 @@ SetupLogging=yes
 UninstallDisplayIcon={app}\{#MyAppExe}
 InfoBeforeFile=welcome.txt
 CloseApplications=force
+; force закрывает программы, которые держат заменяемые exe и dll.
+; Плагин в X-Plane этим флагом не закрывается: симулятор из-за него не убиваем.
+; Занятый файл ловится в коде и просит закрыть X-Plane до копирования и до удаления.
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки:"; Flags: unchecked
@@ -288,7 +291,9 @@ begin
   Result := '';
   if not FileExists(PluginPathFile) then
     Exit;
-  { Строковый файл, не AnsiString: путь X-Plane может быть с кириллицей. }
+  { Массив строк, не одна AnsiString: иначе ISCC падает с type mismatch.
+    UTF-8 с BOM пишет SaveStringsToUTF8File, кириллица читается на любой
+    кодовой странице. Файл без BOM читается как ANSI. }
   if not LoadStringsFromFile(PluginPathFile, Lines) then
     Exit;
   if GetArrayLength(Lines) < 1 then
@@ -368,8 +373,63 @@ begin
   end;
   SetArrayLength(Lines, 1);
   Lines[0] := Dir;
-  if not SaveStringsToFile(PluginPathFile, Lines, False) then
+  if not SaveStringsToUTF8File(PluginPathFile, Lines, False) then
     Log('Не записан ' + PluginPathFile);
+end;
+
+function PluginBinary(Dir: String): String;
+begin
+  Result := AddBackslash(NormalizeDir(Dir)) + 'win_x64\ru-atc-traffic.xpl';
+end;
+
+{ Загруженный X-Plane держит .xpl. FileOpen с fmOpenWrite файл не обрезает
+  (OPEN_EXISTING). Не открылся — писать или стирать его нельзя. }
+function IsFileLocked(Path: String): Boolean;
+var
+  Handle: Integer;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  Handle := FileOpen(Path, fmOpenWrite or fmShareDenyNone);
+  if Handle = -1 then
+    Result := True
+  else
+    FileClose(Handle);
+end;
+
+function PluginInUseMessage(Binary: String): String;
+begin
+  Result :=
+    'Файл плагина занят, скорее всего X-Plane ещё запущен: ' + Binary + '. ' +
+    'Закройте симулятор. Пока ru-atc-traffic.xpl открыт, записать новый или удалить папку нельзя. ' +
+    'Другие плагины не трогаются.';
+end;
+
+function PluginCopyBlockedReason: String;
+var
+  Dir, OldDir, Binary: String;
+begin
+  Result := '';
+  if not ShouldCopyPlugin then
+    Exit;
+  Dir := NormalizeDir(GetPluginDir(''));
+  Binary := PluginBinary(Dir);
+  if IsFileLocked(Binary) then
+  begin
+    Result := PluginInUseMessage(Binary) +
+      ' Либо вернитесь и снимите «Плагин трафика»: программа обновится, файл в X-Plane останется прежним.';
+    Exit;
+  end;
+  { Смена папки X-Plane убирает старую нашу папку уже после копирования.
+    Если там ещё запущен сим, сначала просим закрыть его, а не рвём папку наполовину. }
+  OldDir := NormalizeDir(ReadPluginInstallPath);
+  if (OldDir = '') or (CompareText(OldDir, Dir) = 0) or not IsOurPluginDir(OldDir) then
+    Exit;
+  Binary := PluginBinary(OldDir);
+  if IsFileLocked(Binary) then
+    Result := PluginInUseMessage(Binary) +
+      ' Это прошлая папка X-Plane. Закройте тот симулятор и запустите установщик снова.';
 end;
 
 function VoskZipFile: String;
@@ -485,7 +545,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   I: Integer;
-  ZipPath, ModelDir: String;
+  ZipPath, ModelDir, Reason: String;
 begin
   Result := True;
   if CurPageID = wpSelectDir then
@@ -526,6 +586,16 @@ begin
   end;
   if CurPageID <> wpReady then
     Exit;
+  { До закачки Vosk: иначе пользователь качает архив и только потом узнаёт,
+    что плагин занят запущенным X-Plane. }
+  Reason := PluginCopyBlockedReason;
+  if Reason <> '' then
+  begin
+    Log(Reason);
+    SuppressibleMsgBox(Reason, mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
   I := SelectedVosk;
   ModelDir := ExpandConstant('{app}\models\' + VoskId(I) + '\am');
   ZipPath := VoskZipFile;
@@ -606,6 +676,15 @@ begin
   InstallSucceeded := True;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { Повторная проверка: сим могли запустить, пока качалась модель. }
+  NeedsRestart := False;
+  Result := PluginCopyBlockedReason;
+  if Result <> '' then
+    Log(Result);
+end;
+
 procedure DeinitializeSetup();
 begin
   { Отмена до конца установки не должна оставлять архив на 1,8 ГБ. }
@@ -613,6 +692,23 @@ begin
     Exit;
   DeleteFile(VoskZipPath);
   DeleteFile(VoskZipPath + '.part');
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  Dir, Binary, Text: String;
+begin
+  Result := True;
+  Dir := NormalizeDir(ReadPluginInstallPath);
+  if (Dir = '') or not IsOurPluginDir(Dir) then
+    Exit;
+  Binary := PluginBinary(Dir);
+  if not IsFileLocked(Binary) then
+    Exit;
+  Text := PluginInUseMessage(Binary);
+  Log(Text);
+  SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
+  Result := False;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

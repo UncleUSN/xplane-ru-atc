@@ -20,6 +20,37 @@ from installer.stage_plugin import default_source
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_paths_with_spaces_and_cyrillic(tmp_path):
+    from ru_atc.setup_config import apply_xplane_path
+
+    path = r"D:\Игры\Steam Library\X-Plane 12"
+    dest = xplane_plugin_dir("  \"" + path + "\\\"  ")
+    assert dest is not None
+    assert is_our_plugin_dir(dest)
+    assert "Игры" in str(dest) and "Steam Library" in str(dest)
+    assert xplane_plugin_dir(path + "/") == dest or is_our_plugin_dir(xplane_plugin_dir(path + "/"))
+    sibling = Path(path) / "Resources" / "plugins" / "Чужой плагин"
+    assert not is_our_plugin_dir(sibling)
+    text = "flight_plan_import:\n  xplane_path: \"\"\nnavdata:\n  xplane_path: \"\"\n"
+    got = apply_xplane_path(text, path + "\\")
+    assert got.count('xplane_path: "D:/Игры/Steam Library/X-Plane 12"') == 2
+
+    root = tmp_path / "Игры" / "X-Plane 12"
+    plugins = root / "Resources" / "plugins"
+    ours = plugins / PLUGIN_FOLDER
+    (ours / "win_x64").mkdir(parents=True)
+    (ours / "win_x64" / "ru-atc-traffic.xpl").write_bytes(b"xpl")
+    (ours / RESTORE_NAME).write_text("radio 0.5\n", encoding="utf-8")
+    other = plugins / "Чужой плагин"
+    other.mkdir()
+    (other / "keep.txt").write_text("на месте", encoding="utf-8")
+    warning = apply_plugin_uninstall(ours)
+    assert warning is not None and (ours / RESTORE_NAME).is_file()
+    assert not (ours / "win_x64").exists()
+    assert (other / "keep.txt").read_text(encoding="utf-8") == "на месте"
+    assert (root / "Resources" / "plugins").is_dir()
+
+
 def test_plugin_dir_is_only_ours():
     steam = r"J:\SteamLibrary\steamapps\common\X-Plane 12"
     dest = xplane_plugin_dir(steam + "\\")
@@ -108,6 +139,12 @@ def test_restore_warning_names_the_file():
 def test_installer_script_matches_deploy_rules():
     iss = (ROOT / "installer" / "ru-atc.iss").read_text(encoding="utf-8-sig")
     assert f'Description: "{COMPONENT_DESCRIPTION}"' in iss
+    components = iss.split("[Components]", 1)[1].split("[", 1)[0]
+    assert 'Name: "plugin"' in components
+    assert "fixed" not in components
+    setup = iss.split("[Setup]", 1)[1].split("[", 1)[0]
+    assert "CloseApplications=force" in setup
+    assert "CloseApplicationsFilter" not in setup
     assert "Name: \"plugin\"" in iss
     assert 'Source: "..\\dist\\plugin\\ru-atc-traffic\\*"' in iss
     assert "Resources\\plugins\\ru-atc-traffic" in iss
@@ -118,7 +155,8 @@ def test_installer_script_matches_deploy_rules():
     assert "LoadStringsFromFile" in read_path
     assert "LoadStringFromFile" not in read_path
     remember = iss.split("procedure RememberPluginDir", 1)[1].split("procedure ", 1)[0]
-    assert "SaveStringsToFile" in remember
+    assert "SaveStringsToUTF8File" in remember
+    assert "SaveStringsToFile(" not in remember
     assert RESTORE_NAME in iss
     assert "Файл не удаляется" in iss
     assert "Другие плагины не трогаются" in iss
@@ -133,6 +171,20 @@ def test_installer_script_matches_deploy_rules():
     assert "stock_atc.restore" in remove
     assert "DelTree(" in remove
     assert "Resources\\plugins\\*" not in iss
+    assert "SaveStringsToUTF8File" in iss
+    assert "LoadStringsFromFile" in iss
+    assert "function IsFileLocked" in iss
+    assert "fmOpenWrite or fmShareDenyNone" in iss
+    assert "win_x64\\ru-atc-traffic.xpl" in iss
+    assert "function PrepareToInstall" in iss
+    assert "function InitializeUninstall" in iss
+    assert "PluginCopyBlockedReason" in iss
+    ready = iss.split("if CurPageID <> wpReady then", 1)[1].split("I := SelectedVosk", 1)[0]
+    assert "PluginCopyBlockedReason" in ready
+    uninstall_init = iss.split("function InitializeUninstall", 1)[1].split("procedure ", 1)[0]
+    assert "IsFileLocked" in uninstall_init
+    assert "Result := False" in uninstall_init
+    assert "IsOurPluginDir" in uninstall_init
     ps1 = (ROOT / "installer" / "build.ps1").read_text(encoding="utf-8")
     assert "stage_plugin.py" in ps1
     assert "build\\pyinstaller" in ps1
@@ -141,13 +193,18 @@ def test_installer_script_matches_deploy_rules():
     assert "submodules: recursive" in workflow
     assert "cmake -B build -S plugin -A x64" in workflow
     assert "installer\\build.ps1" in workflow
+    assert "plugin/**" in workflow
     header = (ROOT / "plugin" / "src" / "protocol_limits.h").read_text(encoding="utf-8")
     assert "kPluginVersion = RU_ATC_PLUGIN_VERSION" in header
     assert "0.4.0-beta" not in header
     assert __version__ not in header
     cmake = (ROOT / "plugin" / "CMakeLists.txt").read_text(encoding="utf-8")
     assert "ru_atc/__init__.py" in cmake
+    assert "RU_ATC_INIT_PY" in cmake
     assert "ru_atc_version.h.in" in cmake
+    protocol_test = (ROOT / "plugin" / "tests" / "protocol_test.cpp").read_text(encoding="utf-8")
+    assert "RU_ATC_INIT_PY" in protocol_test
+    assert "plugin_version is ru_atc __version__" in protocol_test
     assert "@RU_ATC_VERSION@" in (
         ROOT / "plugin" / "src" / "ru_atc_version.h.in"
     ).read_text(encoding="utf-8")
