@@ -587,6 +587,21 @@ void TestLimits() {
            "non-droppable over limit");
 }
 
+void TestStockAtcField() {
+    auto mute = ParseText(
+        R"({"v":1,"op":"hello","seq":1,"session":"a1b2c3d4e5f60718","app":"ru-atc","stock_atc":"mute"})");
+    Expect(mute.ok && mute.datagram.has_stock_atc && mute.datagram.mute_stock_atc, "stock mute");
+    auto leave = ParseText(
+        R"({"v":1,"op":"heartbeat","seq":2,"session":"a1b2c3d4e5f60718","stock_atc":"leave"})");
+    Expect(leave.ok && leave.datagram.has_stock_atc && !leave.datagram.mute_stock_atc, "stock leave");
+    auto absent = ParseText(
+        R"({"v":1,"op":"hello","seq":3,"session":"a1b2c3d4e5f60718","app":"ru-atc"})");
+    Expect(absent.ok && !absent.datagram.has_stock_atc, "stock absent");
+    auto bad = ParseText(
+        R"({"v":1,"op":"hello","seq":4,"session":"a1b2c3d4e5f60718","app":"ru-atc","stock_atc":"no"})");
+    Expect(!bad.ok && bad.code == "schema" && bad.detail == "stock_atc", "stock bad");
+}
+
 void TestEmitAndPort() {
     const auto ack = nlohmann::json::parse(ruatc::EmitHelloAck(kSession, kPlugin, 2, false));
     Expect(ack["op"] == "hello_ack" && ack["v"] == 1 && ack["v_ok"] == false, "hello_ack");
@@ -872,6 +887,7 @@ int main() {
         TestGroundSpawnStays();
         TestSpeedsDoNotClimb();
         TestLimits();
+        TestStockAtcField();
         TestEmitAndPort();
         TestUdp();
     } catch (const std::exception& ex) {

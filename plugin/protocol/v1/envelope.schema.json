@@ -98,7 +98,8 @@
         "v": {"$ref": "#/$defs/version"},
         "op": {"type": "string"},
         "seq": {"$ref": "#/$defs/seq"},
-        "session": {"$ref": "#/$defs/session"}
+        "session": {"$ref": "#/$defs/session"},
+        "stock_atc": {"enum": ["mute", "leave"]}
       }
     },
     "pluginEnvelope": {

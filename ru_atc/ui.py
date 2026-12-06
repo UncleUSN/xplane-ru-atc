@@ -24,6 +24,12 @@ def run_tk(app):
     menubar = tk.Menu(root)
     traffic_menu = tk.Menu(menubar, tearoff=0)
     traffic_menu.add_command(label="Сценарий UUEE", command=app.start_traffic_poc)
+    leave_var = tk.BooleanVar(value=bool((app.cfg.get("traffic") or {}).get("leave_stock_atc", False)))
+    traffic_menu.add_checkbutton(
+        label="Не трогать штатный ATC",
+        variable=leave_var,
+        command=lambda: app.set_leave_stock_atc(leave_var.get()),
+    )
     menubar.add_cascade(label="Трафик", menu=traffic_menu)
     root.configure(menu=menubar)
     fg, bg = "#e0e0e0", "#1e1e1e"
@@ -79,6 +85,9 @@ def run_tk(app):
     csl_var = tk.StringVar(value="")
     tk.Label(full, textvariable=csl_var, fg="#ce9178", bg=bg, font=font, anchor="w", justify="left",
              wraplength=1060).pack(fill="x", padx=12)
+    tcas_var = tk.StringVar(value="")
+    tk.Label(full, textvariable=tcas_var, fg="#f4a261", bg=bg, font=font, anchor="w", justify="left",
+             wraplength=1060).pack(fill="x", padx=12)
 
     log = scrolledtext.ScrolledText(full, bg="#111", fg=fg, font=font, wrap="word", height=20)
     log.pack(fill="both", expand=True, padx=8, pady=4)
@@ -109,6 +118,9 @@ def run_tk(app):
     tune_var = tk.BooleanVar(value=bool((app.cfg.get("radio") or {}).get("auto_tune_com1", False)))
     tk.Checkbutton(bottom, text="Авто COM1", variable=tune_var, bg=bg, fg=fg, selectcolor="#2d2d2d",
                    activebackground=bg, command=lambda: app.set_auto_tune(tune_var.get())).pack(side="left", padx=4)
+    tk.Checkbutton(bottom, text="Не трогать штатный ATC", variable=leave_var, bg=bg, fg=fg,
+                   selectcolor="#2d2d2d", activebackground=bg,
+                   command=lambda: app.set_leave_stock_atc(leave_var.get())).pack(side="left", padx=4)
     tk.Button(bottom, text="Компактно", command=lambda: win.toggle_compact()).pack(side="left", padx=4)
 
     # ------------------------------------------------------------ компактная панель
@@ -149,6 +161,9 @@ def run_tk(app):
     tk.Label(compact, textvariable=c_nav, fg="#808080", bg="#101010", font=small, anchor="w").pack(fill="x", padx=4)
     c_csl = tk.StringVar(value="")
     tk.Label(compact, textvariable=c_csl, fg="#ce9178", bg="#101010", font=small, anchor="w",
+             justify="left", wraplength=420).pack(fill="x", padx=4)
+    c_tcas = tk.StringVar(value="")
+    tk.Label(compact, textvariable=c_tcas, fg="#f4a261", bg="#101010", font=small, anchor="w",
              justify="left", wraplength=420).pack(fill="x", padx=4)
 
     # перетаскивание безрамочной панели мышью
@@ -207,6 +222,11 @@ def run_tk(app):
                     csl_var.set(str(p))
                     c_csl.set(str(p))
                     add(f"⚠ {p}", "hint")
+                elif kind == "tcas_warning":
+                    tcas_var.set(str(p))
+                    c_tcas.set(str(p))
+                    if p:
+                        add(f"⚠ {p}", "hint")
                 elif kind == "ui_cmd":
                     win.command(p)
                 elif kind == "ptt":

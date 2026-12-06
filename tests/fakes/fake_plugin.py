@@ -41,6 +41,50 @@ def validator() -> Draft202012Validator:
     return _VALIDATOR
 
 
+class StockAtc:
+    """Громкость радио, ATIS и число AI Laminar, как их видит тест.
+
+    ``mute`` запоминает исходные и ставит нули. Повторный ``mute`` исходные
+    не затирает. ``leave`` возвращает звук и ATIS сразу. Число AI обнуляется,
+    только когда слоты TCAS наши, и возвращается вместе с ними.
+    """
+
+    def __init__(self) -> None:
+        self.radio_volume = 0.8
+        self.atis_enabled = 1
+        self.ai_count = 3
+        self._radio: float | None = None
+        self._atis: int | None = None
+        self._ai: int | None = None
+
+    def mute_audio(self) -> None:
+        if self._radio is None:
+            self._radio = self.radio_volume
+        if self._atis is None:
+            self._atis = self.atis_enabled
+        self.radio_volume = 0.0
+        self.atis_enabled = 0
+
+    def take_ai(self) -> None:
+        if self._ai is None:
+            self._ai = self.ai_count
+        self.ai_count = 0
+
+    def restore_audio(self) -> None:
+        if self._radio is not None:
+            self.radio_volume = self._radio
+            self._radio = None
+        if self._atis is not None:
+            self.atis_enabled = self._atis
+            self._atis = None
+
+    def restore_all(self) -> None:
+        self.restore_audio()
+        if self._ai is not None:
+            self.ai_count = self._ai
+            self._ai = None
+
+
 class ApplyError(Exception):
     def __init__(self, code: str, detail: str, index: int | None) -> None:
         super().__init__(code)
@@ -81,6 +125,7 @@ class FakePlugin:
         clock=None,
         timeout_s: float | None = None,
         tcas_on_hello: str = "owned",
+        tcas_owner_name: str = "",
         plugin_version: str = "0.4.0-beta",
     ) -> None:
         self.c = load_constants()
@@ -91,6 +136,7 @@ class FakePlugin:
         self.clock = clock or time.monotonic
         self.timeout_s = float(self.c["heartbeat_timeout_s"] if timeout_s is None else timeout_s)
         self.tcas_on_hello = tcas_on_hello
+        self.tcas_owner_name = tcas_owner_name
         self.plugin_version = plugin_version
         self.plugin_session = new_session()
         self.session: str | None = None
@@ -98,6 +144,8 @@ class FakePlugin:
         self.aircraft: dict[str, dict] = {}
         self.tcas = "released"
         self.tcas_owner = ""
+        self.stock = StockAtc()
+        self.stock_mode: str | None = None
         self.link = "idle"
         self.csl = "ok"
         self.csl_packages = 1
@@ -185,11 +233,15 @@ class FakePlugin:
             raise ValueError(tcas)
         lost = self.tcas == "owned" and tcas != "owned"
         self.tcas = tcas
-        if tcas == "busy":
-            self.tcas_owner = owner or self.tcas_owner or "LiveTraffic"
+        if tcas in ("busy", "pending"):
+            if owner:
+                self.tcas_owner = owner
+            elif not self.tcas_owner:
+                self.tcas_owner = "LiveTraffic" if tcas == "busy" else "unknown"
             self._last_acquire = self.clock()
         else:
             self.tcas_owner = ""
+        self._sync_stock_ai()
         if lost:
             self.aircraft.clear()
         if self.session and self.peer:
@@ -202,6 +254,8 @@ class FakePlugin:
         self.aircraft.clear()
         self.window.reset()
         self._tx_seq = 1
+        self.stock.restore_all()
+        self.stock_mode = None
         self.tcas = "released"
         self.tcas_owner = ""
         self.link = "idle"
@@ -273,6 +327,7 @@ class FakePlugin:
                 self.window.accept(seq)
             self._touch()
         self.peer = addr
+        self._apply_stock(message)
         self._send(self._hello_ack(session, True), addr)
         self._send(self._status_message(session), addr)
 
@@ -287,11 +342,12 @@ class FakePlugin:
         self._touch()
         if self.tcas not in ("owned", "pending"):
             self.tcas = self.tcas_on_hello
-            if self.tcas == "busy":
-                self.tcas_owner = self.tcas_owner or "LiveTraffic"
+            if self.tcas in ("busy", "pending"):
+                self.tcas_owner = self.tcas_owner or self.tcas_owner_name or "LiveTraffic"
                 self._last_acquire = self.clock()
             else:
                 self.tcas_owner = ""
+            self._sync_stock_ai()
 
     def _on_command(self, message: dict, addr) -> None:
         if self.session is None:
@@ -311,6 +367,7 @@ class FakePlugin:
         self.peer = addr
         self._touch()
         op = message["op"]
+        self._apply_stock(message)
         if op == "heartbeat":
             self.window.accept(seq, part, parts)
             return
@@ -369,6 +426,8 @@ class FakePlugin:
         self.aircraft.clear()
         self.tcas = "released"
         self.tcas_owner = ""
+        self.stock.restore_all()
+        self.stock_mode = None
         self.link = link
         self.session = None
         self.window.reset()
@@ -399,6 +458,7 @@ class FakePlugin:
             return
         self.tcas = result
         self.tcas_owner = ""
+        self._sync_stock_ai()
         if self.peer:
             self._send(self._status_message(self.session))
 
@@ -409,6 +469,21 @@ class FakePlugin:
         if self._last_status_at is not None and self.clock() - self._last_status_at < interval:
             return
         self._send(self._status_message(self.session))
+
+    def _apply_stock(self, message: dict) -> None:
+        mode = message.get("stock_atc")
+        if mode not in ("mute", "leave") or message.get("op") == "bye":
+            return
+        self.stock_mode = mode
+        if mode == "mute":
+            self.stock.mute_audio()
+        else:
+            self.stock.restore_audio()
+        self._sync_stock_ai()
+
+    def _sync_stock_ai(self) -> None:
+        if self.stock_mode == "mute" and self.tcas == "owned":
+            self.stock.take_ai()
 
     def _touch(self) -> None:
         self.last_rx = self.clock()

@@ -79,6 +79,10 @@ struct Datagram {
     int part = 1;
     int parts = 1;
     std::vector<Command> commands;
+    // Нет поля — старый клиент: штатный ATC не трогаем.
+    // mute — приглушить, leave — вернуть и больше не менять.
+    bool has_stock_atc = false;
+    bool mute_stock_atc = false;
 };
 
 // Результат разбора одного UDP-кадра. ok — схему можно отдавать в сессию.

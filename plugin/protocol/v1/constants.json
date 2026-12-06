@@ -111,6 +111,7 @@
     "enabled": "traffic.enabled",
     "plugin_host": "traffic.plugin_host",
     "plugin_port": "traffic.plugin_port",
-    "listen_port": "traffic.listen_port"
+    "listen_port": "traffic.listen_port",
+    "leave_stock_atc": "traffic.leave_stock_atc"
   }
 }

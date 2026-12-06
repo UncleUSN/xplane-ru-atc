@@ -135,6 +135,9 @@ def traffic_defaults() -> dict:
         "plugin_host": constants["host"],
         "plugin_port": constants["plugin_port"],
         "listen_port": constants["brain_port"],
+        # false — приглушить штатный ATC и вернуть исходные значения при выходе.
+        # true — громкость радио и ATIS не менять.
+        "leave_stock_atc": False,
     }
 
 
@@ -486,6 +489,27 @@ def csl_warning(status: dict | None) -> str | None:
     )
 
 
+def tcas_occupied_message(status: dict | None) -> str | None:
+    """Кто держит слоты TCAS. Пусто, пока слоты наши или владелец ещё не назван.
+
+    Старый ``status`` без ``tcas_owner`` при ``pending`` молчит: имя появилось
+    вместе с отказом ``XPLMAcquirePlanes``. ``busy`` без имени — ``unknown``.
+    """
+    if not isinstance(status, dict):
+        return None
+    tcas = status.get("tcas")
+    if tcas not in ("busy", "pending"):
+        return None
+    owner = status.get("tcas_owner")
+    if not isinstance(owner, str) or not owner.strip():
+        if tcas != "busy":
+            return None
+        owner = "unknown"
+    else:
+        owner = owner.strip()
+    return f"Трафик занят плагином {owner}, отключите его или выключите трафик RU ATC"
+
+
 def csl_names_from_status(status: dict | None) -> list[str] | None:
     """Имена пакетов, если поле есть и это массив строк. Иначе None."""
     if not isinstance(status, dict) or "csl_names" not in status:
@@ -517,6 +541,7 @@ class PluginLink:
         heartbeat_interval_s: float | None = None,
         timeout_s: float | None = None,
         max_packet_bytes: int | None = None,
+        leave_stock_atc: bool = False,
     ) -> None:
         constants = load_constants()
         defaults = traffic_defaults()
@@ -571,6 +596,7 @@ class PluginLink:
         self.version_ok: bool | None = None
         self.supported: list = []
         self.plugin_version: str | None = None
+        self.leave_stock_atc = bool(leave_stock_atc)
 
     @classmethod
     def from_config(cls, cfg: dict, **kwargs) -> "PluginLink":
@@ -581,6 +607,9 @@ class PluginLink:
             "plugin_host": traffic.get("plugin_host", defaults["plugin_host"]),
             "plugin_port": int(traffic.get("plugin_port", defaults["plugin_port"])),
             "listen_port": int(traffic.get("listen_port", defaults["listen_port"])),
+            "leave_stock_atc": _as_bool(
+                traffic.get("leave_stock_atc"), defaults["leave_stock_atc"],
+            ),
         }
         params.update(kwargs)
         return cls(**params)
@@ -600,6 +629,14 @@ class PluginLink:
     @property
     def tcas(self) -> str | None:
         return self._tcas
+
+    @property
+    def tcas_owner(self) -> str:
+        status = self._status
+        if not isinstance(status, dict):
+            return ""
+        owner = status.get("tcas_owner")
+        return owner if isinstance(owner, str) else ""
 
     @property
     def link_state(self) -> str | None:
@@ -808,6 +845,17 @@ class PluginLink:
             outgoing["op"] = "update"
             self._queue.append(outgoing)
 
+    def set_leave_stock_atc(self, leave: bool) -> None:
+        """Галка «Не трогать штатный ATC». В config.yaml сама не пишется.
+
+        Следующий ``hello`` или ``heartbeat`` несёт ``stock_atc``. Если связь
+        уже есть, пульс уходит сразу, не дожидаясь пустой очереди бортов.
+        """
+        with self._lock:
+            self.leave_stock_atc = bool(leave)
+            if self._sock is not None and self._up and not self._stopping:
+                self._send_heartbeat()
+
     def remove(self, aircraft_id: str) -> None:
         with self._lock:
             self._desired.pop(aircraft_id, None)
@@ -897,6 +945,7 @@ class PluginLink:
         }
         if extra:
             message.update(extra)
+        message["stock_atc"] = "leave" if self.leave_stock_atc else "mute"
         if not self._send(message):
             return False
         self._take_seq()
