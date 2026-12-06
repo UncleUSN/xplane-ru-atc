@@ -114,6 +114,11 @@ def test_installer_script_matches_deploy_rules():
     assert "ShouldCopyPlugin" in iss
     assert "IsOurPluginDir" in iss
     assert INSTALL_PATH_FILE in iss
+    read_path = iss.split("function ReadPluginInstallPath", 1)[1].split("function ", 1)[0]
+    assert "LoadStringsFromFile" in read_path
+    assert "LoadStringFromFile" not in read_path
+    remember = iss.split("procedure RememberPluginDir", 1)[1].split("procedure ", 1)[0]
+    assert "SaveStringsToFile" in remember
     assert RESTORE_NAME in iss
     assert "Файл не удаляется" in iss
     assert "Другие плагины не трогаются" in iss

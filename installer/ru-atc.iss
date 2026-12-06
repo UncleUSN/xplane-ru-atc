@@ -282,14 +282,18 @@ begin
 end;
 
 function ReadPluginInstallPath: String;
+var
+  Lines: TArrayOfString;
 begin
   Result := '';
   if not FileExists(PluginPathFile) then
     Exit;
-  if LoadStringFromFile(PluginPathFile, Result) then
-    Result := Trim(Result)
-  else
-    Result := '';
+  { Строковый файл, не AnsiString: путь X-Plane может быть с кириллицей. }
+  if not LoadStringsFromFile(PluginPathFile, Lines) then
+    Exit;
+  if GetArrayLength(Lines) < 1 then
+    Exit;
+  Result := Trim(Lines[0]);
 end;
 
 procedure WarnIfRestore(Dir: String);
@@ -351,6 +355,7 @@ end;
 procedure RememberPluginDir;
 var
   Dir, OldDir: String;
+  Lines: TArrayOfString;
 begin
   if not ShouldCopyPlugin then
     Exit;
@@ -361,7 +366,9 @@ begin
     WarnIfRestore(OldDir);
     RemoveOurPlugin(OldDir);
   end;
-  if not SaveStringToFile(PluginPathFile, Dir, False) then
+  SetArrayLength(Lines, 1);
+  Lines[0] := Dir;
+  if not SaveStringsToFile(PluginPathFile, Lines, False) then
     Log('Не записан ' + PluginPathFile);
 end;
 
