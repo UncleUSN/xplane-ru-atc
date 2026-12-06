@@ -51,7 +51,9 @@ Invoke-Python -PyArgs @("installer\render_catalog.py")
 
 Write-Host "PyInstaller..."
 $DistPath = Join-Path $Root "dist"
-$WorkPath = Join-Path $Root "build"
+# Не корень build\: там же лежит cmake-сборка плагина (build\package\ru-atc-traffic).
+# --clean сносит workpath целиком и вместе с ним уже собранный .xpl.
+$WorkPath = Join-Path $Root "build\pyinstaller"
 Invoke-Python -PyArgs @(
     "-m", "PyInstaller", "--noconfirm", "--clean",
     "--distpath", $DistPath,
@@ -145,6 +147,24 @@ if (-not $Iscc) {
 if (-not $Iscc) {
     throw "Не найден ISCC.exe. Установите Inno Setup 6.3+ с https://jrsoftware.org/isinfo.php"
 }
+
+$PluginXpl = Join-Path $Root "build\package\ru-atc-traffic\win_x64\ru-atc-traffic.xpl"
+if (-not (Test-Path -LiteralPath $PluginXpl)) {
+    Write-Host "Сборка плагина (cmake)..."
+    # cmake пишет прогресс в stderr. В Windows PowerShell 5.1 это не ошибка сборки.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & cmake -B (Join-Path $Root "build") -S (Join-Path $Root "plugin") -A x64
+    if ($LASTEXITCODE -ne 0) { throw "cmake -B build -S plugin завершился с кодом $LASTEXITCODE" }
+    & cmake --build (Join-Path $Root "build") --config Release
+    if ($LASTEXITCODE -ne 0) { throw "cmake --build build --config Release завершился с кодом $LASTEXITCODE" }
+    $ErrorActionPreference = $prevEap
+}
+if (-not (Test-Path -LiteralPath $PluginXpl)) {
+    throw "Нет $PluginXpl. Плагин в установщик не попал."
+}
+Write-Host "Папка плагина для Inno Setup..."
+Invoke-Python -PyArgs @("installer\stage_plugin.py")
 
 Write-Host "Inno Setup: $Iscc"
 $InstallerDir = Join-Path $Root "dist\installer"

@@ -3,6 +3,9 @@
 ; и перед компиляцией генерирует installer\generated\ (радиокнопки и config.yaml).
 ; Нужен Inno Setup 6.3 или новее (x64compatible). Архив Vosk качается в {app}\models,
 ; не в {tmp}: временный каталог Windows часто лежит на системном диске.
+; Плагин трафика — отдельный компонент. Папка берётся со страницы X-Plane
+; и копируется в Resources\plugins\ru-atc-traffic. Деинсталлятор стирает
+; только её. stock_atc.restore, если он ещё лежит, не удаляется.
 ;
 ; Относительные пути ниже считаются от ЭТОГО файла (каталог installer\), не от корня
 ; репозитория и не от текущей папки. Один «..» — это корень:
@@ -43,13 +46,21 @@ SetupLogging=yes
 UninstallDisplayIcon={app}\{#MyAppExe}
 InfoBeforeFile=welcome.txt
 CloseApplications=force
+; force закрывает программы, которые держат заменяемые exe и dll.
+; Плагин в X-Plane этим флагом не закрывается: симулятор из-за него не убиваем.
+; Занятый файл ловится в коде и просит закрыть X-Plane до копирования и до удаления.
 
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Ярлыки:"; Flags: unchecked
 
+; Без [Types] компонент входит в тип по умолчанию и отмечен. Галочку можно снять.
+[Components]
+Name: "plugin"; Description: "Плагин трафика"
+
 [Files]
 #include "generated/files.iss"
 Source: "..\dist\RU-ATC\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\plugin\ru-atc-traffic\*"; DestDir: "{code:GetPluginDir}"; Components: plugin; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldCopyPlugin
 Source: "extract_model.ps1"; Flags: dontcopy
 Source: "download_model.ps1"; Flags: dontcopy
 Source: "set_xplane_path.ps1"; Flags: dontcopy
@@ -73,6 +84,7 @@ var
   SpeakerItemIndex: array of Integer;
   VoskZipPath: String;
   InstallSucceeded: Boolean;
+  SavedPluginDir: String;
 
 function FirstInstallPath: String;
 var
@@ -222,6 +234,207 @@ begin
   Result := True;
 end;
 
+function NormalizeDir(Dir: String): String;
+begin
+  Result := Trim(Dir);
+  StringChangeEx(Result, '/', '\', True);
+  while (Length(Result) > 3) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+{ Только ...\Resources\plugins\ru-atc-traffic. Соседний плагин сюда не проходит. }
+function IsOurPluginDir(Dir: String): Boolean;
+var
+  Plugins, Resources: String;
+begin
+  Result := False;
+  Dir := NormalizeDir(Dir);
+  if Dir = '' then
+    Exit;
+  if CompareText(ExtractFileName(Dir), 'ru-atc-traffic') <> 0 then
+    Exit;
+  Plugins := ExtractFileDir(Dir);
+  if CompareText(ExtractFileName(Plugins), 'plugins') <> 0 then
+    Exit;
+  Resources := ExtractFileDir(Plugins);
+  Result := CompareText(ExtractFileName(Resources), 'Resources') = 0;
+end;
+
+function GetPluginDir(Param: String): String;
+var
+  Root: String;
+begin
+  Root := NormalizeDir(XPlanePage.Values[0]);
+  if Root = '' then
+    Result := ExpandConstant('{tmp}\ru-atc-plugin-skip')
+  else
+    Result := AddBackslash(Root) + 'Resources\plugins\ru-atc-traffic';
+end;
+
+function ShouldCopyPlugin: Boolean;
+begin
+  Result := False;
+  if not WizardIsComponentSelected('plugin') then
+    Exit;
+  Result := IsOurPluginDir(GetPluginDir(''));
+end;
+
+function PluginPathFile: String;
+begin
+  Result := ExpandConstant('{app}\plugin-install.txt');
+end;
+
+function ReadPluginInstallPath: String;
+var
+  Lines: TArrayOfString;
+begin
+  Result := '';
+  if not FileExists(PluginPathFile) then
+    Exit;
+  { Массив строк, не одна AnsiString: иначе ISCC падает с type mismatch.
+    UTF-8 с BOM пишет SaveStringsToUTF8File, кириллица читается на любой
+    кодовой странице. Файл без BOM читается как ANSI. }
+  if not LoadStringsFromFile(PluginPathFile, Lines) then
+    Exit;
+  if GetArrayLength(Lines) < 1 then
+    Exit;
+  Result := Trim(Lines[0]);
+end;
+
+procedure WarnIfRestore(Dir: String);
+var
+  Restore: String;
+begin
+  Dir := NormalizeDir(Dir);
+  if not IsOurPluginDir(Dir) then
+    Exit;
+  Restore := AddBackslash(Dir) + 'stock_atc.restore';
+  if not FileExists(Restore) then
+    Exit;
+  SuppressibleMsgBox(
+    'В папке плагина остался файл stock_atc.restore: ' +
+    'громкость радио, ATIS и число AI X-Plane ещё не возвращены. ' +
+    'Файл не удаляется. Поставьте компонент «Плагин трафика» снова и запустите X-Plane — ' +
+    'значения вернутся сами. Остальное в Resources\plugins\ru-atc-traffic будет убрано. ' +
+    'Другие плагины не трогаются. ' + Restore,
+    mbInformation, MB_OK, IDOK);
+end;
+
+procedure RemoveOurPlugin(Dir: String);
+var
+  FindRec: TFindRec;
+  Path, Restore: String;
+  KeepRestore: Boolean;
+begin
+  Dir := NormalizeDir(Dir);
+  if not IsOurPluginDir(Dir) then
+  begin
+    Log('Пропуск удаления, это не папка ru-atc-traffic: ' + Dir);
+    Exit;
+  end;
+  if not DirExists(Dir) then
+    Exit;
+  Restore := AddBackslash(Dir) + 'stock_atc.restore';
+  KeepRestore := FileExists(Restore);
+  if FindFirst(AddBackslash(Dir) + '*', FindRec) then
+  try
+    repeat
+      if (FindRec.Name <> '.') and (FindRec.Name <> '..') and
+         not (KeepRestore and (CompareText(FindRec.Name, 'stock_atc.restore') = 0)) then
+      begin
+        Path := AddBackslash(Dir) + FindRec.Name;
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+          DelTree(Path, True, True, True)
+        else
+          DeleteFile(Path);
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+  if not FileExists(Restore) then
+    if not RemoveDir(Dir) then
+      Log('Папка плагина не пуста и не удалена: ' + Dir);
+end;
+
+procedure RememberPluginDir;
+var
+  Dir, OldDir: String;
+  Lines: TArrayOfString;
+begin
+  if not ShouldCopyPlugin then
+    Exit;
+  Dir := NormalizeDir(GetPluginDir(''));
+  OldDir := NormalizeDir(ReadPluginInstallPath);
+  if (OldDir <> '') and (CompareText(OldDir, Dir) <> 0) then
+  begin
+    WarnIfRestore(OldDir);
+    RemoveOurPlugin(OldDir);
+  end;
+  SetArrayLength(Lines, 1);
+  Lines[0] := Dir;
+  if not SaveStringsToUTF8File(PluginPathFile, Lines, False) then
+    Log('Не записан ' + PluginPathFile);
+end;
+
+function PluginBinary(Dir: String): String;
+begin
+  Result := AddBackslash(NormalizeDir(Dir)) + 'win_x64\ru-atc-traffic.xpl';
+end;
+
+{ Загруженный X-Plane держит .xpl: переименовать его нельзя.
+  Если имя сменилось, сразу возвращаем прежнее. Файл не удаляется. }
+function IsFileLocked(Path: String): Boolean;
+var
+  Temp: String;
+begin
+  Result := False;
+  if (Path = '') or not FileExists(Path) then
+    Exit;
+  Temp := Path + '.ru-atc-lock';
+  if not RenameFile(Path, Temp) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not RenameFile(Temp, Path) then
+    Log('Не удалось вернуть имя ' + Path);
+end;
+
+function PluginInUseMessage(Binary: String): String;
+begin
+  Result :=
+    'Файл плагина занят, скорее всего X-Plane ещё запущен: ' + Binary + '. ' +
+    'Закройте симулятор. Пока ru-atc-traffic.xpl открыт, записать новый или удалить папку нельзя. ' +
+    'Другие плагины не трогаются.';
+end;
+
+function PluginCopyBlockedReason: String;
+var
+  Dir, OldDir, Binary: String;
+begin
+  Result := '';
+  if not ShouldCopyPlugin then
+    Exit;
+  Dir := NormalizeDir(GetPluginDir(''));
+  Binary := PluginBinary(Dir);
+  if IsFileLocked(Binary) then
+  begin
+    Result := PluginInUseMessage(Binary) +
+      ' Либо вернитесь и снимите «Плагин трафика»: программа обновится, файл в X-Plane останется прежним.';
+    Exit;
+  end;
+  { Смена папки X-Plane убирает старую нашу папку уже после копирования.
+    Если там ещё запущен сим, сначала просим закрыть его, а не рвём папку наполовину. }
+  OldDir := NormalizeDir(ReadPluginInstallPath);
+  if (OldDir = '') or (CompareText(OldDir, Dir) = 0) or not IsOurPluginDir(OldDir) then
+    Exit;
+  Binary := PluginBinary(OldDir);
+  if IsFileLocked(Binary) then
+    Result := PluginInUseMessage(Binary) +
+      ' Это прошлая папка X-Plane. Закройте тот симулятор и запустите установщик снова.';
+end;
+
 function VoskZipFile: String;
 begin
   Result := ExpandConstant('{app}\models\' + VoskId(SelectedVosk) + '.zip');
@@ -278,6 +491,7 @@ var
 begin
   VoskZipPath := '';
   InstallSucceeded := False;
+  SavedPluginDir := '';
   DownloadProgress := CreateOutputProgressPage(
     'Загрузка модели распознавания',
     'Архив пишется в папку установки (models) и удаляется после распаковки. Во временный каталог Windows он не кладётся.');
@@ -288,7 +502,9 @@ begin
     'Откуда читать навигацию и планы FMC',
     'Укажите папку, в которой лежит X-Plane.exe. Она запишется в config.yaml ' +
     '(flight_plan_import.xplane_path и navdata.xplane_path). Потом путь можно поменять в файле. ' +
-    'Если папка нашлась сама, она уже подставлена.',
+    'Если папка нашлась сама, она уже подставлена. ' +
+    'Компонент «Плагин трафика» копирует ru-atc-traffic в Resources\plugins этой папки. ' +
+    'Галочку можно снять: тогда плагин не ставится, а путь в config.yaml всё равно записывается.',
     False, '');
   XPlanePage.Add('Папка установки');
   XPlanePage.Values[0] := DetectXPlane;
@@ -332,7 +548,7 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   I: Integer;
-  ZipPath, ModelDir: String;
+  ZipPath, ModelDir, Reason: String;
 begin
   Result := True;
   if CurPageID = wpSelectDir then
@@ -351,8 +567,38 @@ begin
     Result := ConfirmXPlaneDir(XPlanePage.Values[0]);
     Exit;
   end;
+  if CurPageID = wpSelectComponents then
+  begin
+    if WizardIsComponentSelected('plugin') then
+    begin
+      if Trim(XPlanePage.Values[0]) = '' then
+        SuppressibleMsgBox(
+          'Компонент «Плагин трафика» отмечен, но папка X-Plane не указана. ' +
+          'Плагин скопирован не будет. Вернитесь к странице «Папка X-Plane 12» или снимите компонент.',
+          mbInformation, MB_OK, IDOK)
+      else if not DirIsWritable(ExtractFileDir(GetPluginDir(''))) then
+      begin
+        SuppressibleMsgBox(
+          'Нет записи в «' + ExtractFileDir(GetPluginDir('')) + '». ' +
+          'Плагин туда не скопируется. Укажите папку X-Plane, куда можно писать, или снимите «Плагин трафика».',
+          mbError, MB_OK, IDOK);
+        Result := False;
+      end;
+    end;
+    Exit;
+  end;
   if CurPageID <> wpReady then
     Exit;
+  { До закачки Vosk: иначе пользователь качает архив и только потом узнаёт,
+    что плагин занят запущенным X-Plane. }
+  Reason := PluginCopyBlockedReason;
+  if Reason <> '' then
+  begin
+    Log(Reason);
+    SuppressibleMsgBox(Reason, mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
   I := SelectedVosk;
   ModelDir := ExpandConstant('{app}\models\' + VoskId(I) + '\am');
   ZipPath := VoskZipFile;
@@ -429,7 +675,17 @@ begin
       Log('Не удалось удалить архив ' + ZipPath);
     DeleteFile(ZipPath + '.part');
   end;
+  RememberPluginDir;
   InstallSucceeded := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { Повторная проверка: сим могли запустить, пока качалась модель. }
+  NeedsRestart := False;
+  Result := PluginCopyBlockedReason;
+  if Result <> '' then
+    Log(Result);
 end;
 
 procedure DeinitializeSetup();
@@ -441,13 +697,40 @@ begin
   DeleteFile(VoskZipPath + '.part');
 end;
 
+function InitializeUninstall(): Boolean;
+var
+  Dir, Binary, Text: String;
+begin
+  Result := True;
+  Dir := NormalizeDir(ReadPluginInstallPath);
+  if (Dir = '') or not IsOurPluginDir(Dir) then
+    Exit;
+  Binary := PluginBinary(Dir);
+  if not IsFileLocked(Binary) then
+    Exit;
+  Text := PluginInUseMessage(Binary);
+  Log(Text);
+  SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
+  Result := False;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   { config.yaml и logs\ оставляем: позывной, маршрут и журнал.
-    models\ и cache\ удаляем: это скачанные веса и собранный sqlite, их можно получить снова. }
+    models\ и cache\ удаляем: это скачанные веса и собранный sqlite, их можно получить снова.
+    Плагин — только Resources\plugins\ru-atc-traffic. stock_atc.restore не стираем:
+    в нём исходные громкость, ATIS и число AI, которые сим ещё не получил обратно. }
+  if CurUninstallStep = usUninstall then
+  begin
+    SavedPluginDir := NormalizeDir(ReadPluginInstallPath);
+    if SavedPluginDir <> '' then
+      WarnIfRestore(SavedPluginDir);
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     DelTree(ExpandConstant('{app}\models'), True, True, True);
     DelTree(ExpandConstant('{app}\cache'), True, True, True);
+    if SavedPluginDir <> '' then
+      RemoveOurPlugin(SavedPluginDir);
   end;
 end;

@@ -88,6 +88,9 @@ def run_tk(app):
     tcas_var = tk.StringVar(value="")
     tk.Label(full, textvariable=tcas_var, fg="#f4a261", bg=bg, font=font, anchor="w", justify="left",
              wraplength=1060).pack(fill="x", padx=12)
+    version_var = tk.StringVar(value="")
+    tk.Label(full, textvariable=version_var, fg="#e5c07b", bg=bg, font=font, anchor="w", justify="left",
+             wraplength=1060).pack(fill="x", padx=12)
 
     log = scrolledtext.ScrolledText(full, bg="#111", fg=fg, font=font, wrap="word", height=20)
     log.pack(fill="both", expand=True, padx=8, pady=4)
@@ -165,6 +168,9 @@ def run_tk(app):
     c_tcas = tk.StringVar(value="")
     tk.Label(compact, textvariable=c_tcas, fg="#f4a261", bg="#101010", font=small, anchor="w",
              justify="left", wraplength=420).pack(fill="x", padx=4)
+    c_version = tk.StringVar(value="")
+    tk.Label(compact, textvariable=c_version, fg="#e5c07b", bg="#101010", font=small, anchor="w",
+             justify="left", wraplength=420).pack(fill="x", padx=4)
 
     # перетаскивание безрамочной панели мышью
     drag = {"x": 0, "y": 0}
@@ -225,6 +231,11 @@ def run_tk(app):
                 elif kind == "tcas_warning":
                     tcas_var.set(str(p))
                     c_tcas.set(str(p))
+                    if p:
+                        add(f"⚠ {p}", "hint")
+                elif kind == "version_warning":
+                    version_var.set(str(p))
+                    c_version.set(str(p))
                     if p:
                         add(f"⚠ {p}", "hint")
                 elif kind == "ui_cmd":

@@ -5,12 +5,20 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - "installer/**"
+      - "plugin/**"
+      - ".github/workflows/installer.yml"
+      - "ru_atc/__init__.py"
 
 jobs:
   setup:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -20,6 +28,11 @@ jobs:
           choco install innosetup --no-progress -y
           if ($LASTEXITCODE -eq 3010) { exit 0 }
           exit $LASTEXITCODE
+      - name: Build plugin
+        run: |
+          cmake -B build -S plugin -A x64
+          cmake --build build --config Release
+          ctest --test-dir build --output-on-failure -C Release
       - name: Build setup.exe
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File installer\build.ps1

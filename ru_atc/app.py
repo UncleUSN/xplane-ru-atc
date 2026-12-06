@@ -59,6 +59,7 @@ class App:
         self.scripted = None
         self._csl_warned = False
         self._tcas_notice: str | None = None
+        self._version_notice: str | None = None
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
@@ -252,6 +253,7 @@ class App:
             self.ui_q.put(("state", (s, self.ctl.status(), getattr(self.source, "error", None))))
             self._note_csl()
             self._note_tcas()
+            self._note_version()
             time.sleep(0.5)
 
     def _note_csl(self) -> None:
@@ -280,6 +282,19 @@ class App:
         if text:
             log.warning("%s", text)
         self.ui_q.put(("tcas_warning", text or ""))
+
+    def _note_version(self) -> None:
+        """Чужая версия плагина — строка в окне. Диспетчер при этом продолжает говорить."""
+        from .traffic.plugin_link import plugin_version_warning
+
+        link = self.plugin_link
+        text = plugin_version_warning(getattr(link, "status", None) if link is not None else None)
+        if text == self._version_notice:
+            return
+        self._version_notice = text
+        if text:
+            log.warning("%s", text)
+        self.ui_q.put(("version_warning", text or ""))
 
     def _load_navdata(self) -> None:
         from .navdata.service import prepare_navdata
