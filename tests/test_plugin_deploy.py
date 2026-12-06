@@ -174,7 +174,8 @@ def test_installer_script_matches_deploy_rules():
     assert "SaveStringsToUTF8File" in iss
     assert "LoadStringsFromFile" in iss
     assert "function IsFileLocked" in iss
-    assert "fmOpenWrite or fmShareDenyNone" in iss
+    assert "RenameFile(Path, Temp)" in iss
+    assert "FileOpen" not in iss
     assert "win_x64\\ru-atc-traffic.xpl" in iss
     assert "function PrepareToInstall" in iss
     assert "function InitializeUninstall" in iss

@@ -382,20 +382,23 @@ begin
   Result := AddBackslash(NormalizeDir(Dir)) + 'win_x64\ru-atc-traffic.xpl';
 end;
 
-{ Загруженный X-Plane держит .xpl. FileOpen с fmOpenWrite файл не обрезает
-  (OPEN_EXISTING). Не открылся — писать или стирать его нельзя. }
+{ Загруженный X-Plane держит .xpl: переименовать его нельзя.
+  Если имя сменилось, сразу возвращаем прежнее. Файл не удаляется. }
 function IsFileLocked(Path: String): Boolean;
 var
-  Handle: Integer;
+  Temp: String;
 begin
   Result := False;
-  if not FileExists(Path) then
+  if (Path = '') or not FileExists(Path) then
     Exit;
-  Handle := FileOpen(Path, fmOpenWrite or fmShareDenyNone);
-  if Handle = -1 then
-    Result := True
-  else
-    FileClose(Handle);
+  Temp := Path + '.ru-atc-lock';
+  if not RenameFile(Path, Temp) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not RenameFile(Temp, Path) then
+    Log('Не удалось вернуть имя ' + Path);
 end;
 
 function PluginInUseMessage(Binary: String): String;
