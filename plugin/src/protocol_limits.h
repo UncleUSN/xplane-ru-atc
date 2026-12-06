@@ -3,7 +3,13 @@
 
 #pragma once
 
+#include "ru_atc_version.h"
+
 #include <cstdint>
+
+#ifndef RU_ATC_PLUGIN_VERSION
+#error "RU_ATC_PLUGIN_VERSION задаёт CMake из ru_atc/__init__.py"
+#endif
 
 namespace ruatc {
 
@@ -36,7 +42,8 @@ constexpr double kAltFtMax = 200000.0;
 
 constexpr const char* kAppName = "ru-atc";
 constexpr const char* kPluginName = "ru-atc-traffic";
-constexpr const char* kPluginVersion = "0.4.0-beta";
+// Та же строка, что __version__ в ru_atc/__init__.py. CMake подставляет её в ru_atc_version.h.
+constexpr const char* kPluginVersion = RU_ATC_PLUGIN_VERSION;
 constexpr const char* kLogPrefix = "RU ATC Traffic";
 constexpr const char* kHost = "127.0.0.1";
 

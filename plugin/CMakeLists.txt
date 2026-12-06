@@ -65,6 +65,20 @@ endif()
 set(INCLUDE_FMOD_SOUND 0)
 add_subdirectory(lib/XPMP2)
 
+# Номер плагина — та же строка, что у программы. Второй копии в исходниках нет.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../ru_atc/__init__.py" RU_ATC_INIT_TEXT)
+string(REGEX MATCH "__version__ = \"([^\"]+)\"" _ru_atc_version_found "${RU_ATC_INIT_TEXT}")
+if(NOT CMAKE_MATCH_1)
+  message(FATAL_ERROR "В ru_atc/__init__.py нет строки __version__")
+endif()
+set(RU_ATC_VERSION "${CMAKE_MATCH_1}")
+message(STATUS "Версия плагина из ru_atc/__init__.py: ${RU_ATC_VERSION}")
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ru_atc_version.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/ru_atc_version.h"
+  @ONLY
+)
+
 add_library(ru-atc-protocol STATIC
   src/protocol_parse.cpp
   src/protocol_session.cpp
@@ -73,7 +87,10 @@ add_library(ru-atc-protocol STATIC
   src/udp_server.cpp
 )
 set_target_properties(ru-atc-protocol PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(ru-atc-protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(ru-atc-protocol PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
 target_include_directories(ru-atc-protocol SYSTEM PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_compile_features(ru-atc-protocol PUBLIC cxx_std_17)
@@ -256,6 +273,7 @@ add_executable(ru-atc-stock-atc-test
 target_include_directories(ru-atc-stock-atc-test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/xplm_stub"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(ru-atc-stock-atc-test PRIVATE ru-atc-ini)
 target_compile_features(ru-atc-stock-atc-test PRIVATE cxx_std_17)

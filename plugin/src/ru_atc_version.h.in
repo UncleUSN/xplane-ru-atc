@@ -1,0 +1,3 @@
+#pragma once
+// Сгенерировано CMake из ru_atc/__init__.py. Не править: номер один на всю сборку.
+#define RU_ATC_PLUGIN_VERSION "@RU_ATC_VERSION@"
