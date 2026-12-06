@@ -56,6 +56,9 @@ def test_installer_paths_resolve_to_repo_root():
     assert "_sounddevice_data" in spec
     assert "torch.utils.tensorboard" in spec
     assert 'collect_all("sounddevice")' not in spec
+    assert "plugin/protocol/v1" in spec
+    assert "constants.json" in spec
+    assert "envelope.schema.json" in spec
     assert (ROOT / "installer" / "entrypoint.py").is_file()
     entry = (ROOT / "installer" / "entrypoint.py").read_text(encoding="utf-8")
     assert "freeze_support" in entry
