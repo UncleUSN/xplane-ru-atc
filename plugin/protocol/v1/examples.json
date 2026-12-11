@@ -1,0 +1,848 @@
+{
+  "description": "Векторы протокола v1. valid проходит envelope.schema.json, invalid — нет. Разбор кадра (размер, NUL, UTF-8, один JSON) проверяет tests/test_plugin_protocol.py отдельно.",
+  "valid": [
+    {
+      "name": "hello",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc"
+      }
+    },
+    {
+      "name": "hello_stock_atc",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 2,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc",
+        "stock_atc": "mute"
+      }
+    },
+    {
+      "name": "hello_ack",
+      "message": {
+        "v": 1,
+        "op": "hello_ack",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "supported": [
+          1
+        ],
+        "v_ok": true
+      }
+    },
+    {
+      "name": "hello_ack_version",
+      "message": {
+        "v": 1,
+        "op": "hello_ack",
+        "seq": 2,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "supported": [
+          1
+        ],
+        "v_ok": false
+      }
+    },
+    {
+      "name": "spawn",
+      "message": {
+        "v": 1,
+        "op": "spawn",
+        "seq": 2,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "icao_type": "B738",
+        "airline": "SBI",
+        "livery": "OneWorld",
+        "callsign": "SBI213",
+        "mode_s": 1234567,
+        "lat": 55.972642,
+        "lon": 37.414589,
+        "alt_ft": 630,
+        "heading": 263,
+        "pitch": 0,
+        "roll": 0,
+        "on_ground": true,
+        "gear": 1,
+        "flaps": 0,
+        "spoilers": 0,
+        "speedbrakes": 0,
+        "slats": 0,
+        "thrust": 0.4,
+        "reverse": 0,
+        "nose_wheel_deg": 0,
+        "gs_kt": 0,
+        "t_s": 10.5,
+        "lights": {
+          "taxi": true,
+          "landing": false,
+          "beacon": true,
+          "strobe": false,
+          "nav": true
+        }
+      }
+    },
+    {
+      "name": "spawn_min",
+      "message": {
+        "v": 1,
+        "op": "spawn",
+        "seq": 3,
+        "session": "a1b2c3d4e5f60718",
+        "id": "afl100",
+        "icao_type": "A320",
+        "callsign": "AFL100",
+        "lat": 55.97,
+        "lon": 37.41,
+        "alt_ft": 10000,
+        "heading": 180
+      }
+    },
+    {
+      "name": "update",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 4,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.9812,
+        "lon": 37.431,
+        "alt_ft": 2500,
+        "heading": 270,
+        "pitch": 8,
+        "roll": -5,
+        "on_ground": false,
+        "gear": 0,
+        "flaps": 0,
+        "spoilers": 0,
+        "speedbrakes": 0,
+        "slats": 0,
+        "thrust": 0.62,
+        "reverse": 0,
+        "gs_kt": 210,
+        "vs_fpm": 1500,
+        "t_s": 40.0,
+        "lights": {
+          "taxi": false,
+          "landing": true,
+          "beacon": true,
+          "strobe": true,
+          "nav": true
+        }
+      }
+    },
+    {
+      "name": "update_pose",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.99,
+        "lon": 37.45,
+        "alt_ft": 4000,
+        "heading": 265
+      }
+    },
+    {
+      "name": "remove",
+      "message": {
+        "v": 1,
+        "op": "remove",
+        "seq": 6,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213"
+      }
+    },
+    {
+      "name": "heartbeat",
+      "message": {
+        "v": 1,
+        "op": "heartbeat",
+        "seq": 7,
+        "session": "a1b2c3d4e5f60718"
+      }
+    },
+    {
+      "name": "bye",
+      "message": {
+        "v": 1,
+        "op": "bye",
+        "seq": 8,
+        "session": "a1b2c3d4e5f60718"
+      }
+    },
+    {
+      "name": "status_req",
+      "message": {
+        "v": 1,
+        "op": "status_req",
+        "seq": 9,
+        "session": "a1b2c3d4e5f60718"
+      }
+    },
+    {
+      "name": "batch",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 10,
+        "session": "a1b2c3d4e5f60718",
+        "msgs": [
+          {
+            "op": "spawn",
+            "id": "sbi213",
+            "icao_type": "B738",
+            "airline": "SBI",
+            "callsign": "SBI213",
+            "lat": 55.972642,
+            "lon": 37.414589,
+            "alt_ft": 630,
+            "heading": 263,
+            "on_ground": true,
+            "gear": 1
+          },
+          {
+            "op": "update",
+            "id": "afl100",
+            "lat": 56.01,
+            "lon": 37.52,
+            "alt_ft": 12000,
+            "heading": 90,
+            "pitch": 2,
+            "roll": 0,
+            "gs_kt": 280
+          },
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_part_1",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "parts": 2,
+        "msgs": [
+          {
+            "op": "update",
+            "id": "sbi213",
+            "lat": 55.99,
+            "lon": 37.45,
+            "alt_ft": 4000,
+            "heading": 265
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_part_2",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 2,
+        "parts": 2,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "status",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 3,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1234.5,
+        "paused": false,
+        "csl": "ok",
+        "csl_packages": 2,
+        "csl_names": ["BB_Airbus", "BB_Boeing"],
+        "tcas": "owned",
+        "tcas_owner": "",
+        "aircraft": 1,
+        "aircraft_ids": [
+          "sbi213"
+        ],
+        "link": "up",
+        "errors": [
+          {
+            "code": "unknown_id",
+            "detail": "нет борта afl100",
+            "ref_seq": 4,
+            "index": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "status_tcas_busy",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 4,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1234.5,
+        "paused": false,
+        "csl": "ok",
+        "csl_packages": 2,
+        "tcas": "busy",
+        "tcas_owner": "LiveTraffic",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "up",
+        "errors": []
+      }
+    },
+    {
+      "name": "status_csl_none",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 10,
+        "paused": false,
+        "csl": "none",
+        "csl_packages": 0,
+        "csl_names": [],
+        "tcas": "owned",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "up",
+        "errors": []
+      }
+    },
+    {
+      "name": "status_timeout",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 6,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1300,
+        "paused": false,
+        "csl": "ok",
+        "csl_packages": 2,
+        "tcas": "released",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "timeout",
+        "errors": []
+      }
+    },
+    {
+      "name": "status_idle",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 7,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1301,
+        "paused": true,
+        "csl": "ok",
+        "csl_packages": 2,
+        "tcas": "released",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "idle",
+        "errors": []
+      }
+    },
+    {
+      "name": "error",
+      "message": {
+        "v": 1,
+        "op": "error",
+        "seq": 8,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "code": "unknown_id",
+        "detail": "sbi213",
+        "ref_seq": 4,
+        "index": 0
+      }
+    },
+    {
+      "name": "unknown field ignored",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc",
+        "foo": 1
+      }
+    },
+    {
+      "name": "part on hello ignored",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc",
+        "part": 1,
+        "parts": 1
+      }
+    },
+    {
+      "name": "unknown light ignored",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.99,
+        "lon": 37.45,
+        "alt_ft": 4000,
+        "heading": 265,
+        "future": 1,
+        "lights": {
+          "nav": true,
+          "logo": true
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "v2",
+      "message": {
+        "v": 2,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc"
+      }
+    },
+    {
+      "name": "seq 0",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 0,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc"
+      }
+    },
+    {
+      "name": "spawn without lat",
+      "message": {
+        "v": 1,
+        "op": "spawn",
+        "seq": 2,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "icao_type": "B738",
+        "airline": "SBI",
+        "livery": "OneWorld",
+        "callsign": "SBI213",
+        "mode_s": 1234567,
+        "lon": 37.414589,
+        "alt_ft": 630,
+        "heading": 263,
+        "pitch": 0,
+        "roll": 0,
+        "on_ground": true,
+        "gear": 1,
+        "flaps": 0,
+        "spoilers": 0,
+        "speedbrakes": 0,
+        "slats": 0,
+        "thrust": 0.4,
+        "reverse": 0,
+        "nose_wheel_deg": 0,
+        "gs_kt": 0,
+        "t_s": 10.5,
+        "lights": {
+          "taxi": true,
+          "landing": false,
+          "beacon": true,
+          "strobe": false,
+          "nav": true
+        }
+      }
+    },
+    {
+      "name": "empty batch",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "msgs": []
+      }
+    },
+    {
+      "name": "nested batch",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "msgs": [
+          {
+            "op": "batch",
+            "msgs": [
+              {
+                "op": "remove",
+                "id": "a"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "heartbeat inside batch",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "msgs": [
+          {
+            "op": "heartbeat"
+          }
+        ]
+      }
+    },
+    {
+      "name": "id with space",
+      "message": {
+        "v": 1,
+        "op": "remove",
+        "seq": 6,
+        "session": "a1b2c3d4e5f60718",
+        "id": "a b"
+      }
+    },
+    {
+      "name": "light as number",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.99,
+        "lon": 37.45,
+        "alt_ft": 4000,
+        "heading": 265,
+        "lights": {
+          "nav": 1
+        }
+      }
+    },
+    {
+      "name": "reverse as bool",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.99,
+        "lon": 37.45,
+        "alt_ft": 4000,
+        "heading": 265,
+        "reverse": true
+      }
+    },
+    {
+      "name": "root array",
+      "message": []
+    },
+    {
+      "name": "update without heading",
+      "message": {
+        "v": 1,
+        "op": "update",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "lat": 55.99,
+        "lon": 37.45,
+        "alt_ft": 4000
+      }
+    },
+    {
+      "name": "tcas busy without owner",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 4,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1234.5,
+        "paused": false,
+        "csl": "ok",
+        "csl_packages": 2,
+        "tcas": "busy",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "up",
+        "errors": []
+      }
+    },
+    {
+      "name": "lowercase callsign",
+      "message": {
+        "v": 1,
+        "op": "spawn",
+        "seq": 2,
+        "session": "a1b2c3d4e5f60718",
+        "id": "sbi213",
+        "icao_type": "B738",
+        "airline": "SBI",
+        "livery": "OneWorld",
+        "callsign": "sbi213",
+        "mode_s": 1234567,
+        "lat": 55.972642,
+        "lon": 37.414589,
+        "alt_ft": 630,
+        "heading": 263,
+        "pitch": 0,
+        "roll": 0,
+        "on_ground": true,
+        "gear": 1,
+        "flaps": 0,
+        "spoilers": 0,
+        "speedbrakes": 0,
+        "slats": 0,
+        "thrust": 0.4,
+        "reverse": 0,
+        "nose_wheel_deg": 0,
+        "gs_kt": 0,
+        "t_s": 10.5,
+        "lights": {
+          "taxi": true,
+          "landing": false,
+          "beacon": true,
+          "strobe": false,
+          "nav": true
+        }
+      }
+    },
+    {
+      "name": "csl none with names",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 10,
+        "paused": false,
+        "csl": "none",
+        "csl_packages": 0,
+        "csl_names": ["BB_Boeing"],
+        "tcas": "owned",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "up",
+        "errors": []
+      }
+    },
+    {
+      "name": "csl none with packages",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 5,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 10,
+        "paused": false,
+        "csl": "none",
+        "csl_packages": 3,
+        "tcas": "owned",
+        "tcas_owner": "",
+        "aircraft": 0,
+        "aircraft_ids": [],
+        "link": "up",
+        "errors": []
+      }
+    },
+    {
+      "name": "timeout with aircraft",
+      "message": {
+        "v": 1,
+        "op": "status",
+        "seq": 6,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "plugin": "ru-atc-traffic",
+        "plugin_version": "0.4.0-beta",
+        "loaded": true,
+        "sim_time_s": 1300,
+        "paused": false,
+        "csl": "ok",
+        "csl_packages": 2,
+        "tcas": "released",
+        "tcas_owner": "",
+        "aircraft": 1,
+        "aircraft_ids": [
+          "sbi213"
+        ],
+        "link": "timeout",
+        "errors": []
+      }
+    },
+    {
+      "name": "uppercase session",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "A1B2C3D4E5F60718",
+        "app": "ru-atc"
+      }
+    },
+    {
+      "name": "bad stock_atc",
+      "message": {
+        "v": 1,
+        "op": "hello",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc",
+        "stock_atc": "no"
+      }
+    },
+    {
+      "name": "unknown op",
+      "message": {
+        "v": 1,
+        "op": "ping",
+        "seq": 1,
+        "session": "a1b2c3d4e5f60718",
+        "app": "ru-atc"
+      }
+    },
+    {
+      "name": "part without parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "part greater than parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 2,
+        "parts": 1,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "too many parts",
+      "message": {
+        "v": 1,
+        "op": "batch",
+        "seq": 11,
+        "session": "a1b2c3d4e5f60718",
+        "part": 1,
+        "parts": 9,
+        "msgs": [
+          {
+            "op": "remove",
+            "id": "old1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "error index out of range",
+      "message": {
+        "v": 1,
+        "op": "error",
+        "seq": 8,
+        "session": "a1b2c3d4e5f60718",
+        "plugin_session": "0f1e2d3c4b5a6978",
+        "code": "unknown_id",
+        "detail": "sbi213",
+        "index": 64
+      }
+    }
+  ]
+}

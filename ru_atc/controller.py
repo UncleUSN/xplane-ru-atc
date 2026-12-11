@@ -4,10 +4,14 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Union
 
-from .airspace import Airport, Airspace, Runway, Unit, angle_diff, bearing_deg, haversine_km
+from .airspace import (
+    FIELD_RADIUS_KM, Airport, Airspace, Runway, Unit, angle_diff, bearing_deg,
+    com_channel_khz, com_match, haversine_km, radio_horizon_km, service_cap_km,
+)
 from .events import Hint, PilotMessage, Transmission
 from .model import SimState
 from .phases import Phase, PhaseTracker
@@ -418,23 +422,111 @@ class Controller:
                 return float(comms["atis"][0])
         return ap.atis_mhz
 
-    def _airport_on_atis(self, s: SimState) -> Optional[Airport]:
-        if not s.com1_khz:
+    def _position_known(self, s: SimState) -> bool:
+        # (0, 0) — данные ещё не пришли, это не точка в Гвинейском заливе.
+        return abs(s.lat) > 0.5 or abs(s.lon) > 0.5
+
+    def _active_field(self, s: SimState) -> Optional[Airport]:
+        """Аэродром, на котором стоит борт: ближайший в пределах лётного поля, на земле.
+
+        Пока широты нет, это аэродром плана (вылет на земле и в наборе, иначе назначение).
+        В воздухе одного «текущего» поля нет: станция слышна по радиовидимости.
+        """
+        if self._position_known(s) and s.on_ground:
+            ap, dist = self.airspace.nearest_airport(s.lat, s.lon)
+            if ap is not None and dist <= FIELD_RADIUS_KM:
+                return ap
             return None
+        if not self._position_known(s):
+            if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB):
+                return self.dep
+            if s.on_ground:
+                return self.arr if self.phase in GROUND_ARR_PHASES else self.dep
+        return None
+
+    def _control_covers(self, s: SimState, unit: Unit) -> bool:
+        if not self._position_known(s):
+            return True
+        for sec in self.airspace.sectors:
+            if sec.id != unit.sector_id:
+                continue
+            if sec.covers_alt(s.alt_msl_ft) and sec.bbox_hits(s.lat, s.lon) and sec.contains(s.lat, s.lon):
+                return True
+        return False
+
+    def _receivable(self, s: SimState, unit: Unit) -> bool:
+        """Слышен ли орган с места самолёта.
+
+        На земле в пределах 15 км от аэродрома отвечают только его органы.
+        Чужой АТИС и чужая вышка молчат, даже если частота совпала.
+        У поля без своих органов (региональный) на земле остаётся сектор РЦ.
+        В воздухе предел — меньшее из радиовидимости и потолка зоны: руление 40 км,
+        деливери 50, вышка и АТИС 60, круг 80, подход 120. Радиус подхода больше
+        потолка зону расширяет, меньший — не сужает. Сектор РЦ слышен внутри полигона.
+        """
+        field = self._active_field(s)
+        if field is not None:
+            if unit.airport == field.icao:
+                return True
+            if unit.type == "control" and not field.units:
+                return self._control_covers(s, unit)
+            return False
+        if unit.type == "control":
+            return self._control_covers(s, unit)
+        if not unit.airport or unit.airport not in self.airspace.airports:
+            return False
+        ap = self.airspace.airports[unit.airport]
+        if not self._position_known(s):
+            return unit.airport in (self.dep.icao, self.arr.icao)
+        dist = ap.distance_km(s.lat, s.lon)
+        limit = min(radio_horizon_km(s.agl_ft), service_cap_km(unit.type, ap.approach_radius_km))
+        return dist <= limit
+
+    def _atis_hits(self, s: SimState) -> List[Airport]:
+        if not s.com1_khz:
+            return []
+        hits: List[Airport] = []
+        seen = set()
         for ap in self.airspace.airports.values():
             mhz = self._atis_mhz(ap)
-            if mhz and abs(int(round(mhz * 1000)) - int(s.com1_khz)) <= 5:
-                return ap
+            if mhz and com_match(mhz, s.com1_khz):
+                hits.append(ap)
+                seen.add(ap.icao)
         nav = getattr(self, "nav", None)
-        if nav is None:
+        if nav is not None:
+            try:
+                code = nav.atis_icao(s.com1_khz)
+            except Exception:
+                code = None
+            if code and code not in seen:
+                ap = self.airspace.airports.get(code)
+                if ap is not None:
+                    hits.append(ap)
+        return hits
+
+    def _atis_receivable(self, s: SimState, ap: Airport) -> bool:
+        field = self._active_field(s)
+        if field is not None:
+            return ap.icao == field.icao
+        if not self._position_known(s):
+            return ap.icao in (self.dep.icao, self.arr.icao)
+        dist = ap.distance_km(s.lat, s.lon)
+        limit = min(radio_horizon_km(s.agl_ft), service_cap_km("atis", ap.approach_radius_km))
+        return dist <= limit
+
+    def _airport_on_atis(self, s: SimState) -> Optional[Airport]:
+        """АТИС на частоте COM1, если его отсюда слышно. Чужое поле на стоянке — нет."""
+        hits = [ap for ap in self._atis_hits(s) if self._atis_receivable(s, ap)]
+        if not hits:
             return None
-        try:
-            code = nav.atis_icao(s.com1_khz)
-        except Exception:
-            code = None
-        if not code:
-            return None
-        return self.airspace.airports.get(code)
+        field = self._active_field(s)
+        if field is not None:
+            for ap in hits:
+                if ap.icao == field.icao:
+                    return ap
+        if not self._position_known(s):
+            return hits[0]
+        return min(hits, key=lambda ap: ap.distance_km(s.lat, s.lon))
 
     def _atis_context(self, unit: Optional[Unit]) -> Airport:
         if unit and unit.airport and unit.airport in self.airspace.airports:
@@ -446,6 +538,11 @@ class Controller:
     def _weather_at(self, ap: Airport, s: SimState) -> Weather:
         return weather_for(s, ap.icao, ap.distance_km(s.lat, s.lon), self._xplane_dir())
 
+    def _atis_content(self, ap: Airport, wx, s: SimState) -> str:
+        """Текст сводки без буквы: буква меняется, только если меняются эти слова или час."""
+        disp, _speech = render_broadcast(ap, wx, "", self._runway_for_atis(ap, s), mode="weather")
+        return disp
+
     def _atis_letter(self, s: SimState, ap: Optional[Airport]):
         if ap is None:
             return None
@@ -453,7 +550,8 @@ class Controller:
         if not wx.usable():
             return None
         hour, _source = hour_of(getattr(s, "local_time_sec", None))
-        return self.atis_board.current(ap.icao, wx, hour), wx
+        content = self._atis_content(ap, wx, s)
+        return self.atis_board.current(ap.icao, wx, hour, content=content), wx
 
     def _observe_atis_report(self, msg: ParsedMessage, s: SimState, unit: Optional[Unit]) -> None:
         word = msg.slots.get("atis") if msg.slots else None
@@ -573,28 +671,166 @@ class Controller:
         return out
 
     # ------------------------------------------------------------------ сообщения пилота
-    def _nofreq_text(self, s: SimState) -> str:
-        mhz = f"{s.com1_khz / 1000:.3f}"
-        if self.nav is None:
-            return (f"На частоте {mhz} никто не отвечает "
-                    f"(нет органа ОВД в data/airports.yaml / airspace.yaml)")
-        ap = self.dep if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB) else self.arr
+    def _freq_list(self, ap: Airport) -> str:
         parts = []
         for unit in ap.units.values():
             extra = ""
             if unit.aliases:
                 extra = " (также " + ", ".join(f"{alias:.3f}" for alias in unit.aliases) + ")"
             parts.append(f"{unit.callsign} {unit.freq:.3f}{extra}")
-        listed = "; ".join(parts) if parts else "органов нет"
-        return (f"На частоте {mhz} никто не отвечает. "
-                f"Частоты взяты из навигационных данных X-Plane. {ap.icao}: {listed}")
+        if ap.atis_mhz:
+            parts.append(f"{ap.name}-АТИС {ap.atis_mhz:.3f}")
+        return "; ".join(parts) if parts else "органов нет"
 
-    def responding_unit(self, s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
-        if not self.strict_freq:
-            return needed or self.controlling
-        cands = self.airspace.units_on_freq(s.com1_khz)
+    def _where_text(self, s: SimState) -> str:
+        field = self._active_field(s)
+        if field is not None and self._position_known(s):
+            # «у» требует родительного: Жуковского, Воронежа. Несклоняемые имена те же.
+            return f"Вы у {field.name_gen} ({field.icao})"
+        if not self._position_known(s):
+            ap = self.dep if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB) else self.arr
+            return f"Положение самолёта ещё не пришло, аэродром по плану — {ap.name} ({ap.icao})"
+        ap, dist = self.airspace.nearest_airport(s.lat, s.lon)
+        if ap is None:
+            return ""
+        return f"Ближайший аэродром {ap.name} ({ap.icao}), {dist:.0f} км"
+
+    def _hint_airport(self, s: SimState) -> Airport:
+        field = self._active_field(s)
+        if field is not None:
+            return field
+        if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB):
+            return self.dep
+        return self.arr
+
+    def _owners(self, khz: int) -> List[Unit]:
+        found: List[Unit] = []
+        for unit in self.airspace.units_on_freq(khz):
+            found.append(unit)
+        for ap in self._atis_hits(SimState(com1_khz=khz)):
+            found.append(self._atis_unit(ap))
+        return found
+
+    def _nofreq_text(self, s: SimState) -> str:
+        mhz = f"{s.com1_khz / 1000:.3f}"
+        if self.nav is None:
+            return (f"На частоте {mhz} никто не отвечает "
+                    f"(нет органа ОВД в data/airports.yaml / airspace.yaml)")
+        ap = self._hint_airport(s)
+        far = []
+        for unit in self._owners(s.com1_khz):
+            if unit.type == "atis":
+                owner_ap = self.airspace.airports.get(unit.airport or "")
+                heard = owner_ap is not None and self._atis_receivable(s, owner_ap)
+            else:
+                heard = self._receivable(s, unit)
+            if heard:
+                continue
+            # Чужой сектор на той же цифре (заглушка 128.300 южнее Москвы) — не наш РЦ.
+            if unit.type == "control" and self._position_known(s) and not self._control_covers(s, unit):
+                continue
+            far.append(f"{unit.callsign} {unit.freq:.3f} отсюда не слышно")
+        where = self._where_text(s)
+        tail = f"Частоты взяты из навигационных данных X-Plane. {ap.icao}: {self._freq_list(ap)}"
+        head = f"На частоте {mhz} никто не отвечает."
+        bits = [head]
+        if where:
+            bits.append(where + ".")
+        if far:
+            bits.append(" ".join(dict.fromkeys(far)) + ".")
+        bits.append(tail)
+        return " ".join(bits)
+
+    def _nofreq_diag(self, s: SimState) -> str:
+        """Одна строка в окно, когда на частоте никто не ответил.
+
+        Сырое значение COM1, канал, точка, ближайший аэродром, земля и высота,
+        и по каждой станции на этом канале — почему она не выбрана.
+        """
+        channel = com_channel_khz(int(s.com1_khz or 0))
+        near = ""
+        if self._position_known(s):
+            ap, dist = self.airspace.nearest_airport(s.lat, s.lon)
+            if ap is not None:
+                near = f"{ap.icao} {dist:.1f} км"
+        else:
+            near = "нет"
+        bits = [
+            f"COM1 raw={getattr(s, 'com1_reported', 0):g} norm={int(s.com1_khz)} ch={channel}",
+            f"точка {s.lat:.5f} {s.lon:.5f}",
+            f"ближайший {near or '-'}",
+            f"земля {int(bool(s.on_ground))} AGL {s.agl_ft:.0f} ft",
+            f"strict {int(bool(self.strict_freq))}",
+        ]
+        notes = []
+        seen = set()
+        # Сначала те, кто реально на канале (включая АТИС), потом органы своего поля,
+        # чтобы в восьми строках было видно и «совпал, не слышно», и чужую частоту Деливери.
+        pool: List[Unit] = list(self._owners(s.com1_khz))
+        field = self._active_field(s) or self._hint_airport(s)
+        if field is not None:
+            pool.extend(field.units.values())
+        for unit in pool:
+            if id(unit) in seen:
+                continue
+            seen.add(id(unit))
+            matched = unit.matches_khz(s.com1_khz)
+            heard = self._receivable(s, unit)
+            if matched and heard:
+                why = "совпал и слышно"
+            elif matched:
+                why = "совпал, не слышно"
+            else:
+                why = "канал не совпал"
+            alias = ""
+            if unit.aliases:
+                alias = "+" + ",".join(f"{item:.3f}" for item in unit.aliases)
+            notes.append(f"{unit.callsign} {unit.freq:.3f}{alias}: {why}")
+            if len(notes) >= 8:
+                break
+        return " | ".join(bits) + " || " + ("; ".join(notes) if notes else "кандидатов нет")
+
+    def _wrong_station_text(self, tuned: Unit, wanted: Unit) -> str:
+        extra = ""
+        if wanted.aliases:
+            extra = " (также " + ", ".join(f"{alias:.3f}" for alias in wanted.aliases) + ")"
+        return (f"Вы на частоте {tuned.callsign}, {wanted.callsign} — {wanted.freq:.3f}{extra}.")
+
+    def _candidates(self, s: SimState) -> List[Unit]:
+        """Органы на канале COM1, которых отсюда слышно.
+
+        Сначала общий поиск, затем органы текущего поля напрямую: подсказка
+        перечисляет именно их, и выход на связь не должен их пропустить.
+        """
+        found: List[Unit] = []
+        seen = set()
+        for unit in self.airspace.units_on_freq(s.com1_khz):
+            if not self._receivable(s, unit):
+                continue
+            found.append(unit)
+            seen.add(id(unit))
+        field = self._active_field(s)
+        if field is not None:
+            for unit in field.units.values():
+                if id(unit) in seen or not unit.matches_khz(s.com1_khz):
+                    continue
+                if not self._receivable(s, unit):
+                    continue
+                found.append(unit)
+        return found
+
+    def _pick_candidate(self, cands: List[Unit], s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
         if not cands:
             return None
+        tuned = com_channel_khz(s.com1_khz)
+        primary = [c for c in cands if com_channel_khz(c.khz) == tuned]
+        if primary:
+            cands = primary
+        field = self._active_field(s)
+        if field is not None:
+            local = [c for c in cands if c.airport == field.icao]
+            if local:
+                cands = local
         # приоритет: нужный орган, текущий/передающий, аэродромы плана, сектор, ближайший
         for pref in (needed, self.handoff_to, self.controlling):
             for c in cands:
@@ -602,6 +838,8 @@ class Controller:
                     return c
         sec = self.airspace.sector_at(s.lat, s.lon, s.alt_msl_ft)
         relevant_ap = self.dep.icao if self.phase in GROUND_DEP_PHASES or self.phase in (Phase.TAKEOFF, Phase.CLIMB) else self.arr.icao
+        if field is not None:
+            relevant_ap = field.icao
         for c in cands:
             if c.airport == relevant_ap:
                 return c
@@ -613,10 +851,65 @@ class Controller:
                 return c
 
         def dist(u: Unit) -> float:
-            if u.airport:
+            if u.airport and u.airport in self.airspace.airports:
                 return self.airspace.airports[u.airport].distance_km(s.lat, s.lon)
             return 0.0 if (sec and u.sector_id == sec.id) else 500.0
         return min(cands, key=dist)
+
+    def responding_unit(self, s: SimState, needed: Optional[Unit]) -> Optional[Unit]:
+        on_freq = self._pick_candidate(self._candidates(s), s, needed)
+        if self.strict_freq:
+            return on_freq
+        # Проверка выключена. Просьба с известным органом («прошу разрешение»,
+        # «руление») и уже открытый сеанс идут без оглядки на COM1, как раньше.
+        # Первый выход на связь такого органа не имеет: иначе «здравствуйте»
+        # на частоте Деливери оставалось без ответа, хотя станция в подсказке была.
+        if needed is not None or self.controlling is not None:
+            return needed or self.controlling
+        return on_freq
+
+    # Адрес станции, не кусок другой фразы: «подхожу» — не Подход, «второй круг» — не Круг,
+    # «предварительном старте» — не Старт. Окончания падежа остаются (подхода, кругу, старте).
+    _ROLE_WORDS = (
+        ("delivery", re.compile(r"деливери")),
+        ("ground", re.compile(r"рулени\w*|перрон(?:а|у|ом|е)?\b")),
+        ("tower", re.compile(
+            r"вышк\w*|башн\w*"
+            r"|(?<!предварительном )(?<!предварительный )(?<!предварительного )"
+            r"(?<!исполнительном )(?<!исполнительный )(?<!исполнительного )"
+            r"\bстарт(?:а|у|ом|е)?\b")),
+        ("radar", re.compile(r"(?<!второй )\bкруг(?:а|у|ом|е)?\b")),
+        ("approach", re.compile(r"\bподход(?:а|у|ом|е)?\b")),
+        ("departure", re.compile(r"\bвыход(?:а|у|ом|е)?\b")),
+        ("atis", re.compile(r"\bатис\b")),
+        ("control", re.compile(r"\bконтрол(?:ь|я|ю|ем|е)?\b")),
+    )
+    # Эти намерения не сверяем со службой: повтор, буква АТИС, бедствие, запрос сводки.
+    _ROLE_SKIP_INTENTS = frozenset({
+        "wilco", "readback", "say_again", "atis_ack", "request_atis", "request_weather",
+        "emergency_mayday", "emergency_pan", "emergency_cancel", "going_around",
+    })
+
+    def _spoken_role(self, norm: str) -> Optional[str]:
+        """Первая названная служба. Нет слова — частоту не с чем сверять."""
+        hits = []
+        for role, pat in self._ROLE_WORDS:
+            match = pat.search(norm or "")
+            if match:
+                hits.append((match.start(), role))
+        if not hits:
+            return None
+        hits.sort()
+        return hits[0][1]
+
+    def _addressed_role(self, msg: ParsedMessage) -> Optional[str]:
+        """Служба, к которой пилот обращается. «Условия выхода» — не вызов Выхода."""
+        if msg.intent in self._ROLE_SKIP_INTENTS:
+            return None
+        spoken = self._spoken_role(msg.norm)
+        if spoken == "departure" and msg.intent == "request_clearance":
+            return None
+        return spoken
 
     def needed_unit(self, msg: ParsedMessage, s: SimState) -> Optional[Unit]:
         it = msg.intent
@@ -692,13 +985,31 @@ class Controller:
                 unit = self._emergency_unit(s)
             if unit is None:
                 atis_ap = self._airport_on_atis(s)
-                if atis_ap and (msg.intent in ("request_atis", "atis_ack", "check_in")
+                if atis_ap and (msg.intent in ("request_atis", "atis_ack", "check_in", "wilco")
                                 or msg.slots.get("atis") or "атис" in msg.norm):
                     unit = self._atis_unit(atis_ap)
                 else:
-                    self._observe_atis_report(msg, s, None)
+                    # На пустой частоте букву плана не закрываем: «информация Альфа»
+                    # на 128.300 со стоянки UUEE не должна гасить напоминание Шереметьево.
                     out.append(Hint(text=self._nofreq_text(s), t=s.t, key="nofreq"))
+                    # Одна диагностика на канал, не на каждую передачу: иначе окно
+                    # забивается одной и той же строкой COM1 raw=...
+                    if self.cooldown_ok(f"nofreq_diag:{int(s.com1_khz)}", s, 45):
+                        diag = self._nofreq_diag(s)
+                        log.info("Частота: %s", diag)
+                        out.append(Hint(text=diag, t=s.t, key="nofreq_diag"))
                     return out
+            spoken = self._addressed_role(msg)
+            if spoken and spoken != unit.type and unit.type != "atis":
+                field = self._active_field(s) or (
+                    self.airspace.airports.get(unit.airport) if unit.airport else None)
+                wanted = field.unit(spoken) if field is not None else None
+                if wanted is not None and not self.same_unit(wanted, unit):
+                    out.append(Hint(text=self._wrong_station_text(unit, wanted), t=s.t, key="wrong_station"))
+                    return out
+            if unit.type == "atis" and msg.slots.get("atis") and msg.intent in (
+                    "unknown", "check_in", "wilco", "readback"):
+                msg.intent = "atis_ack"
             self._observe_atis_report(msg, s, unit)
             if msg.intent in ("emergency_mayday", "emergency_pan", "emergency_cancel") or (
                     self.emergency and self._emergency_report(msg)):
@@ -1126,7 +1437,15 @@ class Controller:
         return self.tx(unit, "{cs}, назовите букву информации", s, decorate=False)
 
     def _h_wilco(self, msg, s, unit):
-        return None
+        if unit.type != "atis":
+            return None
+        ap = self.airspace.airports.get(unit.airport or "")
+        got = self._atis_letter(s, ap) if ap else None
+        if not got:
+            return self.tx(unit, "{cs}, назовите букву информации", s, decorate=False)
+        index, word = got[0]
+        self.atis_ack[ap.icao] = index
+        return self.tx(unit, f"{{cs}}, информация {word} принята", s, decorate=False)
 
     def _h_readback(self, msg, s, unit):
         # повторение без ожидающего readback — например, доклад частоты при переходе

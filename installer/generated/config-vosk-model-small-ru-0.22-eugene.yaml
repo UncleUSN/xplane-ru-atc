@@ -1,4 +1,4 @@
-# Файл создан установщиком RU ATC 0.3.3-beta.
+# Файл создан установщиком RU ATC 0.4.0-beta.
 # Распознавание: vosk-model-small-ru-0.22
 #   архив: https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
 # Синтез: Silero v4_ru, голос eugene (все органы).
@@ -87,6 +87,21 @@ sim:
   udp_listen_port: 49010   # наш порт для ответов
   use_zibo_datarefs: true
   mock_time_scale: 4.0     # ускорение времени в режиме mock
+
+# Свой трафик через плагин ru-atc-traffic. false — сокет не открывается.
+# Адрес и порты по умолчанию совпадают с plugin/protocol/v1/constants.json.
+# Плагин слушает plugin_port, программа — listen_port и с него же отвечает.
+# Три борта в UUEE: python -m ru_atc --traffic-poc (флаг сам включает сокет).
+traffic:
+  enabled: false
+  plugin_host: 127.0.0.1
+  plugin_port: 16420
+  listen_port: 16421
+  # false — пока программа на связи, приглушить штатный ATC Laminar
+  # (громкость радио, ATIS, число AI) и вернуть исходные значения при выходе.
+  # true — громкость и ATIS не менять. Слоты TCAS всё равно наши, пока идёт свой трафик;
+  # число AI Laminar после отдачи слотов возвращается в обоих случаях.
+  leave_stock_atc: false
 
 atc:
   strict_frequency: true   # отвечать, только если COM1 настроен на частоту органа

@@ -1,6 +1,7 @@
 """Аэродромы, органы ОВД, секторы РЦ, геометрия."""
 from __future__ import annotations
 
+import bisect
 import math
 import random
 from dataclasses import dataclass, field
@@ -12,18 +13,126 @@ from .config import resolve_path
 
 EARTH_R_KM = 6371.0
 UNIT_TYPES = ("delivery", "ground", "tower", "radar", "approach", "control")
-# Каналы 8.33 кГц стоят через 8.33, каналы 25 кГц — через 25.
-# 8 кГц закрывает округление подписи канала и dataref, но не соседний канал.
-COM_MATCH_KHZ = 8
+# Совпадение — по номеру канала 8.33/25 кГц, не по окну в 8 кГц.
+# Окно в 8 кГц склеивало соседние каналы: 118.000 и 118.005 отличаются на 5.
+# COM_MATCH_KHZ оставлен как прежний допуск «полшага»: дальше 5 кГц к сетке не притягиваем.
+COM_MATCH_KHZ = 5
+# На земле у перрона слышен только свой аэродром. 15 км покрывают лётное поле,
+# но не Домодедово и не Внуково от стоянки Шереметьево.
+FIELD_RADIUS_KM = 15.0
+_ANTENNA_FT = 50.0
+_NM_TO_KM = 1.852
+
+
+def _com_grid() -> Tuple[int, ...]:
+    """Номера каналов COM, кГц: 118000, 118005, 118010, 118015, 118025, …, 136975.
+
+    В каждом блоке 25 кГц четыре имени: N.000, N.005, N.010, N.015, затем следующий
+    блок с N.025. 118.020 и 118.045 в сетке нет. Выше 136.975 каналов нет.
+    """
+    out: List[int] = []
+    khz = 118000
+    last = 136975
+    while khz <= last:
+        out.append(khz)
+        for step in (5, 10, 15):
+            nxt = khz + step
+            if nxt <= last:
+                out.append(nxt)
+        khz += 25
+    return tuple(out)
+
+
+_COM_GRID: Tuple[int, ...] = _com_grid()
+_COM_GRID_SET = frozenset(_COM_GRID)
+
+
+def com_channel_khz(khz: int) -> int:
+    """Ближайший действительный канал.
+
+    Точное попадание не двигается: 128605 остаётся 128.605, а не 128.600.
+    Значение между каналами (128595, 120870) притягивается, если до сетки не больше 5 кГц.
+    При равенстве расстояний побеждает канал 25 кГц: так читается старая запись,
+    округлённая вниз (120.875 → 120.870).
+    """
+    try:
+        value = int(khz)
+    except (TypeError, ValueError):
+        return 0
+    if value in _COM_GRID_SET:
+        return value
+    idx = bisect.bisect_left(_COM_GRID, value)
+    cands: List[int] = []
+    if idx < len(_COM_GRID):
+        cands.append(_COM_GRID[idx])
+    if idx > 0:
+        cands.append(_COM_GRID[idx - 1])
+    if not cands:
+        return value
+    best = min(cands, key=lambda ch: (abs(ch - value), 0 if ch % 25 == 0 else 1))
+    if abs(best - value) <= COM_MATCH_KHZ:
+        return best
+    return value
+
+
+def mhz_to_khz(mhz: float) -> int:
+    try:
+        return int(round(float(mhz) * 1000))
+    except (TypeError, ValueError):
+        return 0
 
 
 def com_match(mhz: float, khz: int, tolerance: int = COM_MATCH_KHZ) -> bool:
-    """Совпадает ли частота органа (МГц) с COM1 (кГц) с допуском округления."""
-    try:
-        mine = int(round(float(mhz) * 1000))
-    except (TypeError, ValueError):
+    """Один и тот же канал COM. ``tolerance`` оставлен в подписи и не склеивает соседние каналы."""
+    del tolerance
+    mine = mhz_to_khz(mhz)
+    if not mine:
         return False
-    return abs(mine - int(khz)) <= int(tolerance)
+    return com_channel_khz(mine) == com_channel_khz(int(khz))
+
+
+def radio_horizon_km(agl_ft: float, antenna_ft: float = _ANTENNA_FT) -> float:
+    """Радиовидимость УКВ, км: 1.23 * (√h борта + √h антенны) в морских милях.
+
+    Высота — футы над аэродромом. Ниже антенны борт не считается нулём,
+    иначе на стоянке горизонт схлопывается и свой орган тоже «не слышно».
+    """
+    try:
+        height = float(agl_ft or 0)
+    except (TypeError, ValueError):
+        height = 0.0
+    mast = max(float(antenna_ft or _ANTENNA_FT), 1.0)
+    if height < mast:
+        height = mast
+    nm = 1.23 * (math.sqrt(height) + math.sqrt(mast))
+    return nm * _NM_TO_KM
+
+
+# Потолок зоны обслуживания, км. Горизонт с эшелона шире, но вышка не отвечает за 200 км.
+# Подход 120 км, а не радиус из yaml (у Москвы он 70): передача на РЦ срабатывает
+# на границе радиуса, и ещё несколько десятков километров орган должен слышать вызов.
+SERVICE_CAP_KM = {
+    "atis": 60.0,
+    "delivery": 50.0,
+    "ground": 40.0,
+    "tower": 60.0,
+    "radar": 80.0,
+    "approach": 120.0,
+    "departure": 120.0,
+    "control": 400.0,
+}
+
+
+def service_cap_km(unit_type: str, approach_radius_km: float = 0.0) -> float:
+    """Потолок зоны. Радиус подхода расширяет его, только если радиус больше потолка.
+
+    Меньший радиус зону не сужает: иначе Шереметьево-Подход замолкал бы ровно там,
+    где программа передаёт борт на РЦ, и на границе пилот оставался бы без ответа.
+    """
+    cap = SERVICE_CAP_KM.get(unit_type, 80.0)
+    if unit_type in ("approach", "departure", "radar") and approach_radius_km:
+        cap = max(cap, float(approach_radius_km))
+    return cap
 
 
 def haversine_km(lat1, lon1, lat2, lon2) -> float:

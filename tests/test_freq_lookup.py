@@ -5,7 +5,6 @@
 поставил третью частоту. Отвечать нужно на всех трёх. Лишнее «север»
 от распознавателя выход на связь не ломает.
 """
-from ru_atc.airspace import COM_MATCH_KHZ
 from ru_atc.events import Hint, Transmission
 from ru_atc.navdata.overlay import _set_freq
 
@@ -66,11 +65,14 @@ def test_answers_on_announced_aptdat_frequency_and_old_yaml(cfg, airspace):
 def test_833_rounding_within_one_channel_matches_and_25khz_does_not(cfg, airspace):
     ctl = _delivery_like_uuee(cfg, airspace)
     s = sim(ctl)
-    # 128.605 — соседний канал 8.33, на 5 кГц от объявленных 128.600. Допуск это покрывает.
-    assert COM_MATCH_KHZ >= 5
-    s.com1_khz = 128605
+    # 128.595 — та же частота 128.600, округлённая к соседней подписи. Канал тот же.
+    s.com1_khz = 128595
     near = ctl.on_pilot("как слышите", s)
     assert _nofreq(near) == [] and tx(near)
+    # 128.605 — уже следующий канал 8.33, не 128.600.
+    s.com1_khz = 128605
+    other = ctl.on_pilot("как слышите", s)
+    assert _nofreq(other)
     # 128.625 — следующий канал 25 кГц, это уже другая частота.
     s.com1_khz = 128625
     missed = ctl.on_pilot("как слышите", s)

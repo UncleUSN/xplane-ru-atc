@@ -1,0 +1,6 @@
+[submodule "plugin/lib/XPMP2"]
+	path = plugin/lib/XPMP2
+	url = https://github.com/TwinFan/XPMP2.git
+[submodule "plugin/lib/SDK"]
+	path = plugin/lib/SDK
+	url = https://github.com/X-Plane/xpsdk.git

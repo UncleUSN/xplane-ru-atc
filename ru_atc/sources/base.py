@@ -8,6 +8,16 @@ from typing import Dict, Optional
 from ..model import SimState, M_TO_FT, MS_TO_KT, INHG_TO_HPA, normalize_com_khz
 
 
+def _reported_number(value) -> float:
+    """Число из dataref для журнала. Список Web API — первый элемент."""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else 0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def apply_raw(state: SimState, raw: Dict[str, float]) -> SimState:
     """Применить словарь {key: value} (ключи из datarefs.py) к SimState."""
     g = raw.get
@@ -28,7 +38,10 @@ def apply_raw(state: SimState, raw: Dict[str, float]) -> SimState:
     if "flaps" in raw: state.flaps = float(raw["flaps"])
     if "xpdr_code" in raw: state.xpdr_code = int(round(float(raw["xpdr_code"])))
     if "xpdr_mode" in raw: state.xpdr_mode = int(round(float(raw["xpdr_mode"])))
-    if "com1_raw" in raw: state.com1_khz = normalize_com_khz(raw["com1_raw"])
+    if "com1_raw" in raw:
+        reported = _reported_number(raw["com1_raw"])
+        state.com1_reported = reported
+        state.com1_khz = normalize_com_khz(reported)
     if "com1_stby_raw" in raw: state.com1_stby_khz = normalize_com_khz(raw["com1_stby_raw"])
     for k in ("beacon", "strobe", "landing_lights", "taxi_light", "nav_lights"):
         if k in raw:
