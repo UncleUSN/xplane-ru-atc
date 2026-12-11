@@ -1,5 +1,6 @@
-"""Версия 0.3.3-beta, каталог моделей и страницы мастера установщика."""
+"""Версия 0.4.0-beta, каталог моделей и страницы мастера установщика."""
 import io
+import re
 import subprocess
 import sys
 import zipfile
@@ -24,16 +25,161 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_is_single_source():
-    assert __version__ == "0.3.3-beta"
-    assert "0.3.3-beta" in window_title()
+    assert __version__ == "0.4.0-beta"
+    assert "0.4.0-beta" in window_title()
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "version =" not in text
     script = ROOT / "installer" / "print_version.py"
     assert "__init__.py" in script.read_text(encoding="utf-8")
     printed = subprocess.check_output([sys.executable, str(script)], text=True).strip()
     quad = subprocess.check_output([sys.executable, str(script), "--quad"], text=True).strip()
-    assert printed == "0.3.3-beta"
-    assert quad == "0.3.3.0"
+    assert printed == "0.4.0-beta"
+    assert quad == "0.4.0.0"
+
+
+_BETA_VERSION = re.compile(r"\d+\.\d+\.\d+-beta")
+_VERSION_QUAD = re.compile(r"\d+\.\d+\.\d+\.\d+")
+_SETUP_EXE = re.compile(r"RU-ATC-\d+\.\d+\.\d+(?:-beta)?-setup\.exe")
+# Старые выпуски и чужой номер в тесте предупреждения. Текущий номер сюда не входит:
+# его единственный источник — ru_atc.__version__.
+_HISTORICAL_BETA = frozenset({
+    "0.3.0-beta",
+    "0.3.1-beta",
+    "0.3.2-beta",
+    "0.3.3-beta",
+    "9.9.9-beta",
+})
+_NO_EMBEDDED_VERSION = (
+    "plugin/src/",
+    "plugin/tests/",
+    "plugin/CMakeLists.txt",
+)
+
+
+def _version_parts(version: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(-beta)?", version)
+    assert match, version
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _version_quad(version: str) -> str:
+    nums = re.findall(r"\d+", version)[:4]
+    while len(nums) < 4:
+        nums.append("0")
+    return ".".join(nums)
+
+
+def _version_text_files():
+    skip = {".git", "lib", "__pycache__", "build", "dist", ".venv", "venv"}
+    roots = [
+        ROOT / "tests",
+        ROOT / "ru_atc",
+        ROOT / "installer",
+        ROOT / "docs",
+        ROOT / "data",
+        ROOT / "tools",
+        ROOT / "plugin" / "protocol",
+        ROOT / "plugin" / "src",
+        ROOT / "plugin" / "tests",
+        ROOT / ".github",
+    ]
+    named = [
+        ROOT / "README.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "CHANGELOG.md",
+        ROOT / "plugin" / "README.md",
+        ROOT / "plugin" / "CMakeLists.txt",
+        ROOT / "pyproject.toml",
+    ]
+    seen = set()
+    for path in named:
+        if path.is_file():
+            seen.add(path)
+            yield path
+    for folder in roots:
+        for path in folder.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in {
+                ".py", ".md", ".iss", ".h", ".cpp", ".json", ".yml", ".yaml",
+                ".txt", ".cmake", ".ps1", ".in",
+            }:
+                continue
+            if skip.intersection(path.parts):
+                continue
+            if path not in seen:
+                seen.add(path)
+                yield path
+
+
+def test_version_files_agree_and_prerelease_is_beta():
+    """Номер < 1.0.0 кончается на -beta, и файлы не держат другую текущую строку."""
+    major, minor, patch = _version_parts(__version__)
+    if (major, minor, patch) < (1, 0, 0):
+        assert __version__.endswith("-beta")
+    quad = _version_quad(__version__)
+    printed = subprocess.check_output(
+        [sys.executable, str(ROOT / "installer" / "print_version.py")], text=True,
+    ).strip()
+    printed_quad = subprocess.check_output(
+        [sys.executable, str(ROOT / "installer" / "print_version.py"), "--quad"],
+        text=True,
+    ).strip()
+    assert printed == __version__
+    assert printed_quad == quad
+
+    iss = (ROOT / "installer" / "ru-atc.iss").read_text(encoding="utf-8-sig")
+    assert f'#define MyVersionInfo "{quad}"' in iss
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert readme.startswith(f"# RU ATC {__version__}\n")
+    assert f"Сейчас это `{__version__}`" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"Сейчас это `{__version__}`" in changelog
+    assert f"## [{__version__}]" in changelog
+    wiki = ROOT / "docs" / "wiki"
+    for name in ("Home.md", "_Footer.md", "_Sidebar.md"):
+        assert __version__ in (wiki / name).read_text(encoding="utf-8")
+    setup_name = f"RU-ATC-{__version__}-setup.exe"
+    for name in ("Установка.md", "Сборка-установщика.md"):
+        page = (wiki / name).read_text(encoding="utf-8")
+        assert setup_name in page
+    for path in [ROOT / "README.md", *wiki.glob("*.md")]:
+        for found in _SETUP_EXE.findall(path.read_text(encoding="utf-8")):
+            assert found == setup_name, f"{path.relative_to(ROOT)}: {found}"
+    generated = list((ROOT / "installer" / "generated").glob("config-*.yaml"))
+    assert generated
+    for path in generated:
+        first = path.read_text(encoding="utf-8-sig").splitlines()[0]
+        assert first == f"# Файл создан установщиком RU ATC {__version__}."
+    for rel in (
+        "CHANGELOG.md",
+        "docs/wiki/Сборка-установщика.md",
+        "installer/print_version.py",
+        "installer/ru-atc.iss",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8-sig")
+        quads = [
+            item for item in _VERSION_QUAD.findall(text)
+            if not item.startswith(("127.", "10.", "192.", "0.0."))
+        ]
+        assert quads, rel
+        assert set(quads) == {quad}, (rel, quads)
+
+    cmake = (ROOT / "plugin" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "../ru_atc/__init__.py" in cmake
+    assert 'file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../ru_atc/__init__.py"' in cmake
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "version =" not in pyproject
+
+    for path in _version_text_files():
+        rel = path.relative_to(ROOT).as_posix()
+        tokens = _BETA_VERSION.findall(path.read_text(encoding="utf-8-sig"))
+        if rel.startswith(_NO_EMBEDDED_VERSION) or rel in _NO_EMBEDDED_VERSION:
+            assert tokens == [], f"{rel} хранит номер {tokens}, его подставляет CMake"
+            continue
+        unexpected = [
+            token for token in tokens
+            if token != __version__ and token not in _HISTORICAL_BETA
+        ]
+        assert unexpected == [], f"{rel}: {unexpected}"
 
 
 def test_app_root_is_repo_when_not_frozen():

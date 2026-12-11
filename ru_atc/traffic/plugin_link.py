@@ -513,7 +513,7 @@ def tcas_occupied_message(status: dict | None) -> str | None:
 def canonical_plugin_version(value: str) -> str:
     """Номер для сравнения: крайние пробелы сняты, один ведущий ``v`` перед цифрой тоже.
 
-    ``v0.3.3-beta``, ``V0.3.3-beta`` и ``  0.3.3-beta`` — тот же номер, что ``0.3.3-beta``.
+    ``v0.4.0-beta``, ``V0.4.0-beta`` и ``  0.4.0-beta`` — тот же номер, что ``0.4.0-beta``.
     Пробел внутри строки и вторая буква ``v`` остаются: это уже другой текст.
     """
     text = value.strip()

@@ -7,6 +7,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator
 
+from ru_atc import __version__
 from ru_atc.config import load_config
 from ru_atc.traffic.plugin_link import (
     UDP_RESET_READS,
@@ -655,7 +656,7 @@ def test_windows_connreset_does_not_stop_receive(constants):
         "session": link.session,
         "plugin_session": plugin_session,
         "plugin": constants["plugin_name"],
-        "plugin_version": "0.4.0-beta",
+        "plugin_version": __version__,
         "supported": [constants["protocol"]],
         "v_ok": True,
     }

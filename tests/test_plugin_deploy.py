@@ -197,7 +197,6 @@ def test_installer_script_matches_deploy_rules():
     assert "plugin/**" in workflow
     header = (ROOT / "plugin" / "src" / "protocol_limits.h").read_text(encoding="utf-8")
     assert "kPluginVersion = RU_ATC_PLUGIN_VERSION" in header
-    assert "0.4.0-beta" not in header
     assert __version__ not in header
     cmake = (ROOT / "plugin" / "CMakeLists.txt").read_text(encoding="utf-8")
     assert "ru_atc/__init__.py" in cmake

@@ -2,6 +2,7 @@
 import queue
 from pathlib import Path
 
+from ru_atc import __version__
 from ru_atc.traffic.plugin_link import (
     CSL_WIKI_URL,
     PluginLink,
@@ -19,7 +20,7 @@ def _status(**over):
         "session": "a1b2c3d4e5f60718",
         "plugin_session": "0f1e2d3c4b5a6978",
         "plugin": "ru-atc-traffic",
-        "plugin_version": "0.4.0-beta",
+        "plugin_version": __version__,
         "loaded": True,
         "sim_time_s": 10,
         "paused": False,
