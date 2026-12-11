@@ -1,0 +1,367 @@
+# Номинальные характеристики типов для кинематики AI-трафика.
+# Это не AFM и не полётный план: одна точка «типичный рейс» на тип.
+#
+# Скорости, ROC/ROD, потолок, дистанции и MTOW — открытая база
+# EUROCONTROL Aircraft Performance Database
+# (https://contentzone.eurocontrol.int/aircraftperformance/):
+#   V2 — Take-off, Vat — Landing (в модели это Vref),
+#   начальный набор — Initial climb to 5000 ft,
+#   набор — Climb to FL150, Мах набора — MACH climb,
+#   крейсер — Cruise TAS/MACH и Ceiling,
+#   снижение — Descent to FL100 (IAS и ROD как максимум),
+#   обычное снижение и терминальная скорость — Approach IAS/ROD,
+#   дистанции — Take-off Distance и Landing Distance.
+# Vr в базе нет: здесь Vr = V2 − 5 узлов (отрыв модели — по V2).
+#
+# Исключения:
+#   SU95, потолок 40000 футов — максимальная высота EASA TCDS IM.A.176
+#   (база пишет FL410). Vmo 308 узлов — тот же TCDS.
+#   AT72, снижение 250 узлов, а не 260 из базы: потолок приборной 250.
+#   AT76 (ATR 72-600) в базе отдельно не разложен, конверт тот же, что у AT72.
+#   Vmo семейства, где база его не даёт: A320 — 350, B737 — 340, B767 — 360,
+#   B777 — 330, A330 — 330, E-Jet — 320.
+#
+# Руление, буксировка и радиус разворота на земле в базу не входят.
+# 20 узлов по РД и 10 на перроне — около 37 и 18 км/ч; у широкого корпуса
+# тише. Радиус — порядок минимума по носовому колесу (узкий ~25 м, широкий ~45).
+# Разгон в воздухе (1–1,5 уз/с) — постоянная модели, не колонка базы.
+#
+# Коды ICAO — Doc 8643, типы центральной России: семейство A320 (в том числе
+# neo), B737 NG/MAX, B767/B777 Аэрофлота и чартеров, SSJ100, E-Jet S7, ATR ЮТэйр.
+
+types:
+  A319:
+    name: Airbus A319
+    kind: narrow
+    v2_kt: 135
+    vref_kt: 130
+    initial_climb_ias_kt: 165
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2500
+    cruise_tas_kt: 450
+    cruise_mach: 0.79
+    ceiling_ft: 39000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 3500
+    terminal_ias_kt: 230
+    takeoff_distance_m: 1750
+    landing_distance_m: 1350
+
+  A320:
+    name: Airbus A320
+    kind: narrow
+    v2_kt: 145
+    vref_kt: 137
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2500
+    cruise_tas_kt: 450
+    cruise_mach: 0.79
+    ceiling_ft: 39000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 3500
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2190
+    landing_distance_m: 1440
+
+  A20N:
+    name: Airbus A320neo
+    kind: narrow
+    v2_kt: 145
+    vref_kt: 135
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2200
+    cruise_tas_kt: 450
+    cruise_mach: 0.78
+    ceiling_ft: 39000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 250
+    takeoff_distance_m: 1951
+    landing_distance_m: 1650
+
+  A321:
+    name: Airbus A321
+    kind: narrow
+    v2_kt: 145
+    vref_kt: 141
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2500
+    cruise_tas_kt: 450
+    cruise_mach: 0.79
+    ceiling_ft: 41000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 2500
+    terminal_ias_kt: 225
+    takeoff_distance_m: 2210
+    landing_distance_m: 1600
+
+  A21N:
+    name: Airbus A321neo
+    kind: narrow
+    v2_kt: 145
+    vref_kt: 140
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2000
+    cruise_tas_kt: 450
+    cruise_mach: 0.78
+    ceiling_ft: 39000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1300
+    max_descent_fpm: 2500
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2150
+    landing_distance_m: 1850
+
+  A333:
+    name: Airbus A330-300
+    kind: wide
+    max_ias_kt: 330
+    v2_kt: 145
+    vref_kt: 140
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.80
+    climb_fpm: 2000
+    cruise_tas_kt: 475
+    cruise_mach: 0.81
+    ceiling_ft: 41000
+    descent_ias_kt: 290
+    descent_mach: 0.81
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 220
+    takeoff_distance_m: 2300
+    landing_distance_m: 1700
+
+  B738:
+    name: Boeing 737-800
+    kind: narrow
+    max_ias_kt: 340
+    rotate_deg: 10
+    v2_kt: 145
+    vref_kt: 147
+    initial_climb_ias_kt: 165
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 3000
+    cruise_tas_kt: 460
+    cruise_mach: 0.79
+    ceiling_ft: 41000
+    descent_ias_kt: 280
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 3500
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2300
+    landing_distance_m: 1600
+
+  B38M:
+    name: Boeing 737 MAX 8
+    kind: narrow
+    max_ias_kt: 340
+    rotate_deg: 10
+    v2_kt: 145
+    vref_kt: 145
+    initial_climb_ias_kt: 165
+    climb_ias_kt: 290
+    climb_mach: 0.78
+    climb_fpm: 2500
+    cruise_tas_kt: 453
+    cruise_mach: 0.79
+    ceiling_ft: 41000
+    descent_ias_kt: 290
+    descent_mach: 0.78
+    descent_fpm: 1500
+    max_descent_fpm: 3500
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2500
+    landing_distance_m: 1500
+
+  B763:
+    name: Boeing 767-300ER
+    kind: wide
+    max_ias_kt: 360
+    rotate_deg: 10
+    v2_kt: 160
+    vref_kt: 140
+    initial_climb_ias_kt: 190
+    climb_ias_kt: 290
+    climb_mach: 0.72
+    climb_fpm: 3000
+    cruise_tas_kt: 460
+    cruise_mach: 0.80
+    ceiling_ft: 45000
+    descent_ias_kt: 290
+    descent_mach: 0.72
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 230
+    takeoff_distance_m: 2900
+    landing_distance_m: 1800
+
+  B772:
+    name: Boeing 777-200
+    kind: wide
+    max_ias_kt: 330
+    min_turn_radius_m: 50
+    rotate_deg: 10
+    v2_kt: 170
+    vref_kt: 140
+    initial_climb_ias_kt: 200
+    climb_ias_kt: 300
+    climb_mach: 0.83
+    climb_fpm: 3000
+    cruise_tas_kt: 480
+    cruise_mach: 0.84
+    ceiling_ft: 43000
+    descent_ias_kt: 300
+    descent_mach: 0.75
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2900
+    landing_distance_m: 1700
+
+  B77W:
+    name: Boeing 777-300ER
+    kind: wide
+    max_ias_kt: 330
+    min_turn_radius_m: 50
+    rotate_deg: 10
+    v2_kt: 168
+    vref_kt: 149
+    initial_climb_ias_kt: 200
+    climb_ias_kt: 300
+    climb_mach: 0.83
+    climb_fpm: 3000
+    cruise_tas_kt: 490
+    cruise_mach: 0.84
+    ceiling_ft: 43000
+    descent_ias_kt: 300
+    descent_mach: 0.84
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 240
+    takeoff_distance_m: 3000
+    landing_distance_m: 1800
+
+  SU95:
+    name: Sukhoi Superjet 100
+    kind: regional
+    max_ias_kt: 308
+    rotate_deg: 12
+    v2_kt: 160
+    vref_kt: 130
+    initial_climb_ias_kt: 200
+    climb_ias_kt: 280
+    climb_mach: 0.76
+    climb_fpm: 2500
+    cruise_tas_kt: 450
+    cruise_mach: 0.78
+    ceiling_ft: 40000
+    descent_ias_kt: 280
+    descent_mach: 0.78
+    descent_fpm: 1000
+    max_descent_fpm: 2800
+    terminal_ias_kt: 250
+    takeoff_distance_m: 1731
+    landing_distance_m: 1400
+
+  E170:
+    name: Embraer 170
+    kind: regional
+    v2_kt: 138
+    vref_kt: 130
+    initial_climb_ias_kt: 190
+    climb_ias_kt: 300
+    climb_mach: 0.75
+    climb_fpm: 3400
+    cruise_tas_kt: 460
+    cruise_mach: 0.78
+    ceiling_ft: 41000
+    descent_ias_kt: 300
+    descent_mach: 0.76
+    descent_fpm: 2000
+    max_descent_fpm: 2600
+    terminal_ias_kt: 250
+    takeoff_distance_m: 1644
+    landing_distance_m: 1274
+
+  E190:
+    name: Embraer 190
+    kind: regional
+    v2_kt: 138
+    vref_kt: 131
+    initial_climb_ias_kt: 190
+    climb_ias_kt: 300
+    climb_mach: 0.75
+    climb_fpm: 3400
+    cruise_tas_kt: 460
+    cruise_mach: 0.78
+    ceiling_ft: 41000
+    descent_ias_kt: 250
+    descent_mach: 0.75
+    descent_fpm: 1600
+    max_descent_fpm: 2200
+    terminal_ias_kt: 230
+    takeoff_distance_m: 2056
+    landing_distance_m: 1323
+
+  E195:
+    name: Embraer 195
+    kind: regional
+    v2_kt: 140
+    vref_kt: 135
+    initial_climb_ias_kt: 190
+    climb_ias_kt: 300
+    climb_mach: 0.75
+    climb_fpm: 3000
+    cruise_tas_kt: 447
+    cruise_mach: 0.78
+    ceiling_ft: 41000
+    descent_ias_kt: 250
+    descent_mach: 0.76
+    descent_fpm: 1600
+    max_descent_fpm: 2500
+    terminal_ias_kt: 230
+    takeoff_distance_m: 1432
+    landing_distance_m: 1275
+
+  AT72: &atr72
+    name: ATR 72
+    kind: turboprop
+    v2_kt: 110
+    vref_kt: 120
+    initial_climb_ias_kt: 140
+    climb_ias_kt: 210
+    climb_fpm: 1500
+    cruise_tas_kt: 275
+    ceiling_ft: 25000
+    descent_ias_kt: 250
+    descent_fpm: 1500
+    max_descent_fpm: 1500
+    terminal_ias_kt: 200
+    takeoff_distance_m: 1500
+    landing_distance_m: 1100
+
+  AT76:
+    <<: *atr72
+    name: ATR 72-600
