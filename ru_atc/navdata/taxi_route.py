@@ -23,8 +23,9 @@
 Полосу прибытия тоже можно пересечь, вдоль неё — нет.
 
 Стоянка к сети не привязана. Подвод — к ближайшему достижимому узлу рулёжки в
-пределах ``JOIN_MAX_M``. Узел, у которого только рёбра ``runway``, стоянку не
-принимает, даже если он ближе. Более дальний узел внутри радиуса не берётся,
+пределах ``JOIN_MAX_M``. Узел, который касается ребра ``runway`` или лежит
+ближе ``RUNWAY_JOIN_CLEAR_M`` к оси ВПП, стоянку не принимает, даже если от него
+есть рулёжка и он ближе. Более дальний узел внутри радиуса не берётся,
 даже если прямая до него короче пути по графу. Точка без рёбер внутри радиуса
 сеть не закрывает.
 Если все связанные узлы дальше, берётся ближайшая группа; связный тупик радиус
@@ -69,6 +70,9 @@ JOIN_PRIORITY = 10_000.0
 HOLD_END_SLACK_M = 450.0
 # Узлы у порога, если у этого конца ВПП нет зоны 1204.
 THRESHOLD_SLACK_M = 80.0
+# Ширина ВПП в модели не хранится. 30 м — половина ряда 100 (60 м) на этих
+# полях, 20 м — запас на обочину. Ближе этого к оси стоянку не подводим.
+RUNWAY_JOIN_CLEAR_M = 30.0 + 20.0
 # Выталкивание, пока нет длины ВС из кинематики.
 PUSHBACK_M = 50.0
 # Нос дальше этого угла от узла — вперёд не выехать, нужен тягач.
@@ -84,6 +88,24 @@ _VIRTUAL = -1
 
 def _meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return haversine_km(lat1, lon1, lat2, lon2) * 1000.0
+
+
+def _segment_distance_m(lat: float, lon: float, lat1: float, lon1: float,
+                        lat2: float, lon2: float) -> float:
+    """Кратчайшее расстояние до отрезка оси, м. Короткий отрезок не ось."""
+    north1 = (lat1 - lat) * 111320.0
+    east1 = (lon1 - lon) * 111320.0 * math.cos(math.radians(lat))
+    north2 = (lat2 - lat) * 111320.0
+    east2 = (lon2 - lon) * 111320.0 * math.cos(math.radians(lat))
+    dx, dy = east2 - east1, north2 - north1
+    length_sq = dx * dx + dy * dy
+    if length_sq < 100.0 * 100.0:
+        return math.inf
+    # Точка стоянки — начало координат. t зажат на отрезке.
+    t = max(0.0, min(1.0, -(east1 * dx + north1 * dy) / length_sq))
+    east = east1 + t * dx
+    north = north1 + t * dy
+    return math.hypot(east, north)
 
 
 def _designator_heading(ident: str) -> Optional[float]:
@@ -229,12 +251,25 @@ class TaxiRouter:
         self.pushback_m = pushback_m
         self._axis: Dict[str, float] = {}
         self._threshold: Dict[str, Tuple[float, float]] = {}
+        self._centerlines: List[Tuple[float, float, float, float]] = []
+        seen_axes = set()
         for runway in runways:
             ident = (runway.ident or "").strip().upper()
             if not ident:
                 continue
             self._axis[ident] = float(runway.heading_true) % 360.0
             self._threshold[ident] = (runway.lat, runway.lon)
+            ends = (
+                (round(runway.lat, 6), round(runway.lon, 6)),
+                (round(runway.opposite_lat, 6), round(runway.opposite_lon, 6)),
+            )
+            if ends[0] == ends[1]:
+                continue
+            key = tuple(sorted(ends))
+            if key in seen_axes:
+                continue
+            seen_axes.add(key)
+            self._centerlines.append((runway.lat, runway.lon, runway.opposite_lat, runway.opposite_lon))
         self._taxi_nodes: Set[int] = set()
         self._runway_nodes: Set[int] = set()
         for edge in network.edges:
@@ -438,6 +473,18 @@ class TaxiRouter:
         """На узле есть осевая и нет ни одной рулёжки."""
         return node_id in self._runway_nodes and node_id not in self._taxi_nodes
 
+    def _off_runway(self, node: AptTaxiNode) -> bool:
+        """Узел не касается ребра ``runway`` и не лежит на полотне ВПП."""
+        if node.node_id in self._runway_nodes:
+            return False
+        return not self._on_pavement(node)
+
+    def _on_pavement(self, node: AptTaxiNode) -> bool:
+        for lat1, lon1, lat2, lon2 in self._centerlines:
+            if _segment_distance_m(node.lat, node.lon, lat1, lon1, lat2, lon2) <= RUNWAY_JOIN_CLEAR_M:
+                return True
+        return False
+
     def _join_pools(self, lat: float, lon: float):
         """Одна группа: узлы в пределах ``JOIN_MAX_M`` либо ближайшая, если все дальше.
 
@@ -450,13 +497,17 @@ class TaxiRouter:
             key=lambda item: item[0])
         if not ranked_all:
             return
-        # Подвод — к узлу с рулёжкой. Чистая осевая ближе перрона не перебивает.
-        # Точки без рёбер не прячут сеть, но и не заменяют её, если рулёжка есть.
-        taxi = [item for item in ranked_all if item[1].node_id in self._taxi_nodes]
+        # Подвод — к узлу рулёжки вне полосы. Осевая с одним выездом (ULLI, узел 75
+        # и ребро B4) ближе перрона не перебивает. Точки без рёбер сеть не прячут.
+        taxi = [item for item in ranked_all
+                if item[1].node_id in self._taxi_nodes and self._off_runway(item[1])]
         if taxi:
             ranked = taxi
         else:
-            ranked = [item for item in ranked_all if not self._runway_only(item[1].node_id)] or ranked_all
+            # Без рулёжки остаётся висячая точка (фрагмент без рёбер), не осевая.
+            ranked = [item for item in ranked_all if item[1].node_id not in self._runway_nodes]
+        if not ranked:
+            return
         nearest = ranked[0][0]
         cut = self.join_max_m if nearest <= self.join_max_m else nearest + JOIN_BAND_M
         pool = [node for dist, node in ranked if dist <= cut + 1e-6]
