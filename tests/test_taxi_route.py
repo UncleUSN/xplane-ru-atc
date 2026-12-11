@@ -1,0 +1,543 @@
+"""Маршрут руления: A*, односторонние рёбра, класс ширины, пересечение ВПП, hold short, выталкивание."""
+from pathlib import Path
+
+import pytest
+
+from ru_atc.airspace import angle_diff, bearing_deg, destination, haversine_km
+from ru_atc.navdata.cache import ensure_cache
+from ru_atc.navdata.parse_apt import (
+    AptRunway, AptStand, AptTaxiEdge, AptTaxiNode, AptTaxiZone, TaxiNetwork, parse_apt_file,
+    parse_apt_text, width_fits,
+)
+from ru_atc.navdata.taxi_route import PUSHBACK_M, TaxiRouter
+from tests.test_navdata import write_mini_xplane
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAGMENT = Path(__file__).resolve().parent / "fixtures" / "uuee_apt_fragment.dat"
+
+# Пороги мини-X-Plane (tests/test_navdata.py, Global Airports / Override).
+ULLI_10L = (59.80000000, 30.20000000)
+ULLI_28R = (59.80000000, 30.32000000)
+
+
+def _node(node_id, lat, lon, name=""):
+    return AptTaxiNode(node_id, lat, lon, "junc", name)
+
+
+def _edge(start, end, name, *, oneway=False, kind="taxiway", width="", zones=()):
+    return AptTaxiEdge(start, end, oneway, kind, width, name, list(zones))
+
+
+def _zone(kind, *runways):
+    return AptTaxiZone(kind, tuple(runways))
+
+
+def _stand(lat, lon, heading, name="1"):
+    return AptStand(lat, lon, heading, "gate", ("jets",), name)
+
+
+def _runway(ident, lat, lon, heading):
+    return AptRunway(ident, lat, lon, "", lat, lon, heading, 3000.0)
+
+
+def _router(nodes, edges, stands, runways=(), **kwargs):
+    return TaxiRouter(TaxiNetwork("TEST", nodes, edges, stands), runways, **kwargs)
+
+
+def _shift(lat, lon, bearing, meters):
+    return destination(lat, lon, bearing, meters / 1000.0)
+
+
+def _chain(route):
+    assert route.node_ids
+    pairs = list(zip(route.node_ids, route.node_ids[1:]))
+    assert [(link.start_id, link.end_id) for link in route.links] == pairs
+    for link in route.links:
+        if link.oneway:
+            assert (link.start_id, link.end_id) == (link.edge.start_id, link.edge.end_id)
+
+
+AIRPORTS = """
+1 628 0 0 UUEE Sheremetyevo
+1302 icao_id UUEE
+100 60.00 2 0 0.25 1 2 1 06C 54.99000000 37.00000000 0 0 3 0 1 1 24C 55.02000000 37.00000000 0 0 3 0 1 1
+1201 55.00000000 37.00000000 both 1
+1201 55.00300000 37.00000000 junc 2
+1201 55.00600000 37.00000000 both 3
+1201 55.00900000 37.00000000 both 4
+1202 1 2 twoway taxiway_e A
+1202 2 3 twoway taxiway_e B
+1202 3 4 twoway taxiway A
+1204 departure 24C
+1204 ils 24C
+1202 4 3 oneway runway 06C/24C
+1300 54.99980000 37.00010000 180.00 gate jets 1
+
+1 590 0 0 UUDD Domodedovo
+1302 icao_id UUDD
+100 60.00 2 0 0.25 1 2 1 14R 55.40000000 37.90000000 0 0 3 0 1 1 32L 55.43000000 37.90000000 0 0 3 0 1 1
+1201 55.41000000 37.90000000 both 1
+1201 55.41300000 37.90000000 junc 2
+1201 55.41600000 37.90000000 both 3
+1201 55.41900000 37.90000000 both 4
+1202 3 1 oneway taxiway_d CUT
+1202 1 2 oneway taxiway_d C
+1202 2 3 twoway taxiway_d D
+1202 3 4 twoway taxiway D
+1204 departure 14R
+1300 55.40980000 37.90000000 0.00 gate jets 5
+
+1 670 0 0 UUWW Vnukovo
+1302 icao_id UUWW
+100 60.00 2 0 0.25 1 2 1 06 55.59000000 37.26000000 0 0 3 0 1 1 24 55.62000000 37.26000000 0 0 3 0 1 1
+1201 55.60000000 37.26000000 both 1
+1201 55.60300000 37.26000000 junc 2
+1201 55.60600000 37.26000000 both 3
+1201 55.60900000 37.26000000 both 4
+1201 55.61200000 37.26000000 both 5
+1202 1 2 oneway taxiway M4
+1202 2 3 twoway taxiway M4
+1202 3 4 twoway taxiway M
+1204 departure 24
+1202 4 5 oneway taxiway Z
+1300 55.59980000 37.26000000 0.00 misc props 2
+1300 55.61220000 37.26000000 180.00 gate props 9
+
+1 79 0 0 ULLI Pulkovo
+1302 icao_id ULLI
+100 60.00 2 0 0.25 1 2 1 10L 59.80000000 30.20000000 0 0 3 0 1 1 28R 59.80000000 30.32000000 0 0 3 0 1 1
+100 60.00 2 0 0.25 1 2 1 01L 59.79000000 30.25000000 0 0 3 0 1 1 19R 59.83000000 30.25000000 0 0 3 0 1 1
+1201 59.80000000 30.25000000 both 1
+1201 59.80300000 30.25000000 junc 2
+1201 59.80600000 30.25000000 junc 3
+1201 59.80900000 30.25000000 both 4
+1201 59.81200000 30.25000000 both 5
+1202 1 4 twoway runway 01L/19R SHORTCUT
+1202 1 2 twoway taxiway_e A
+1202 2 3 twoway taxiway_e A
+1204 arrival 01L,19R
+1202 3 4 twoway taxiway_e B
+1202 4 5 twoway taxiway B
+1204 departure 28R
+1300 59.79980000 30.25000000 0.00 gate jets 1
+"""
+
+
+def _airports():
+    found = {item.icao: item for item in parse_apt_text(AIRPORTS)}
+    assert set(found) == {"UUEE", "UUDD", "UUWW", "ULLI"}
+    return found
+
+
+def test_oneway_edge_is_not_taken_backwards():
+    """Короткий обратный ход односторонний: путь идёт длинной двусторонней рулёжкой."""
+    nodes = [
+        _node(1, 55.000, 37.0), _node(2, 55.006, 37.0), _node(3, 55.003, 37.0), _node(4, 55.0033, 37.0),
+    ]
+    edges = [
+        _edge(1, 2, "A"), _edge(2, 3, "A"),
+        _edge(3, 1, "SHORT", oneway=True),
+        _edge(3, 4, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(54.9998, 37.0, 0.0)
+    route = _router(nodes, edges, [stand], [_runway("24", 55.01, 37.0, 0.0)]).to_runway(stand, "24")
+    assert route is not None
+    _chain(route)
+    assert route.node_ids == (1, 2, 3)
+    assert route.taxiways == ("A",)
+    assert "SHORT" not in route.taxiways
+    assert route.hold_shorts[-1].node_id == 3 and route.hold_shorts[-1].role == "destination"
+
+
+def test_runway_along_is_forbidden_even_when_it_is_shorter():
+    """Пустая ширина ребра runway не пускает вдоль полосы, хотя класс A на него «влезает»."""
+    lat, lon = 55.0, 37.0
+    along = _shift(lat, lon, 90, 500)
+    hold = _shift(along[0], along[1], 0, 80)
+    end = _shift(hold[0], hold[1], 0, 40)
+    detour = _shift(lat, lon, 0, 800)
+    nodes = [
+        _node(1, lat, lon), _node(2, *along), _node(3, *detour), _node(4, *hold), _node(5, *end),
+    ]
+    edges = [
+        _edge(1, 2, "09/27", kind="runway"),
+        _edge(2, 4, "B"),
+        _edge(1, 3, "A"), _edge(3, 4, "A"),
+        _edge(4, 5, "HOT", zones=(_zone("departure", "24C"),)),
+    ]
+    stand = _stand(*_shift(lat, lon, 180, 20), 0.0)
+    route = _router(
+        nodes, edges, [stand], [_runway("09", lat, lon, 90.0), _runway("24C", end[0], end[1], 60.0)],
+    ).to_runway(stand, "24C", width="A")
+    assert route is not None
+    _chain(route)
+    assert route.node_ids == (1, 3, 4)
+    assert route.taxiways == ("A",)
+    assert all(link.kind != "runway" for link in route.links)
+    assert route.phrase == "рулите к предварительному старту ВПП 24 центральная по Альфа"
+    assert route.phrase_speech == (
+        "рулите к предварительному старту вэ пэ пэ двадцать четыре центральная по альфа")
+
+
+def test_short_runway_jog_is_a_crossing():
+    """Короткий кусок осевой между рулёжками — пересечение, длинный объезд не нужен."""
+    lat, lon = 55.0, 37.0
+    n2 = _shift(lat, lon, 90, 300)
+    n3 = _shift(n2[0], n2[1], 90, 40)
+    n4 = _shift(n3[0], n3[1], 90, 300)
+    end = _shift(n4[0], n4[1], 90, 40)
+    far = _shift(lat, lon, 0, 700)
+    nodes = [
+        _node(1, lat, lon), _node(2, *n2), _node(3, *n3), _node(4, *n4), _node(5, *end), _node(6, *far),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "09/27", kind="runway"),
+        _edge(3, 4, "B"),
+        _edge(1, 6, "Z"), _edge(6, 3, "Z"),
+        _edge(4, 5, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(*_shift(lat, lon, 180, 20), 0.0)
+    route = _router(
+        nodes, edges, [stand], [_runway("09", lat, lon, 90.0), _runway("24", end[0], end[1], 90.0)],
+    ).to_runway(stand, "24")
+    assert route is not None
+    _chain(route)
+    assert [link.kind for link in route.links].count("runway") == 1
+    assert "Z" not in route.taxiways
+    assert route.taxiways == ("A", "B")
+    crossing = [item for item in route.hold_shorts if item.role == "crossing"]
+    assert len(crossing) == 1 and crossing[0].node_id == 2 and crossing[0].runway == "09"
+    assert route.hold_shorts[-1].role == "destination" and route.hold_shorts[-1].node_id == 4
+    assert "перед ВПП 09 ожидать" in route.phrase
+    assert "ноль девять" in route.phrase_speech
+
+
+def test_two_runway_edges_in_a_row_are_not_a_crossing():
+    """Два коротких куска осевой подряд — уже руление вдоль. Берётся объезд по рулёжке."""
+    lat, lon = 55.0, 37.0
+    n1 = _shift(lat, lon, 0, 400)
+    n2 = _shift(n1[0], n1[1], 90, 40)
+    n3 = _shift(n2[0], n2[1], 90, 40)
+    stub = _shift(n2[0], n2[1], 0, 30)
+    bend = _shift(n1[0], n1[1], 0, 250)
+    hold = _shift(n3[0], n3[1], 90, 400)
+    runway_end = _shift(hold[0], hold[1], 0, 40)
+    nodes = [
+        _node(1, lat, lon), _node(2, *n1), _node(3, *n2), _node(4, *n3),
+        _node(5, *stub), _node(6, *bend), _node(7, *hold), _node(8, *runway_end),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "09/27", kind="runway"),
+        _edge(3, 4, "09/27", kind="runway"),
+        _edge(3, 5, "STUB"),
+        _edge(2, 6, "C"), _edge(6, 4, "C"),
+        _edge(4, 7, "B"),
+        _edge(7, 8, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(*_shift(lat, lon, 180, 20), 0.0)
+    route = _router(
+        nodes, edges, [stand], [_runway("09", lat, lon, 90.0), _runway("24", runway_end[0], runway_end[1], 0.0)],
+    ).to_runway(stand, "24")
+    assert route is not None
+    _chain(route)
+    assert all(link.kind != "runway" for link in route.links)
+    assert route.taxiways == ("A", "C", "B")
+    assert route.node_ids[-1] == 7
+
+
+def test_hold_short_end_follows_the_direction_of_travel():
+    """Одна и та же зона 1204: с запада держим западный конец, с востока — восточный."""
+    nodes = [
+        _node(1, 55.0, 37.000), _node(2, 55.0, 37.005),
+        _node(3, 55.0, 37.006), _node(4, 55.0, 37.011),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "HOT", zones=(_zone("departure", "24C"), _zone("ils", "24C"))),
+        _edge(3, 4, "B"),
+    ]
+    west = _stand(55.0, 36.9997, 90.0, "W")
+    east = _stand(55.0, 37.0113, 270.0, "E")
+    router = _router(nodes, edges, [west, east], [_runway("24C", 55.01, 37.0055, 360.0)])
+    to_west = router.to_runway(west, "24C")
+    to_east = router.to_runway(east, "24C")
+    assert to_west is not None and to_east is not None
+    assert to_west.node_ids == (1, 2)
+    assert to_east.node_ids == (4, 3)
+    assert to_west.hold_shorts[-1].node_id == 2
+    assert to_east.hold_shorts[-1].node_id == 3
+    assert all(link.name != "HOT" for link in to_west.links + to_east.links)
+    assert to_west.phrase == "рулите к предварительному старту ВПП 24 центральная по Альфа"
+    assert to_east.taxiways == ("B",)
+
+
+def test_width_class_picks_a_wider_taxiway_or_fails():
+    nodes = [
+        _node(1, 55.0, 37.0), _node(2, 55.003, 37.0), _node(3, 55.006, 37.0),
+        _node(4, 55.003, 37.008), _node(5, 55.0063, 37.0),
+    ]
+    edges = [
+        _edge(1, 2, "C", width="C"), _edge(2, 3, "C", width="C"),
+        _edge(1, 4, "E", width="E"), _edge(4, 3, "E", width="E"),
+        _edge(3, 5, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(54.9998, 37.0, 0.0)
+    router = _router(nodes, edges, [stand], [_runway("24", 55.02, 37.0, 0.0)])
+    narrow = router.to_runway(stand, "24", width="C")
+    wide = router.to_runway(stand, "24", width="D")
+    assert narrow is not None and narrow.taxiways == ("C",)
+    assert wide is not None and wide.taxiways == ("E",)
+    assert wide.distance_m > narrow.distance_m
+    assert router.to_runway(stand, "24", width="F") is None
+
+
+def test_stand_joins_a_reachable_node_not_the_dead_end_in_front():
+    nodes = [
+        _node(1, 55.0003, 37.0),
+        _node(2, 55.0, 37.002),
+        _node(3, 55.004, 37.002),
+        _node(4, 55.0043, 37.002),
+    ]
+    edges = [
+        _edge(2, 3, "A"),
+        _edge(3, 4, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(55.0, 37.0, 90.0)
+    route = _router(nodes, edges, [stand], [_runway("24", 55.01, 37.002, 0.0)]).to_runway(stand, "24")
+    assert route is not None
+    assert route.join_node_id == 2
+    assert 1 not in route.node_ids
+    assert route.pushback is None
+    assert route.points[0].role == "stand"
+
+
+def test_pushback_when_the_nose_points_away_from_the_node():
+    lat, lon = 55.0, 37.0
+    node = _shift(lat, lon, 180, 80)
+    hold = _shift(node[0], node[1], 180, 400)
+    end = _shift(hold[0], hold[1], 180, 40)
+    nodes = [_node(1, *node), _node(2, *hold), _node(3, *end)]
+    edges = [_edge(1, 2, "A"), _edge(2, 3, "HOT", zones=(_zone("departure", "24"),))]
+    stand = _stand(lat, lon, 0.0)
+    route = _router(nodes, edges, [stand], [_runway("24", end[0], end[1], 180.0)]).to_runway(stand, "24")
+    assert route is not None and route.pushback is not None
+    expected = _shift(lat, lon, 180, PUSHBACK_M)
+    assert route.pushback.distance_m == pytest.approx(PUSHBACK_M)
+    assert (route.pushback.lat, route.pushback.lon) == pytest.approx(expected)
+    assert route.pushback.motion_heading == pytest.approx(180.0)
+    assert route.pushback.nose_heading == pytest.approx(0.0)
+    assert route.pushback.end_heading == pytest.approx(180.0, abs=1.0)
+    assert [point.role for point in route.points[:2]] == ["stand", "pushback"]
+
+
+def test_pushback_stops_at_a_node_that_lies_just_behind():
+    lat, lon = 55.0, 37.0
+    node = _shift(lat, lon, 180, 30)
+    hold = _shift(node[0], node[1], 180, 400)
+    end = _shift(hold[0], hold[1], 180, 40)
+    nodes = [_node(1, *node), _node(2, *hold), _node(3, *end)]
+    edges = [_edge(1, 2, "A"), _edge(2, 3, "HOT", zones=(_zone("departure", "24"),))]
+    stand = _stand(lat, lon, 0.0)
+    route = _router(nodes, edges, [stand], [_runway("24", end[0], end[1], 180.0)]).to_runway(stand, "24")
+    assert route is not None and route.pushback is not None
+    assert route.pushback.distance_m == pytest.approx(30.0, abs=0.5)
+    assert haversine_km(route.pushback.lat, route.pushback.lon, node[0], node[1]) * 1000 < 1.0
+
+
+def test_no_pushback_when_the_nose_already_points_at_the_node():
+    lat, lon = 55.0, 37.0
+    node = _shift(lat, lon, 180, 40)
+    hold = _shift(node[0], node[1], 180, 400)
+    end = _shift(hold[0], hold[1], 180, 40)
+    nodes = [_node(1, *node), _node(2, *hold), _node(3, *end)]
+    edges = [_edge(1, 2, "M4"), _edge(2, 3, "HOT", zones=(_zone("departure", "24"),))]
+    stand = _stand(lat, lon, 180.0)
+    route = _router(nodes, edges, [stand], [_runway("24", end[0], end[1], 180.0)]).to_runway(stand, "24")
+    assert route is not None
+    assert route.pushback is None
+    assert [point.role for point in route.points[:2]] == ["stand", "taxi"]
+    assert route.phrase.endswith("по Майк 4")
+    assert route.phrase_speech.endswith("по майк четыре")
+
+
+def test_inbound_avoids_the_arrival_runway_and_names_the_stand():
+    nodes = [
+        _node(1, 55.0, 37.0), _node(2, 55.003, 37.0), _node(3, 55.006, 37.0),
+        _node(4, 55.0, 37.01),
+    ]
+    edges = [
+        _edge(1, 3, "06/24", kind="runway"),
+        _edge(1, 2, "A"), _edge(2, 3, "B"),
+    ]
+    stand = _stand(55.0062, 37.0, 0.0, "12")
+    route = _router(
+        nodes, edges, [stand], [_runway("06", 55.0, 37.0, 60.0), _runway("24", 55.01, 37.0, 240.0)],
+    ).to_stand(1, stand, arrival_runway="24")
+    assert route is not None
+    _chain(route)
+    assert route.node_ids == (1, 2, 3)
+    assert all(link.kind != "runway" for link in route.links)
+    assert route.taxiways == ("A", "B")
+    assert route.pushback is None
+    assert route.points[-1].role == "stand"
+    assert route.phrase == "рулите на стоянку 12 по Альфа, Браво"
+    assert route.phrase_speech == "рулите на стоянку двенадцать по альфа, браво"
+    assert route.hold_shorts == ()
+
+
+def test_unknown_stand_or_runway_has_no_route():
+    nodes = [_node(1, 55.0, 37.0), _node(2, 55.003, 37.0)]
+    edges = [_edge(1, 2, "A")]
+    stand = _stand(54.9998, 37.0, 0.0, "1")
+    router = _router(nodes, edges, [stand])
+    assert router.to_runway("нет", "24") is None
+    assert router.to_runway(stand, "24") is None
+    assert router.to_runway(stand, "") is None
+    assert router.to_stand(9, stand) is None
+
+
+def test_four_airports_stand_to_runway():
+    airports = _airports()
+
+    uuee = TaxiRouter.from_airport(airports["UUEE"]).to_runway("1", "24C")
+    assert uuee is not None
+    _chain(uuee)
+    assert uuee.node_ids == (1, 2, 3)
+    assert uuee.taxiways == ("A", "B")
+    assert uuee.hold_shorts[-1].node_id == 3 and uuee.hold_shorts[-1].runway == "24C"
+    assert all(link.kind != "runway" for link in uuee.links)
+    assert uuee.pushback is not None and uuee.pushback.nose_heading == pytest.approx(180.0)
+    assert uuee.pushback.motion_heading == pytest.approx(0.0)
+    assert uuee.phrase == "рулите к предварительному старту ВПП 24 центральная по Альфа, Браво"
+    assert uuee.phrase_speech == (
+        "рулите к предварительному старту вэ пэ пэ двадцать четыре центральная по альфа, браво")
+    # 06C — та же полоса: зона 24C держит и её, на осевую не выезжаем.
+    opposite = TaxiRouter.from_airport(airports["UUEE"]).to_runway("1", "06C")
+    assert opposite is not None and opposite.node_ids[-1] == 3
+    assert TaxiRouter.from_airport(airports["UUEE"]).to_runway("1", "24C", width="F") is None
+
+    uddd = TaxiRouter.from_airport(airports["UUDD"]).to_runway("5", "14R", width="C")
+    assert uddd is not None
+    _chain(uddd)
+    assert uddd.node_ids == (1, 2, 3)
+    assert uddd.taxiways == ("C", "D")
+    assert "CUT" not in uddd.taxiways
+    assert uddd.hold_shorts[-1].node_id == 3
+    assert TaxiRouter.from_airport(airports["UUDD"]).to_runway("5", "14R", width="E") is None
+
+    uuww = TaxiRouter.from_airport(airports["UUWW"])
+    forward = uuww.to_runway("2", "24")
+    assert forward is not None
+    _chain(forward)
+    assert forward.node_ids == (1, 2, 3)
+    assert forward.taxiways == ("M4",)
+    assert forward.phrase.endswith("по Майк 4")
+    assert forward.phrase_speech.endswith("по майк четыре")
+    assert uuww.to_runway("9", "24") is None
+
+    ulli = TaxiRouter.from_airport(airports["ULLI"]).to_runway("1", "28R")
+    assert ulli is not None
+    _chain(ulli)
+    assert ulli.node_ids == (1, 2, 3, 4)
+    assert ulli.taxiways == ("A", "B")
+    assert all(link.kind != "runway" for link in ulli.links)
+    crossing = [item for item in ulli.hold_shorts if item.role == "crossing"]
+    assert len(crossing) == 1 and crossing[0].node_id == 2 and crossing[0].runway == "01L"
+    assert ulli.hold_shorts[-1].node_id == 4 and ulli.hold_shorts[-1].role == "destination"
+    assert ulli.phrase == (
+        "рулите к предварительному старту ВПП 28 правая по Альфа, "
+        "перед ВПП 01 левая ожидать, Браво")
+    assert ulli.phrase_speech == (
+        "рулите к предварительному старту вэ пэ пэ двадцать восемь правая по альфа, "
+        "перед вэ пэ пэ ноль один левая ожидать, браво")
+
+
+def test_uuee_fragment_joins_the_named_stop():
+    """Фрагмент apt.dat: один узел 06C/24C_stop у порога 24C, рёбер нет."""
+    airport = list(parse_apt_file(FRAGMENT))[0]
+    router = TaxiRouter.from_airport(airport)
+    stop = router.network.nodes_named("06C/24C_stop")[0]
+    for name in ("1", "12"):
+        route = router.to_runway(name, "24C")
+        assert route is not None
+        assert route.node_ids == (stop.node_id,)
+        assert route.join_node_id == stop.node_id
+        assert route.links == () and route.taxiways == ()
+        assert route.hold_shorts[-1].role == "destination"
+        assert route.phrase == "рулите к предварительному старту ВПП 24 центральная"
+        assert route.phrase_speech == (
+            "рулите к предварительному старту вэ пэ пэ двадцать четыре центральная")
+        stand = router.network.stand_named(name)
+        bearing = bearing_deg(stand.lat, stand.lon, stop.lat, stop.lon)
+        if angle_diff(stand.heading, bearing) > 90.0:
+            assert route.pushback is not None
+        else:
+            assert route.pushback is None
+    assert router.to_runway("1", "27L") is None
+
+
+def test_sample_cache_routes_for_uuee_uudd_uuww_ulli(tmp_path):
+    """Учебное дерево X-Plane: UUEE из перекрытия, ULLI/UUDD/UUWW из Global Airports."""
+    write_mini_xplane(tmp_path)
+    cache, _rebuilt, _sources = ensure_cache(tmp_path, tmp_path / "cache" / "nav.sqlite")
+
+    def runways_of(icao):
+        rows = []
+        for row in cache.runways(icao):
+            rows.append(AptRunway(
+                row["ident"], row["lat"], row["lon"], row["opposite"] or "",
+                0.0, 0.0, row["heading_true"] or 0.0, row["length_m"] or 0.0))
+        return rows
+
+    uuee_net = cache.taxi_network("UUEE")
+    uuee = TaxiRouter(uuee_net, runways_of("UUEE"))
+    out = uuee.to_runway("1", "24C", width="C")
+    assert out is not None
+    _chain(out)
+    # Ребро A целиком в зоне 24C, поэтому предварительный — узел 8, до въезда в зону.
+    # Осевая 7→8 односторонняя и в маршрут не входит.
+    assert out.node_ids == (8,)
+    assert out.links == ()
+    assert out.hold_shorts[-1].node_id == 8 and out.hold_shorts[-1].runway == "24C"
+    assert "по " not in out.phrase
+    same_strip = uuee.to_runway("12", "06C")
+    assert same_strip is not None and same_strip.node_ids[-1] == 8
+    assert uuee.to_runway("1", "24C", width="E") is None
+
+    ulli_net = cache.taxi_network("ULLI")
+    ulli = TaxiRouter(ulli_net, runways_of("ULLI"))
+
+    def closest(lat, lon):
+        return min(ulli_net.nodes.values(), key=lambda node: haversine_km(node.lat, node.lon, lat, lon)).node_id
+
+    to_28 = ulli.to_runway("1", "28R")
+    to_10 = ulli.to_runway("1", "10L")
+    assert to_28 is not None and to_28.node_ids[-1] == closest(*ULLI_28R) == 1
+    assert to_10 is not None and to_10.node_ids[-1] == closest(*ULLI_10L) == 0
+    assert all(link.kind != "runway" for link in to_28.links + to_10.links)
+
+    uddd_net = cache.taxi_network("UUDD")
+    node0 = next(node for node in uddd_net.nodes.values() if node.node_id == 0)
+    uddd = TaxiRouter(uddd_net, [_runway("14R", node0.lat, node0.lon, 140.0)])
+    uddd_route = uddd.to_runway("1", "14R")
+    assert uddd_route is not None
+    _chain(uddd_route)
+    assert uddd_route.node_ids[-1] == 0
+    assert all(width_fits(link.width, "") for link in uddd_route.links)
+    limited = uddd.to_runway("1", "14R", width="C")
+    if limited is not None:
+        assert all(width_fits(link.width, "C") for link in limited.links)
+
+    uuww_net = cache.taxi_network("UUWW")
+    node1 = next(node for node in uuww_net.nodes.values() if node.node_id == 1)
+    uuww = TaxiRouter(uuww_net, [_runway("24", node1.lat, node1.lon, 240.0)])
+    uuww_route = uuww.to_runway("2", "24")
+    assert uuww_route is not None
+    _chain(uuww_route)
+    # Узлы 0 и 1 стоят ближе 80 м друг к другу, поэтому оба годятся как предварительный.
+    assert uuww_route.node_ids[-1] in (0, 1)
+    assert uuww_route.stand_name == "2"
+    assert all(link.kind != "runway" for link in uuww_route.links)
+    cache.close()
