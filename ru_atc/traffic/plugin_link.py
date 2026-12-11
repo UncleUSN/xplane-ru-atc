@@ -510,6 +510,52 @@ def tcas_occupied_message(status: dict | None) -> str | None:
     return f"Трафик занят плагином {owner}, отключите его или выключите трафик RU ATC"
 
 
+def canonical_plugin_version(value: str) -> str:
+    """Номер для сравнения: крайние пробелы сняты, один ведущий ``v`` перед цифрой тоже.
+
+    ``v0.3.3-beta``, ``V0.3.3-beta`` и ``  0.3.3-beta`` — тот же номер, что ``0.3.3-beta``.
+    Пробел внутри строки и вторая буква ``v`` остаются: это уже другой текст.
+    """
+    text = value.strip()
+    if text[:1] in ("v", "V"):
+        rest = text[1:].lstrip()
+        if rest[:1].isdigit():
+            return rest
+    return text
+
+
+def plugin_version_warning(status: dict | None, app_version: str | None = None) -> str | None:
+    """Текст, если плагин назвал не ту версию, что у программы.
+
+    Нет ключа ``plugin_version`` — старый кадр: предупреждения нет, сессия жива.
+    Нестроковое значение тоже молчит: кадр не рвём. Пустая строка и любая другая
+    строка, кроме номера программы, — предупреждение. Голос из-за него не останавливается.
+    Номер программы — ``ru_atc.__version__``, если свой не передали.
+    Крайние пробелы и один префикс ``v`` перед цифрой расхождением не считаются.
+    """
+    if not isinstance(status, dict) or "plugin_version" not in status:
+        return None
+    reported = status.get("plugin_version")
+    if not isinstance(reported, str):
+        return None
+    expected = app_version
+    if expected is None:
+        from ru_atc import __version__
+
+        expected = __version__
+    if not isinstance(expected, str):
+        return None
+    got = canonical_plugin_version(reported)
+    want = canonical_plugin_version(expected)
+    if got == want:
+        return None
+    shown = got if got else "пусто"
+    return (
+        f"Версия плагина {shown} не совпадает с программой {want}. "
+        "Голос диспетчера работает."
+    )
+
+
 def csl_names_from_status(status: dict | None) -> list[str] | None:
     """Имена пакетов, если поле есть и это массив строк. Иначе None."""
     if not isinstance(status, dict) or "csl_names" not in status:

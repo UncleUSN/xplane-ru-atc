@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <set>
 #include <sstream>
@@ -606,6 +607,24 @@ void TestEmitAndPort() {
     const auto ack = nlohmann::json::parse(ruatc::EmitHelloAck(kSession, kPlugin, 2, false));
     Expect(ack["op"] == "hello_ack" && ack["v"] == 1 && ack["v_ok"] == false, "hello_ack");
     Expect(ack["plugin_version"] == ruatc::kPluginVersion && ack["supported"][0] == 1, "version in ack");
+    {
+        std::ifstream version_file(RU_ATC_INIT_PY, std::ios::binary);
+        Expect(static_cast<bool>(version_file), "ru_atc/__init__.py");
+        const std::string version_text((std::istreambuf_iterator<char>(version_file)),
+                                        std::istreambuf_iterator<char>());
+        const std::string marker = "__version__ = \"";
+        const auto at = version_text.find(marker);
+        Expect(at != std::string::npos, "__version__ assignment");
+        std::string program;
+        if (at != std::string::npos) {
+            const auto begin = at + marker.size();
+            const auto end = version_text.find('"', begin);
+            if (end != std::string::npos) {
+                program = version_text.substr(begin, end - begin);
+            }
+        }
+        Expect(!program.empty() && program == ruatc::kPluginVersion, "plugin_version is ru_atc __version__");
+    }
     Expect(ack["plugin"] == "ru-atc-traffic", "plugin name");
 
     ruatc::StatusView view;

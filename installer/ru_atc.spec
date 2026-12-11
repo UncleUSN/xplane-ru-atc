@@ -33,6 +33,10 @@ datas = [
     (str(root / "CHANGELOG.md"), "."),
     (str(root / "ru_atc" / "assets" / "atc_female.png"), "ru_atc/assets"),
     (str(root / "ru_atc" / "assets" / "atc_male.png"), "ru_atc/assets"),
+    # config.traffic читает constants.json ещё при импорте. В exe путь —
+    # _internal/plugin/protocol/v1, тот же parents[2], что у plugin_link.py.
+    (str(root / "plugin" / "protocol" / "v1" / "constants.json"), "plugin/protocol/v1"),
+    (str(root / "plugin" / "protocol" / "v1" / "envelope.schema.json"), "plugin/protocol/v1"),
 ]
 missing = [src for src, _dest in datas if not Path(src).is_file()]
 if missing:
