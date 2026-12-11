@@ -1,4 +1,5 @@
 """Маршрут руления: A*, односторонние рёбра, класс ширины, пересечение ВПП, hold short, выталкивание."""
+import time
 from pathlib import Path
 
 import pytest
@@ -413,9 +414,11 @@ def test_four_airports_stand_to_runway():
     assert uuee.phrase == "рулите к предварительному старту ВПП 24 центральная по Альфа, Браво"
     assert uuee.phrase_speech == (
         "рулите к предварительному старту вэ пэ пэ двадцать четыре центральная по альфа, браво")
-    # 06C — та же полоса: зона 24C держит и её, на осевую не выезжаем.
+    # 06C — другой конец. Зона 24C его предварительным не становится:
+    # у 06C своей зоны нет, держим ближайший к её порогу узел и на осевую не выезжаем.
     opposite = TaxiRouter.from_airport(airports["UUEE"]).to_runway("1", "06C")
-    assert opposite is not None and opposite.node_ids[-1] == 3
+    assert opposite is not None and opposite.node_ids[-1] == 1
+    assert all(link.kind != "runway" for link in opposite.links)
     assert TaxiRouter.from_airport(airports["UUEE"]).to_runway("1", "24C", width="F") is None
 
     uddd = TaxiRouter.from_airport(airports["UUDD"]).to_runway("5", "14R", width="C")
@@ -502,8 +505,10 @@ def test_sample_cache_routes_for_uuee_uudd_uuww_ulli(tmp_path):
     assert out.links == ()
     assert out.hold_shorts[-1].node_id == 8 and out.hold_shorts[-1].runway == "24C"
     assert "по " not in out.phrase
+    # 06C — другой конец: зона висит на осевой 7→8, предварительный — узел 7, не зона 24C.
     same_strip = uuee.to_runway("12", "06C")
-    assert same_strip is not None and same_strip.node_ids[-1] == 8
+    assert same_strip is not None and same_strip.node_ids[-1] == 7
+    assert all(link.kind != "runway" for link in same_strip.links)
     assert uuee.to_runway("1", "24C", width="E") is None
 
     ulli_net = cache.taxi_network("ULLI")
@@ -541,3 +546,274 @@ def test_sample_cache_routes_for_uuee_uudd_uuww_ulli(tmp_path):
     assert uuww_route.stand_name == "2"
     assert all(link.kind != "runway" for link in uuww_route.links)
     cache.close()
+
+
+def test_opposite_runway_end_is_not_the_hold_short():
+    """Зона 06C ближе стоянки, но вылет с 24C кончается у зоны 24C, не у противоположного конца."""
+    lat, lon = 55.0, 37.0
+    north = _shift(lat, lon, 0, 200)
+    north_end = _shift(north[0], north[1], 0, 40)
+    south = _shift(lat, lon, 180, 800)
+    south_end = _shift(south[0], south[1], 180, 40)
+    nodes = [
+        _node(1, lat, lon), _node(2, *north), _node(3, *north_end),
+        _node(4, *south), _node(5, *south_end),
+    ]
+    edges = [
+        _edge(1, 2, "N"),
+        _edge(2, 3, "HOT06", zones=(_zone("departure", "06C"),)),
+        _edge(1, 4, "S"),
+        _edge(4, 5, "HOT24", zones=(_zone("departure", "24C"),)),
+    ]
+    stand = _stand(*_shift(lat, lon, 180, 20), 0.0)
+    router = _router(nodes, edges, [stand], [
+        _runway("06C", north_end[0], north_end[1], 0.0),
+        _runway("24C", south_end[0], south_end[1], 180.0),
+    ])
+    to_24 = router.to_runway(stand, "24C")
+    to_06 = router.to_runway(stand, "06C")
+    assert to_24 is not None and to_06 is not None
+    assert to_24.node_ids[-1] == 4 and to_24.taxiways == ("S",)
+    assert to_06.node_ids[-1] == 2 and to_06.taxiways == ("N",)
+    assert to_24.hold_shorts[-1].runway == "24C"
+    assert to_06.hold_shorts[-1].runway == "06C"
+
+
+def test_ils_zone_at_the_far_end_does_not_replace_the_departure_hold():
+    """Зона ILS у противоположного конца не обрывает маршрут: предварительный — у порога 24C."""
+    lat, lon = 55.0, 37.0
+    near = _shift(lat, lon, 0, 180)
+    near_end = _shift(near[0], near[1], 0, 40)
+    far = _shift(lat, lon, 180, 900)
+    far_end = _shift(far[0], far[1], 180, 40)
+    nodes = [
+        _node(1, lat, lon), _node(2, *near), _node(3, *near_end),
+        _node(4, *far), _node(5, *far_end),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "A", zones=(_zone("ils", "24C"),)),
+        _edge(3, 4, "B"),
+        _edge(4, 5, "DEP", zones=(_zone("departure", "24C"),)),
+    ]
+    stand = _stand(*_shift(lat, lon, 180, 15), 0.0)
+    route = _router(
+        nodes, edges, [stand], [_runway("24C", far_end[0], far_end[1], 180.0)],
+    ).to_runway(stand, "24C")
+    assert route is not None
+    _chain(route)
+    assert route.node_ids[-1] == 4
+    assert "DEP" not in route.taxiways
+    assert route.taxiways == ("A", "B")
+    assert route.distance_m < 5000
+
+
+def test_runway_node_is_not_a_hold_short_without_a_zone():
+    """Без 1204 предварительный — узел рулёжки у порога, а не первый узел осевой."""
+    lat, lon = 55.0, 37.0
+    cross = _shift(lat, lon, 90, 400)
+    along = _shift(cross[0], cross[1], 90, 700)
+    thr = _shift(along[0], along[1], 90, 40)
+    side = _shift(along[0], along[1], 0, 70)
+    parallel = _shift(lat, lon, 0, 250)
+    nodes = [
+        _node(1, lat, lon), _node(2, *cross), _node(3, *along), _node(4, *side),
+        _node(5, *parallel),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "09/27", kind="runway"),
+        _edge(1, 5, "P"),
+        _edge(5, 4, "P"),
+        _edge(4, 3, "B"),
+    ]
+    stand = _stand(*_shift(lat, lon, 270, 20), 90.0)
+    route = _router(
+        nodes, edges, [stand], [_runway("09", lat, lon, 90.0), _runway("27", thr[0], thr[1], 270.0)],
+    ).to_runway(stand, "27")
+    assert route is not None
+    _chain(route)
+    assert all(link.kind != "runway" for link in route.links)
+    assert route.node_ids[-1] == 4
+    assert 2 not in route.node_ids
+    assert route.taxiways == ("P",)
+
+
+def test_second_crossing_after_short_taxiway_segments():
+    """Узлы рулёжки ближе 100 м не оставляют борт «на полосе»: второе пересечение берётся."""
+    lat, lon = 55.0, 37.0
+    a = (lat, lon)
+    b = _shift(*a, 90, 80)
+    c = _shift(*b, 90, 40)
+    d = _shift(*c, 90, 40)
+    e = _shift(*d, 90, 40)
+    f = _shift(*e, 90, 40)
+    g = _shift(*f, 90, 200)
+    end = _shift(*g, 90, 40)
+    far = _shift(*a, 0, 1600)
+    far2 = _shift(*g, 0, 1600)
+    nodes = [
+        _node(1, *a), _node(2, *b), _node(3, *c), _node(4, *d), _node(5, *e),
+        _node(6, *f), _node(7, *g), _node(8, *end), _node(9, *far), _node(10, *far2),
+    ]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "09/27", kind="runway"),
+        _edge(3, 4, "B"),
+        _edge(4, 5, "B"),
+        _edge(5, 6, "01/19", kind="runway"),
+        _edge(6, 7, "C"),
+        _edge(7, 8, "HOT", zones=(_zone("departure", "24"),)),
+        _edge(1, 9, "Z"), _edge(9, 10, "Z"), _edge(10, 7, "Z"),
+    ]
+    stand = _stand(*_shift(*a, 270, 25), 90.0)
+    route = _router(nodes, edges, [stand], [
+        _runway("09", a[0], a[1], 90.0),
+        _runway("01", e[0], e[1], 90.0),
+        _runway("24", end[0], end[1], 90.0),
+    ]).to_runway(stand, "24")
+    assert route is not None
+    _chain(route)
+    assert route.join_node_id == 1
+    assert [link.kind for link in route.links].count("runway") == 2
+    assert "Z" not in route.taxiways
+    crossings = [item for item in route.hold_shorts if item.role == "crossing"]
+    assert [item.node_id for item in crossings] == [2, 5]
+    assert route.hold_shorts[-1].node_id == 7 and route.hold_shorts[-1].role == "destination"
+    assert route.phrase == (
+        "рулите к предварительному старту ВПП 24 по Альфа, "
+        "перед ВПП 09 ожидать, Браво, перед ВПП 01 ожидать, Чарли")
+
+
+def test_stand_joins_the_nearest_node_not_one_closer_to_the_runway():
+    """Прямая до дальнего узла короче пути по графу, но подвод остаётся к ближайшему."""
+    lat, lon = 55.0, 37.0
+    near = _shift(lat, lon, 90, 30)
+    far = _shift(lat, lon, 90, 160)
+    hold = _shift(far[0], far[1], 90, 40)
+    nodes = [_node(1, *near), _node(2, *far), _node(3, *hold)]
+    edges = [
+        _edge(1, 2, "A"),
+        _edge(2, 3, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(lat, lon, 90.0)
+    route = _router(nodes, edges, [stand], [_runway("24", hold[0], hold[1], 90.0)]).to_runway(stand, "24")
+    assert route is not None
+    assert route.join_node_id == 1
+    assert route.node_ids[0] == 1
+    assert route.pushback is None
+    assert route.distance_m < 1000
+    assert route.taxiways == ("A",)
+
+
+def test_dead_end_inside_the_join_radius_does_not_hide_the_network():
+    """Тупик в 40 м не отменяет рулёжку в 250 м: она уже за пределом 200 м, но достижима."""
+    lat, lon = 55.0, 37.0
+    dead = _shift(lat, lon, 0, 40)
+    real = _shift(lat, lon, 180, 250)
+    hold = _shift(real[0], real[1], 180, 300)
+    end = _shift(hold[0], hold[1], 180, 40)
+    nodes = [_node(1, *dead), _node(2, *real), _node(3, *hold), _node(4, *end)]
+    edges = [
+        _edge(2, 3, "A"),
+        _edge(3, 4, "HOT", zones=(_zone("departure", "24"),)),
+    ]
+    stand = _stand(lat, lon, 180.0)
+    route = _router(nodes, edges, [stand], [_runway("24", end[0], end[1], 180.0)]).to_runway(stand, "24")
+    assert route is not None
+    assert route.join_node_id == 2
+    assert 1 not in route.node_ids
+    assert route.taxiways == ("A",)
+    assert route.distance_m < 2000
+
+
+def test_inbound_crosses_the_arrival_runway_instead_of_failing():
+    """Полосу прибытия нельзя занять вдоль, но короткий переход на другую сторону разрешён."""
+    lat, lon = 55.0, 37.0
+    far_side = _shift(lat, lon, 90, 45)
+    onward = _shift(far_side[0], far_side[1], 90, 180)
+    stand_at = _shift(onward[0], onward[1], 90, 25)
+    nodes = [_node(1, lat, lon), _node(2, *far_side), _node(3, *onward)]
+    edges = [
+        _edge(1, 2, "06/24", kind="runway"),
+        _edge(2, 3, "A"),
+    ]
+    stand = _stand(*stand_at, 270.0, "G4")
+    route = _router(nodes, edges, [stand], [
+        _runway("06", lat, lon, 0.0),
+        _runway("24", onward[0], onward[1], 180.0),
+    ]).to_stand(1, stand, arrival_runway="24")
+    assert route is not None
+    _chain(route)
+    assert [link.kind for link in route.links] == ["runway", "taxiway"]
+    assert route.taxiways == ("A",)
+    assert route.points[-1].role == "stand"
+    assert route.phrase == "рулите на стоянку G4 по Альфа"
+    assert "г" in route.phrase_speech and "четыре" in route.phrase_speech
+    assert route.phrase_speech.startswith("рулите на стоянку")
+
+
+def test_route_on_a_uuee_sized_graph_stays_fast():
+    """Сетка порядка UUEE/UUDD: тысячи узлов, односторонний проезд, класс ширины, без езды вдоль ВПП."""
+    rows, cols = 40, 80
+    step = 55.0
+    origin_lat, origin_lon = 55.0, 37.0
+    runway_row = 20
+    wide_row = runway_row - 2
+
+    def at(row, col):
+        return _shift(*_shift(origin_lat, origin_lon, 0, row * step), 90, col * step)
+
+    def nid(row, col):
+        return row * cols + col
+
+    nodes = [_node(nid(row, col), *at(row, col)) for row in range(rows) for col in range(cols)]
+    edges = []
+    for row in range(rows):
+        for col in range(cols):
+            here = nid(row, col)
+            if col + 1 < cols:
+                if row == wide_row and col == 2:
+                    continue
+                if row == runway_row:
+                    edges.append(_edge(here, nid(row, col + 1), "06C/24C", kind="runway"))
+                else:
+                    # Узкая рулёжка прямо у полосы короче не становится: класс D на неё не влезает.
+                    width = "C" if row == runway_row - 1 else "E"
+                    edges.append(_edge(here, nid(row, col + 1), "A", width=width))
+            if row + 1 < rows:
+                if col == 1:
+                    # Только на юг: вылетать на север по этому ряду нельзя.
+                    edges.append(_edge(nid(row + 1, col), here, "B", oneway=True, width="E"))
+                else:
+                    edges.append(_edge(here, nid(row + 1, col), "B", width="E"))
+    hold_col = cols - 2
+    edges.append(_edge(
+        nid(runway_row - 1, hold_col), nid(runway_row, hold_col), "HOT",
+        zones=(_zone("departure", "24C"), _zone("ils", "24C")),
+    ))
+    # Зона ILS у западного порога лежит на пути и не должна оборвать маршрут.
+    edges.append(_edge(
+        nid(wide_row, 2), nid(wide_row, 3), "A",
+        zones=(_zone("ils", "24C"),),
+    ))
+    thr = at(runway_row, cols - 1)
+    start = at(1, 1)
+    stand = _stand(*_shift(start[0], start[1], 180, 20), 0.0)
+    router = _router(nodes, edges, [stand], [
+        _runway("06C", at(runway_row, 0)[0], at(runway_row, 0)[1], 270.0),
+        _runway("24C", thr[0], thr[1], 90.0),
+    ])
+    started = time.perf_counter()
+    route = router.to_runway(stand, "24C", width="D")
+    elapsed = time.perf_counter() - started
+    assert route is not None
+    _chain(route)
+    assert elapsed < 1.5
+    assert route.hold_shorts[-1].role == "destination"
+    assert route.hold_shorts[-1].node_id == nid(runway_row - 1, hold_col)
+    assert all(link.kind != "runway" for link in route.links)
+    assert all(width_fits(link.width, "D") for link in route.links)
+    assert route.distance_m < 20000
+    assert route.phrase.startswith("рулите к предварительному старту ВПП 24 центральная по ")
+    assert "альфа" in route.phrase_speech
