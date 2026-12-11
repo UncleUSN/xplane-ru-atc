@@ -14,6 +14,7 @@ import time
 
 from jsonschema import Draft202012Validator
 
+from ru_atc import __version__
 from ru_atc.traffic.plugin_link import (
     SeqWindow,
     configure_udp_socket,
@@ -126,7 +127,7 @@ class FakePlugin:
         timeout_s: float | None = None,
         tcas_on_hello: str = "owned",
         tcas_owner_name: str = "",
-        plugin_version: str = "0.4.0-beta",
+        plugin_version: str | None = None,
     ) -> None:
         self.c = load_constants()
         if tcas_on_hello not in self.c["tcas_values"]:
@@ -137,7 +138,7 @@ class FakePlugin:
         self.timeout_s = float(self.c["heartbeat_timeout_s"] if timeout_s is None else timeout_s)
         self.tcas_on_hello = tcas_on_hello
         self.tcas_owner_name = tcas_owner_name
-        self.plugin_version = plugin_version
+        self.plugin_version = __version__ if plugin_version is None else plugin_version
         self.plugin_session = new_session()
         self.session: str | None = None
         self.window = SeqWindow(self.c["seq_modulus"], self.c["seq_window"])

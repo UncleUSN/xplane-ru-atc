@@ -34,9 +34,9 @@ def _status(**over):
 def test_warning_only_on_string_mismatch():
     assert plugin_version_warning(_status()) is None
     assert plugin_version_warning(_status(), app_version=__version__) is None
-    text = plugin_version_warning(_status(plugin_version="0.4.0-beta"))
+    text = plugin_version_warning(_status(plugin_version="0.3.3-beta"))
     assert text == (
-        f"Версия плагина 0.4.0-beta не совпадает с программой {__version__}. "
+        f"Версия плагина 0.3.3-beta не совпадает с программой {__version__}. "
         "Голос диспетчера работает."
     )
     assert "Голос диспетчера работает" in plugin_version_warning(
@@ -65,9 +65,9 @@ def test_whitespace_and_v_prefix_are_the_same_version():
         _status(plugin_version=f"V {__version__}"),
         app_version=f"  {__version__} ",
     ) is None
-    text = plugin_version_warning(_status(plugin_version="  v0.4.0-beta\t"))
+    text = plugin_version_warning(_status(plugin_version="  v0.3.3-beta\t"))
     assert text == (
-        f"Версия плагина 0.4.0-beta не совпадает с программой {__version__}. "
+        f"Версия плагина 0.3.3-beta не совпадает с программой {__version__}. "
         "Голос диспетчера работает."
     )
     blank = plugin_version_warning(_status(plugin_version="  \t"), app_version=__version__)
@@ -182,7 +182,7 @@ def test_window_warning_does_not_stop_the_controller(cfg):
     app = App(cfg, demo=True, no_voice=True)
 
     class Link:
-        status = {"plugin_version": "0.4.0-beta", "tcas": "owned"}
+        status = {"plugin_version": "0.3.3-beta", "tcas": "owned"}
 
     app.plugin_link = Link()
     app._note_version()
@@ -196,7 +196,7 @@ def test_window_warning_does_not_stop_the_controller(cfg):
         if kind == "version_warning":
             warnings.append(payload)
     assert warnings == [
-        f"Версия плагина 0.4.0-beta не совпадает с программой {__version__}. "
+        f"Версия плагина 0.3.3-beta не совпадает с программой {__version__}. "
         "Голос диспетчера работает."
     ]
     with app.lock:
