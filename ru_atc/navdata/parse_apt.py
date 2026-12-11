@@ -17,7 +17,8 @@
   1206 — маршруты аэродромной техники, в граф самолёта не входят.
 * 1300 — стоянка: курс носа, тип (``gate`` / ``hangar`` / ``misc`` / ``tie-down``),
   типы ВС через ``|``, имя. 1301 следом: класс A–F, вид работ, коды авиакомпаний.
-  Ряд 15 — старая стоянка. Если в записи есть 1300, ряд 15 не хранится.
+  Ряд 15 — старая стоянка. Любой ряд 1300, даже кривой, её отменяет.
+  Сам ряд 15 открытую стоянку 1300 не закрывает: 1301 после него всё ещё её.
 
 Поиск пути, запрет руления вдоль ВПП, точка hold short и выталкивание сюда не входят:
 их строит маршрут поверх ``TaxiNetwork``.
@@ -515,7 +516,11 @@ def _flush(current: Optional[dict]) -> Optional[AptAirport]:
         lats = [p[0] for p in current["thresholds"]]
         lons = [p[1] for p in current["thresholds"]]
         lat, lon = sum(lats) / len(lats), sum(lons) / len(lons)
-    stands = list(current["stands"] or current["legacy_stands"])
+    # Любая строка 1300 — уже новый формат. Кривой 1300 не возвращает ряд 15.
+    if current.get("has_1300"):
+        stands = list(current["stands"])
+    else:
+        stands = list(current["legacy_stands"])
     return AptAirport(
         icao=icao, name=current.get("name") or icao, elev_ft=float(current.get("elev") or 0),
         lat=lat, lon=lon, runways=list(current["runways"]), comms=comms,
@@ -535,7 +540,7 @@ def _new_airport(parts: List[str], source: str) -> dict:
         "header_id": header_id, "elev": elev, "name": " ".join(parts[5:]) or header_id,
         "comms": [], "runways": [], "thresholds": [], "source": source,
         "taxi_nodes": [], "taxi_edges": [], "stands": [], "legacy_stands": [],
-        "node_ids": set(), "edge": None, "stand": None,
+        "node_ids": set(), "edge": None, "stand": None, "has_1300": False,
     }
 
 
@@ -578,6 +583,7 @@ def parse_apt_lines(lines: Iterable[str], source: str = "") -> Iterator[AptAirpo
             continue
         if code == 1300:
             current["edge"] = None
+            current["has_1300"] = True
             stand = _parse_stand(parts)
             current["stand"] = stand
             if stand is not None:
@@ -585,7 +591,7 @@ def parse_apt_lines(lines: Iterable[str], source: str = "") -> Iterator[AptAirpo
             continue
         if code == 15:
             current["edge"] = None
-            current["stand"] = None
+            # Ряд 15 — другой список. Не закрывать 1300: 1301 следом всё ещё её.
             legacy = _parse_legacy_stand(parts)
             if legacy is not None:
                 current["legacy_stands"].append(legacy)
