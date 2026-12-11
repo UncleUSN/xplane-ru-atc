@@ -2,7 +2,7 @@
 
 Сеть не нужна. Часы рейса — аргумент ``step``, не стенка.
 """
-import json
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +25,7 @@ from ru_atc.traffic.pattern import (
     RUNWAY_HDG,
     STAND_1,
     STAND_12,
+    STAND_12_HDG,
     describe_pattern,
     uuee_local_plan,
 )
@@ -78,8 +79,9 @@ def test_headless_uuee_visits_every_phase_and_is_deterministic():
             assert surf.gear == 1
             assert surf.flaps == pytest.approx(FLAPS)
             assert surf.lights.strobe and surf.lights.landing and not surf.lights.taxi
-            assert cmd.ias_kt == perf.v2_kt
-            assert cmd.vs_fpm is None and cmd.alt_ft is not None
+            if pilot.t - pilot.phase_started >= 1.0:
+                assert cmd.ias_kt == perf.v2_kt
+                assert cmd.vs_fpm is None and cmd.alt_ft is not None
         if pilot.phase is PilotPhase.CLIMB and agl < 900:
             assert surf.flaps == pytest.approx(FLAPS)
             saw_takeoff_flaps = True
@@ -88,20 +90,22 @@ def test_headless_uuee_visits_every_phase_and_is_deterministic():
             assert surf.gear == 0
             saw_flaps_up = True
             saw_gear_up = True
-        if pilot.phase in (PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT):
+        # На последнем куске шага фаза уже новая, а команда ещё от предыдущей.
+        settled = pilot.t - pilot.phase_started >= 1.0
+        if settled and pilot.phase in (PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT):
             assert cmd.vs_fpm is None and cmd.alt_ft is not None
             assert cmd.ias_kt is not None and cmd.ias_kt <= 250
-        if pilot.phase is PilotPhase.CRUISE:
+        if pilot.phase is PilotPhase.CRUISE and settled:
             assert cmd.ias_kt == scheduled_speed(perf, SpeedSegment.CRUISE, state.alt_ft).knots
             assert surf.gear == 0 and surf.flaps == 0
             assert surf.lights.landing and surf.lights.strobe and not surf.lights.taxi
-        if pilot.phase is PilotPhase.APPROACH:
+        if pilot.phase is PilotPhase.APPROACH and settled:
             assert cmd.vs_fpm is not None and cmd.alt_ft is None
             assert cmd.ias_kt == perf.vref_kt
             assert surf.gear == 1 and surf.flaps >= 0.5
             assert surf.lights.landing and surf.lights.strobe
-        if pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT,
-                           PilotPhase.LINEUP, PilotPhase.LANDING, PilotPhase.TAXI_IN):
+        if settled and pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT,
+                                        PilotPhase.LINEUP, PilotPhase.LANDING, PilotPhase.TAXI_IN):
             assert cmd.alt_ft is None and cmd.vs_fpm is None
             assert cmd.airborne is False
 
@@ -182,6 +186,12 @@ def test_airborne_start_is_coherent_and_can_finish():
     landed = run_headless(plan, phase=PilotPhase.APPROACH, max_s=800)
     assert landed.phase is PilotPhase.ARRIVED
     assert landed.state.on_ground
+
+    arrival = run_headless(plan, phase=PilotPhase.DESCENT, max_s=800)
+    assert arrival.phase is PilotPhase.ARRIVED
+    assert arrival.phases[0] is PilotPhase.DESCENT
+    assert PilotPhase.CRUISE not in arrival.phases
+    assert meters(arrival.state.lat, arrival.state.lon, STAND_12[0], STAND_12[1]) < 40
 
 
 def test_speed_limit_lives_in_the_schedule_not_the_phase():
@@ -341,6 +351,240 @@ def test_go_around_climbs_and_retracts_the_gear():
     assert pilot.go_around() is False
     rollout = Pilot(plan, perf, phase=PilotPhase.LANDING)
     assert rollout.go_around() is False
+
+
+def test_go_around_levels_off_and_does_not_turn_back_to_the_threshold():
+    plan = replace(uuee_local_plan(), cruise_alt_ft=18000)
+    perf = _perf(plan)
+    pilot = Pilot(plan, perf, phase=PilotPhase.APPROACH)
+    start = pilot.state.alt_ft
+    missed = max(start + 1500.0, plan.arrival_runway.elevation_ft + 2000.0)
+    assert pilot.go_around() is True
+    runway = plan.arrival_runway
+    past = False
+    last_dist = None
+    for _ in range(260):
+        pilot.step(1.0)
+        cmd = pilot.last_command
+        assert cmd.alt_ft is None or cmd.vs_fpm is None
+        dist = meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+        bearing = bearing_deg(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+        if angle_diff(bearing, runway.heading_deg) > 90.0:
+            if past and last_dist is not None:
+                assert dist + 20.0 >= last_dist
+            past = True
+            last_dist = dist
+    assert past
+    assert pilot.phase is PilotPhase.CLIMB
+    assert pilot.state.on_ground is False
+    assert pilot.state.alt_ft == pytest.approx(missed, abs=350)
+    assert pilot.state.alt_ft < 7000
+    assert angle_diff(pilot.state.heading_deg, runway.heading_deg) < 20
+    assert pilot.last_command.vs_fpm is None and pilot.last_command.alt_ft is not None
+
+
+def test_graph_taxi_route_is_followed_including_the_hold():
+    """Форма TaxiRoute из #27: точки с ролью, hold_shorts и pushback."""
+    plan = uuee_local_plan()
+    perf = _perf(plan)
+    stand = plan.stand
+    back = (stand.heading_deg + 180.0) % 360.0
+    side = (stand.heading_deg + 90.0) % 360.0
+    push_lat, push_lon = destination(stand.lat, stand.lon, back, 0.05)
+    corner_lat, corner_lon = destination(push_lat, push_lon, side, 0.35)
+    hold_lat, hold_lon = destination(corner_lat, corner_lon, side, 0.45)
+    end_lat, end_lon = destination(hold_lat, hold_lon, stand.heading_deg, 0.30)
+
+    class _Point:
+        def __init__(self, lat, lon, role, node_id=None, heading=None):
+            self.lat = lat
+            self.lon = lon
+            self.role = role
+            self.node_id = node_id
+            self.heading = heading
+
+    class _Hold:
+        def __init__(self, node_id, lat, lon, runway, role):
+            self.node_id = node_id
+            self.lat = lat
+            self.lon = lon
+            self.runway = runway
+            self.role = role
+
+    class _Push:
+        def __init__(self):
+            self.lat = push_lat
+            self.lon = push_lon
+            self.nose_heading = stand.heading_deg
+            self.motion_heading = back
+            self.end_heading = side
+            self.distance_m = 50.0
+            self.join_node_id = 1
+
+    class _Route:
+        def __init__(self, points, hold_shorts, pushback):
+            self.points = tuple(points)
+            self.hold_shorts = tuple(hold_shorts)
+            self.pushback = pushback
+
+    departure = _Route(
+        (
+            _Point(stand.lat, stand.lon, "stand", None, stand.heading_deg),
+            _Point(push_lat, push_lon, "pushback", None, side),
+            _Point(corner_lat, corner_lon, "taxi", 1, side),
+            _Point(hold_lat, hold_lon, "hold", 2, side),
+            _Point(end_lat, end_lon, "hold", 3, stand.heading_deg),
+        ),
+        (
+            _Hold(2, hold_lat, hold_lon, "06C", "crossing"),
+            _Hold(3, end_lat, end_lon, "24C", "destination"),
+        ),
+        _Push(),
+    )
+    gate_lat, gate_lon = STAND_12
+    cross_lat, cross_lon = destination(gate_lat, gate_lon, 0, 0.2)
+    start_lat, start_lon = destination(cross_lat, cross_lon, 90, 0.25)
+    arrival = _Route(
+        (
+            _Point(start_lat, start_lon, "taxi", 10, 270),
+            _Point(cross_lat, cross_lon, "hold", 11, 180),
+            _Point(gate_lat, gate_lon, "stand", None, STAND_12_HDG),
+        ),
+        (_Hold(11, cross_lat, cross_lon, "01L", "crossing"),),
+        None,
+    )
+    wired = with_taxi_routes(plan, departure=departure, arrival=arrival)
+    assert [point.name for point in wired.taxi_out.points] == ["taxi", "hold", "hold"]
+    assert len(wired.taxi_out.hold_shorts) == 2
+    assert wired.pushback.points[0].name == "pushback"
+    assert [point.name for point in wired.taxi_in.points] == ["taxi", "hold", "stand"]
+
+    pilot = Pilot(wired, perf, auto_clear=False)
+    pilot.grant(Clearance.PUSHBACK)
+    while pilot.phase is not PilotPhase.PUSHBACK and pilot.t < 10:
+        pilot.step(1.0)
+    while pilot.waiting_for is not Clearance.TAXI and pilot.t < 80:
+        pilot.step(1.0)
+    pilot.grant(Clearance.TAXI)
+    min_corner = 1e9
+    while pilot.waiting_for is not Clearance.HOLD and pilot.t < 400:
+        pilot.step(1.0)
+        min_corner = min(min_corner, meters(pilot.state.lat, pilot.state.lon, corner_lat, corner_lon))
+    assert pilot.phase is PilotPhase.TAXI_OUT
+    assert min_corner < 45
+    assert meters(pilot.state.lat, pilot.state.lon, hold_lat, hold_lon) < 40
+    assert meters(pilot.state.lat, pilot.state.lon, end_lat, end_lon) > 200
+    while pilot.state.gs_kt > 1.0 and pilot.t < 420:
+        pilot.step(1.0)
+    assert pilot.waiting_for is Clearance.HOLD
+    assert pilot.state.gs_kt < 1.5
+    frozen = (pilot.state.lat, pilot.state.lon)
+    pilot.step(3.0)
+    assert meters(frozen[0], frozen[1], pilot.state.lat, pilot.state.lon) < 8
+    pilot.release_hold()
+    while pilot.waiting_for is not Clearance.LINEUP and pilot.t < 600:
+        pilot.step(1.0)
+    assert pilot.phase is PilotPhase.TAXI_OUT
+    assert meters(pilot.state.lat, pilot.state.lon, end_lat, end_lon) < 40
+
+    inbound = Pilot(wired, perf, phase=PilotPhase.TAXI_IN, auto_clear=False)
+    while inbound.waiting_for is not Clearance.HOLD and inbound.t < 120:
+        inbound.step(1.0)
+    assert meters(inbound.state.lat, inbound.state.lon, cross_lat, cross_lon) < 40
+    assert meters(inbound.state.lat, inbound.state.lon, gate_lat, gate_lon) > 100
+    inbound.release_hold()
+    while inbound.phase is not PilotPhase.ARRIVED and inbound.t < 250:
+        inbound.step(1.0)
+    assert inbound.phase is PilotPhase.ARRIVED
+    assert meters(inbound.state.lat, inbound.state.lon, gate_lat, gate_lon) < 40
+
+
+def test_released_hold_does_not_stop_on_the_next_close_node():
+    here = RoutePoint(55.0, 37.0, "hold")
+    nxt_lat, nxt_lon = destination(here.lat, here.lon, 90, 0.015)
+    chase = Chase((here, RoutePoint(nxt_lat, nxt_lon, "next")), (here,), capture_m=30, pass_m=50)
+    chase.observe(here.lat, here.lon, gs=4, track=90)
+    assert chase.holding and chase.index == 0
+    chase.release()
+    assert chase.index == 1 and chase.holding is False
+    chase.observe(nxt_lat, nxt_lon, gs=6, track=90)
+    assert chase.holding is False
+    assert chase.done is True
+
+
+def test_fifty_aircraft_at_20_hz_keep_valid_v1_frames():
+    plan = uuee_local_plan()
+    perf = _perf(plan)
+    pilots = []
+    for index in range(50):
+        shifted = replace(
+            plan,
+            ident=f"ac{index}",
+            callsign=f"AFL{index:03d}",
+            mode_s=1_400_000 + index,
+        )
+        phase = PilotPhase.CRUISE if index % 2 else PilotPhase.PARKED
+        pilots.append(Pilot(shifted, perf, phase=phase, auto_clear=True))
+    started = time.perf_counter()
+    for _ in range(100):
+        for pilot in pilots:
+            pilot.step(1.0 / 20.0)
+            cmd = pilot.last_command
+            assert cmd.alt_ft is None or cmd.vs_fpm is None
+    assert time.perf_counter() - started < 5.0
+
+    validator = Draft202012Validator(load_schema())
+    for pilot in pilots:
+        for spawn in (True, False):
+            fields = pilot.protocol_fields(spawn=spawn)
+            assert "t_s" not in fields
+            body = {"v": 1, "op": "spawn" if spawn else "update", "seq": 1, "session": SESSION, **fields}
+            if not spawn:
+                for key in ("icao_type", "callsign", "airline", "mode_s"):
+                    body.pop(key, None)
+            assert list(validator.iter_errors(body)) == []
+        remove = {"v": 1, "op": "remove", "seq": 1, "session": SESSION, "id": pilot.plan.ident}
+        assert list(validator.iter_errors(remove)) == []
+
+    clock = _Clock()
+    constants = load_constants()
+    fake = FakePlugin(clock=clock, timeout_s=constants["heartbeat_timeout_s"])
+    fake.start()
+    link = PluginLink(
+        plugin_port=fake.port, listen_port=0, clock=clock,
+        hello_interval_s=1.0, heartbeat_interval_s=1.0,
+        timeout_s=constants["heartbeat_timeout_s"],
+    )
+    link.start(background=False)
+    try:
+        _handshake(link, fake, clock)
+        manager = TrafficManager(link, hz=20)
+        for pilot in pilots:
+            manager.add(pilot)
+        manager.tick(0.05)
+        link.poll()
+        fake.poll()
+        assert fake.rejects == []
+        assert set(fake.aircraft) == {f"ac{index}" for index in range(50)}
+        assert all("t_s" not in aircraft for aircraft in fake.aircraft.values())
+        manager.tick(0.05)
+        link.poll()
+        fake.poll()
+        assert fake.rejects == []
+        assert len(fake.aircraft) == 50
+        manager.remove("ac0")
+        link.poll()
+        fake.poll()
+        assert "ac0" not in fake.aircraft
+        assert len(fake.aircraft) == 49
+        manager.close()
+        link.poll()
+        fake.poll()
+        assert fake.aircraft == {}
+        assert fake.rejects == []
+    finally:
+        link.close()
+        fake.close()
 
 
 def test_chase_switches_after_the_fix_instead_of_turning_back():

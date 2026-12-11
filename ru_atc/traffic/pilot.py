@@ -265,6 +265,9 @@ class Chase:
         self.index = 0
         self.done = not self.points
         self.holding = False
+        # Ожидания, на которых уже отпустили. Следующая точка в тех же 25 м
+        # не должна останавливать борт второй раз: узлы графа часто ближе.
+        self._cleared_holds: set[int] = set()
 
     def current(self) -> RoutePoint | None:
         if self.done or not self.points or self.index >= len(self.points):
@@ -272,7 +275,11 @@ class Chase:
         return self.points[self.index]
 
     def is_hold(self, point: RoutePoint) -> bool:
-        return any(meters(point.lat, point.lon, hold.lat, hold.lon) <= 25.0 for hold in self.holds)
+        return any(
+            index not in self._cleared_holds
+            and meters(point.lat, point.lon, hold.lat, hold.lon) <= 25.0
+            for index, hold in enumerate(self.holds)
+        )
 
     def arm(self, lat: float, lon: float, track: float | None = None) -> None:
         """Пропустить точку под бортом или уже за хвостом. Последнюю и ожидание не трогать.
@@ -313,7 +320,16 @@ class Chase:
             self.index += 1
 
     def release(self) -> None:
-        """Ожидание отпущено. Последняя точка закрывает участок."""
+        """Ожидание отпущено. Последняя точка закрывает участок.
+
+        Все точки ожидания в пузыре текущей точки считаются пройденными.
+        Иначе следующий узел в 15 м от того же hold short снова ставит борт.
+        """
+        current = self.current()
+        if current is not None:
+            for index, hold in enumerate(self.holds):
+                if meters(current.lat, current.lon, hold.lat, hold.lon) <= 25.0:
+                    self._cleared_holds.add(index)
         self.holding = False
         if self.index + 1 >= len(self.points):
             self.done = True
@@ -514,8 +530,9 @@ class Pilot:
     def go_around(self) -> bool:
         """Уход с захода или с ещё не приземлённой посадки. Путь — курс ВПП.
 
-        Процедуру ухода подставит #30. Пока одна точка впереди и набор,
-        чтобы #32 мог увести борт с занятой полосы.
+        Процедуру ухода подставит #30. Пока одна точка впереди по курсу ВПП
+        и набор до её высоты: крейсер вылета сюда не подставляется, иначе
+        борт с глиссады уходит на эшелон. Разворота назад к порогу нет.
         """
         state = self.state
         if self.phase not in (PilotPhase.APPROACH, PilotPhase.LANDING) or state.on_ground:
@@ -669,6 +686,22 @@ class Pilot:
         state.heading_deg = bearing
         state.track_deg = bearing
 
+    def _face_taxi_out(self) -> None:
+        """Нос на первое плечо руления, если оно за хвостом.
+
+        Тягач в конце выталкивания ставит нос на рулёжку. Точка ближе 8 м
+        уже под бортом, её пропускаем и смотрим следующую.
+        """
+        state = self.state
+        for point in self.plan.taxi_out.points:
+            if meters(state.lat, state.lon, point.lat, point.lon) < 8.0:
+                continue
+            bearing = bearing_deg(state.lat, state.lon, point.lat, point.lon)
+            if angle_diff(bearing, state.heading_deg) > 90.0:
+                state.heading_deg = bearing
+                state.track_deg = bearing
+            return
+
     def _taxi(self, dt: float, *, to_lineup: bool) -> None:
         if self.ground_hold:
             self._stop(dt, self.state.heading_deg)
@@ -780,6 +813,15 @@ class Pilot:
             self._enter(PilotPhase.CLIMB)
 
     def _climb(self, dt: float) -> None:
+        # Уход держит свою высоту и курс ВПП. Эшелон вылета здесь чужой:
+        # после захвата точки борт выравнивается, а не лезет на FL350.
+        if self._missed is not None:
+            point = self._chase.current()
+            target = self._missed_altitude()
+            if point is not None and point.alt_ft is not None:
+                target = float(point.alt_ft)
+            self._fly_towards(dt, self._climb_segment(), target, point)
+            return
         # Ограничение точки, которую уже переросли, вниз не тянет: набор
         # продолжает к эшелону, а не снижается обратно на 2500.
         point = self._chase.current()
@@ -787,10 +829,15 @@ class Pilot:
         if point is not None and point.alt_ft is not None and self.state.alt_ft < float(point.alt_ft) + 150.0:
             target = min(float(point.alt_ft), self.plan.cruise_alt_ft)
         self._fly_towards(dt, self._climb_segment(), target, point)
-        if self._missed is not None and self._chase.done:
-            return
         if self._leveled(self.plan.cruise_alt_ft) and self._chase.done:
             self._enter(PilotPhase.CRUISE)
+
+    def _missed_altitude(self) -> float:
+        if self._missed:
+            for point in reversed(self._missed):
+                if point.alt_ft is not None:
+                    return float(point.alt_ft)
+        return self.state.alt_ft
 
     def _cruise(self, dt: float) -> None:
         self._fly_towards(dt, SpeedSegment.CRUISE, self.plan.cruise_alt_ft, self._chase.current())
@@ -937,6 +984,10 @@ class Pilot:
             self._push_aimed = False
             self._push_done = False
         elif phase is PilotPhase.TAXI_OUT:
+            # Выталкивание оставляет нос против рулёжки. Без разворота arm
+            # видит все точки «за хвостом» и выкидывает их, кроме последней.
+            self._face_taxi_out()
+            state = self.state
             route = self.plan.taxi_out
             self._chase = Chase(route.points, route.hold_shorts, capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
             self._chase.arm(state.lat, state.lon, state.track_deg)
