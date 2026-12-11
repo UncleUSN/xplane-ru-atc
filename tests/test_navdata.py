@@ -200,11 +200,34 @@ CONTROLLER_END
 1054 118100 TWR
 1055 122700 APP
 1056 126000 DEP
+1201 55.10000000 37.10000000 both 0 FROM_GLOBAL
+1300 55.10000000 37.10000000 1.00 gate all FROM_GLOBAL
 
 1 79 0 0 ULLI Pulkovo
 1302 icao_id ULLI
 100 60.00 2 0 0.25 1 2 1 10L 59.80000000 30.20000000 0.00 0.00 3 0 1 1 28R 59.80000000 30.32000000 0.00 0.00 3 0 1 1
 1054 118700 TWR
+1201 59.80000000 30.26000000 both 0 P1
+1201 59.80100000 30.27000000 junc 1
+1202 0 1 twoway taxiway A
+1300 59.80200000 30.26500000 100.00 gate jets 1
+1301 E airline SDM
+
+1 590 0 0 UUDD Domodedovo
+1302 icao_id UUDD
+1201 55.41000000 37.90000000 both 0 D1
+1201 55.41100000 37.90100000 junc 1
+1202 0 1 twoway taxiway_b B
+1300 55.40880000 37.90630000 90.00 gate jets|turboprops 1
+1301 D airline AFL
+
+1 670 0 0 UUWW Vnukovo
+1302 icao_id UUWW
+1201 55.59150000 37.26150000 both 0 V1
+1201 55.59200000 37.26200000 dest 1
+1202 0 1 oneway taxiway_c C
+1300 55.59100000 37.26000000 180.00 misc props 2
+1301 C general_aviation
 99
 """)
     _write(root / "Custom Scenery" / "Override UUEE" / "Earth nav data" / "apt.dat", """I
@@ -216,6 +239,18 @@ CONTROLLER_END
 1052 120900 DEL
 1054 131500 TWR
 1056 125125 DEP
+1201 55.97787828 37.44093867 both 7 06C/24C_stop
+1201 55.96600000 37.39900000 init 8 stand1
+1202 8 7 twoway taxiway_d A
+1204 arrival 24C
+1204 ils 24C
+1202 7 8 oneway runway 06C/24C
+1204 arrival 06C
+1204 departure 24C
+1204 ils 06C,24C
+1300 55.96567131 37.39800704 75.00 tie-down all 1
+1300 55.96248302 37.40004380 164.70 gate jets 12
+1301 C airline AFL
 99
 """)
     _write(root / "Custom Scenery" / "Disabled Pack" / "Earth nav data" / "apt.dat", """I
@@ -224,6 +259,7 @@ CONTROLLER_END
 1 630 0 0 UUEE Sheremetyevo
 1302 icao_id UUEE
 1054 119000 TWR
+1300 55.20000000 37.20000000 10.00 gate all DISABLED_STAND
 99
 """)
     _write(root / "Custom Scenery" / "scenery_packs.ini", """I

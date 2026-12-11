@@ -31,7 +31,9 @@ from typing import List, Optional
 
 from .parse_nav import cycle_of, header_lines
 
-SCHEMA = "1"
+# 2 — к прежним таблицам добавлены сеть рулёжек и стоянки. ensure_cache сравнивает
+# эту строку с meta.schema и собирает файл заново, если она другая.
+SCHEMA = "2"
 
 
 @dataclass
