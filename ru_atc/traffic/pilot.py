@@ -1,0 +1,1107 @@
+"""Конечный автомат фаз AI-пилота.
+
+Фаза каждый тик ставит цель кинематике: точку или курс, скорость, и либо
+высоту, либо вертикальную скорость. Вместе их задавать нельзя: в модели
+вертикаль побеждает, и высота молча выбрасывается. 250 узлов ниже FL100
+уже сидят в ``scheduled_speed``, здесь только выбор сегмента.
+
+Точка — это погоня за координатой. Курсор сменяет её на пороге захвата или
+когда точка оказалась за хвостом, иначе борт разворачивается назад.
+
+Выталкивание — медленная положительная путевая вдоль носа. Заднего хода
+нет: в начале фазы нос один раз ставится на первое плечо, как тягач.
+
+Шасси, закрылки и огни в ``pose_fields()`` не входят. Их даёт фаза, кадр
+протокола собирает менеджер. Спойлеры, реверс и плавность — задача #31.
+``ground_hold`` и ``go_around`` — крючки для #32, дистанции там нет.
+Списки точек набора, крейсера, снижения и захода заменит #30, когда
+появится траектория CIFP.
+
+Старт возможен с любой фазы, в том числе уже в воздухе. Начальное
+состояние тогда согласовано с фазой: высота, скорость, вертикаль, земля.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, replace
+from enum import Enum
+
+from ..airspace import angle_diff, bearing_deg, destination
+from .kinematics import (
+    INITIAL_CLIMB_FT,
+    AircraftKinematics,
+    AircraftPerformance,
+    KinematicCommand,
+    KinematicState,
+    SpeedSegment,
+    Wind,
+    approach_altitude_ft,
+    command_with_speed,
+    glideslope_vs_fpm,
+    scheduled_speed,
+)
+from .route import (
+    GroundRoute,
+    Lights,
+    RoutePoint,
+    ground_route_from_taxi,
+    meters,
+    pushback_route_from_taxi,
+)
+
+log = logging.getLogger(__name__)
+
+_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_CALLSIGN = re.compile(r"^[A-Z0-9]{1,8}$")
+_ICAO = re.compile(r"^[A-Z0-9]{2,4}$")
+_AIRLINE = re.compile(r"^[A-Z0-9]{3}$")
+
+# Закрылки — доля 0..1, не градусы. Плавный ход до этой цели делает #31.
+FLAPS_TAKEOFF = 0.4
+FLAPS_APPROACH = 0.5
+FLAPS_LANDING = 1.0
+GEAR_UP_AGL_FT = 50.0
+FLAPS_UP_AGL_FT = 1000.0
+LANDING_LIGHTS_FT = 10000.0
+# Захват точки. В воздухе шаг 0.25 с на 250 узлах — около 30 м, пузырь больше.
+AIR_CAPTURE_M = 550.0
+AIR_PASS_M = 1600.0
+GROUND_CAPTURE_M = 28.0
+GROUND_PASS_M = 50.0
+PUSH_CAPTURE_M = 14.0
+PUSH_PASS_M = 30.0
+# Ниже этой высоты над землёй набор ещё не считается, идём с взлёта.
+CLIMB_AGL_FT = 200.0
+ALT_TOL_FT = 280.0
+VS_LEVEL_FPM = 450.0
+LINEUP_ALIGN_DEG = 18.0
+# Дольше этого исполнительный не крутится на месте: нос ставится на курс ВПП.
+LINEUP_FORCE_S = 120.0
+_CHUNK_S = 0.25
+_MAX_STEP_S = 30.0
+
+
+class PilotPhase(str, Enum):
+    PARKED = "parked"
+    PUSHBACK = "pushback"
+    TAXI_OUT = "taxi_out"
+    LINEUP = "lineup"
+    TAKEOFF = "takeoff"
+    CLIMB = "climb"
+    CRUISE = "cruise"
+    DESCENT = "descent"
+    APPROACH = "approach"
+    LANDING = "landing"
+    TAXI_IN = "taxi_in"
+    ARRIVED = "arrived"
+
+
+# Порядок обычного рейса. Уход на второй круг из него выходит назад в набор.
+PHASE_ORDER = (
+    PilotPhase.PARKED,
+    PilotPhase.PUSHBACK,
+    PilotPhase.TAXI_OUT,
+    PilotPhase.LINEUP,
+    PilotPhase.TAKEOFF,
+    PilotPhase.CLIMB,
+    PilotPhase.CRUISE,
+    PilotPhase.DESCENT,
+    PilotPhase.APPROACH,
+    PilotPhase.LANDING,
+    PilotPhase.TAXI_IN,
+    PilotPhase.ARRIVED,
+)
+
+PHASE_RU = {
+    PilotPhase.PARKED: "стоянка",
+    PilotPhase.PUSHBACK: "буксировка",
+    PilotPhase.TAXI_OUT: "руление на вылет",
+    PilotPhase.LINEUP: "исполнительный",
+    PilotPhase.TAKEOFF: "взлёт",
+    PilotPhase.CLIMB: "набор",
+    PilotPhase.CRUISE: "крейсер",
+    PilotPhase.DESCENT: "снижение",
+    PilotPhase.APPROACH: "заход",
+    PilotPhase.LANDING: "посадка",
+    PilotPhase.TAXI_IN: "заруливание",
+    PilotPhase.ARRIVED: "на стоянке",
+}
+
+_AIR_START = frozenset({
+    PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT, PilotPhase.APPROACH,
+})
+_GROUND_START = frozenset({
+    PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT, PilotPhase.LINEUP,
+    PilotPhase.TAXI_IN, PilotPhase.ARRIVED,
+})
+
+
+class Clearance(str, Enum):
+    PUSHBACK = "pushback"
+    TAXI = "taxi"
+    LINEUP = "lineup"
+    TAKEOFF = "takeoff"
+    HOLD = "hold"
+
+
+class PilotEvent(str, Enum):
+    READY_FOR_PUSHBACK = "ready_for_pushback"
+    PUSHBACK_COMPLETE = "pushback_complete"
+    READY_TO_TAXI = "ready_to_taxi"
+    HOLDING_SHORT = "holding_short"
+    LINED_UP = "lined_up"
+    AIRBORNE = "airborne"
+    LEVEL_CRUISE = "level_cruise"
+    APPROACHING = "approaching"
+    LANDED = "landed"
+    ON_STAND = "on_stand"
+    GO_AROUND = "go_around"
+
+
+@dataclass(frozen=True, slots=True)
+class Stand:
+    lat: float
+    lon: float
+    heading_deg: float
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        _latlon(self.lat, self.lon)
+        object.__setattr__(self, "heading_deg", float(self.heading_deg) % 360.0)
+
+
+@dataclass(frozen=True, slots=True)
+class Runway:
+    name: str
+    lat: float
+    lon: float
+    heading_deg: float
+    elevation_ft: float
+
+    def __post_init__(self) -> None:
+        _latlon(self.lat, self.lon)
+        object.__setattr__(self, "heading_deg", float(self.heading_deg) % 360.0)
+        if not -2000.0 <= float(self.elevation_ft) <= 20000.0:
+            raise ValueError("высота порога вне -2000..20000 футов")
+
+
+@dataclass(frozen=True, slots=True)
+class PilotPlan:
+    """Геометрия одного рейса. Воздушные списки — вход для #30."""
+
+    ident: str
+    icao_type: str
+    callsign: str
+    elevation_ft: float
+    stand: Stand
+    arrival_stand: Stand
+    departure_runway: Runway
+    arrival_runway: Runway
+    pushback: GroundRoute
+    taxi_out: GroundRoute
+    lineup: RoutePoint
+    climb: tuple[RoutePoint, ...]
+    cruise_alt_ft: float
+    cruise: tuple[RoutePoint, ...]
+    descent: tuple[RoutePoint, ...]
+    approach: tuple[RoutePoint, ...]
+    taxi_in: GroundRoute
+    airline: str | None = None
+    mode_s: int | None = None
+    departure_airport: str = ""
+    arrival_airport: str = ""
+    ready_s: float = 1.0
+
+    def __post_init__(self) -> None:
+        if _ID.fullmatch(self.ident) is None:
+            raise ValueError("id борта — до 32 знаков, латиница, цифры, _ и -")
+        if _ICAO.fullmatch(self.icao_type) is None:
+            raise ValueError("icao_type — 2–4 заглавных символа")
+        if _CALLSIGN.fullmatch(self.callsign) is None:
+            raise ValueError("callsign — до 8 заглавных букв и цифр")
+        if self.airline is not None and _AIRLINE.fullmatch(self.airline) is None:
+            raise ValueError("airline — 3 символа")
+        if self.mode_s is not None and not 1 <= int(self.mode_s) <= 16777215:
+            raise ValueError("mode_s вне диапазона протокола")
+        if not -2000.0 <= float(self.elevation_ft) <= 20000.0:
+            raise ValueError("высота поля вне -2000..20000 футов")
+        if self.cruise_alt_ft < self.elevation_ft + 200.0:
+            raise ValueError("эшелон должен быть выше аэродрома")
+        if self.ready_s < 0.0:
+            raise ValueError("пауза на стоянке не бывает отрицательной")
+        object.__setattr__(self, "climb", tuple(self.climb))
+        object.__setattr__(self, "cruise", tuple(self.cruise))
+        object.__setattr__(self, "descent", tuple(self.descent))
+        object.__setattr__(self, "approach", tuple(self.approach))
+
+
+@dataclass(frozen=True, slots=True)
+class Surfaces:
+    """Механизация и огни кадра. Спойлеры и реверс пока нули: это #31."""
+
+    gear: float
+    flaps: float
+    lights: Lights
+    spoilers: float = 0.0
+    reverse: float = 0.0
+
+
+class Chase:
+    """Одна текущая точка ломаной. Сменяется на захвате и когда точка за хвостом."""
+
+    def __init__(
+        self,
+        points: tuple[RoutePoint, ...],
+        holds: tuple[RoutePoint, ...] = (),
+        *,
+        capture_m: float,
+        pass_m: float,
+    ) -> None:
+        self.points = tuple(points)
+        self.holds = tuple(holds)
+        self.capture_m = capture_m
+        self.pass_m = pass_m
+        self.index = 0
+        self.done = not self.points
+        self.holding = False
+
+    def current(self) -> RoutePoint | None:
+        if self.done or not self.points or self.index >= len(self.points):
+            return None
+        return self.points[self.index]
+
+    def is_hold(self, point: RoutePoint) -> bool:
+        return any(meters(point.lat, point.lon, hold.lat, hold.lon) <= 25.0 for hold in self.holds)
+
+    def arm(self, lat: float, lon: float, track: float | None = None) -> None:
+        """Пропустить точку под бортом или уже за хвостом. Последнюю и ожидание не трогать.
+
+        Иначе пробег, который кончился дальше съезда, разворачивается к съезду назад.
+        """
+        limit = min(40.0, self.capture_m * 0.4)
+        while self.index < len(self.points) - 1:
+            point = self.points[self.index]
+            if self.is_hold(point):
+                return
+            dist = meters(lat, lon, point.lat, point.lon)
+            behind = False
+            if track is not None and dist >= 5.0:
+                behind = angle_diff(bearing_deg(lat, lon, point.lat, point.lon), track) > 90.0
+            if dist > limit and not behind:
+                return
+            self.index += 1
+
+    def observe(self, lat: float, lon: float, gs: float, track: float) -> None:
+        if self.done or self.holding or not self.points:
+            return
+        for _ in range(8):
+            point = self.points[self.index]
+            dist = meters(lat, lon, point.lat, point.lon)
+            passed = False
+            if gs >= 3.0 and dist <= self.pass_m:
+                bearing = bearing_deg(lat, lon, point.lat, point.lon)
+                passed = angle_diff(bearing, track) > 100.0
+            if dist > self.capture_m and not passed:
+                return
+            if self.is_hold(point):
+                self.holding = True
+                return
+            if self.index + 1 >= len(self.points):
+                self.done = True
+                return
+            self.index += 1
+
+    def release(self) -> None:
+        """Ожидание отпущено. Последняя точка закрывает участок."""
+        self.holding = False
+        if self.index + 1 >= len(self.points):
+            self.done = True
+            return
+        self.index += 1
+
+
+def presentation(phase: PilotPhase, state: KinematicState) -> Surfaces:
+    """Шасси, закрылки и огни этой фазы. Высота — футы MSL, как в кадре v1.
+
+    Стробы с исполнительного и в воздухе. Посадочные ниже 10 000 футов
+    на ВПП и в воздухе. Рулёжные — на рулении и буксировке, не на полосе.
+    Шасси убираются после отрыва и выпускаются на заходе. Закрылки взлётные
+    до 1000 футов над землёй, посадочные на заходе и быстром пробеге.
+    """
+    agl = state.alt_ft - state.ground_ft
+    airborne = not state.on_ground
+    gear = 1.0
+    if phase in (PilotPhase.CRUISE, PilotPhase.DESCENT):
+        gear = 0.0
+    elif phase is PilotPhase.CLIMB and agl >= GEAR_UP_AGL_FT:
+        gear = 0.0
+    elif phase is PilotPhase.TAKEOFF and airborne and agl >= GEAR_UP_AGL_FT:
+        gear = 0.0
+
+    flaps = 0.0
+    if phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF) or (
+        phase is PilotPhase.CLIMB and agl < FLAPS_UP_AGL_FT
+    ):
+        flaps = FLAPS_TAKEOFF
+    elif phase is PilotPhase.APPROACH:
+        flaps = FLAPS_LANDING if state.ias_kt < 170.0 else FLAPS_APPROACH
+    elif phase is PilotPhase.LANDING and (airborne or state.gs_kt > 40.0):
+        flaps = FLAPS_LANDING
+
+    on_runway = phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING)
+    slow_roll = phase is PilotPhase.LANDING and state.on_ground and state.gs_kt < 30.0
+    taxi_light = phase in (PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN) or slow_roll
+    landing = False
+    strobe = False
+    if not slow_roll and (airborne or on_runway):
+        strobe = True
+        landing = state.alt_ft < LANDING_LIGHTS_FT
+    return Surfaces(gear, flaps, Lights(taxi_light, landing, True, strobe, True))
+
+
+def with_taxi_routes(plan: PilotPlan, *, departure=None, arrival=None) -> PilotPlan:
+    """Подставить маршруты #27. Воздушные участки и исполнительный не меняются.
+
+    ``departure`` и ``arrival`` — объекты с ``points``, ``hold_shorts`` и,
+    для вылета, ``pushback``. Импорт ``taxi_route`` отсюда не нужен.
+    """
+    changes = {}
+    if departure is not None:
+        changes["pushback"] = pushback_route_from_taxi(departure)
+        changes["taxi_out"] = ground_route_from_taxi(departure)
+    if arrival is not None:
+        changes["taxi_in"] = ground_route_from_taxi(arrival)
+    if not changes:
+        return plan
+    return replace(plan, **changes)
+
+
+def initial_state(
+    plan: PilotPlan,
+    phase: PilotPhase,
+    performance: AircraftPerformance,
+    wind: Wind | None = None,
+) -> KinematicState:
+    """Согласованное состояние для старта сразу с этой фазы.
+
+    В воздухе высота выше поля, IAS — из расписания сегмента, вертикаль
+    по знаку фазы. На земле скорость нулевая, кроме пробега: там ещё
+    есть путевая, и фаза посадки её гасит.
+    """
+    elev = plan.elevation_ft
+    wind = wind if wind is not None else Wind.calm()
+    if phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK):
+        return _ground(plan.stand.lat, plan.stand.lon, plan.stand.heading_deg, 0.0, elev)
+    if phase is PilotPhase.TAXI_OUT:
+        return _taxi_start(plan, elev)
+    if phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF):
+        return _ground(plan.lineup.lat, plan.lineup.lon, plan.departure_runway.heading_deg, 0.0, elev)
+    if phase is PilotPhase.CLIMB:
+        origin, heading = _along(plan.climb, plan.departure_runway.heading_deg)
+        return _air_at(plan, origin, heading, SpeedSegment.INITIAL_CLIMB,
+                       vs_sign=1.0, performance=performance, wind=wind, fallback_alt=elev + 1500.0)
+    if phase is PilotPhase.CRUISE:
+        return _cruise_start(plan, performance, wind)
+    if phase is PilotPhase.DESCENT:
+        origin, heading = _along(plan.descent, plan.arrival_runway.heading_deg)
+        return _air_at(plan, origin, heading, SpeedSegment.DESCENT,
+                       vs_sign=-1.0, performance=performance, wind=wind, fallback_alt=plan.cruise_alt_ft)
+    if phase is PilotPhase.APPROACH:
+        return _approach_start(plan, performance, wind)
+    if phase is PilotPhase.LANDING:
+        gs = performance.vref_kt * 0.8
+        return _ground(plan.arrival_runway.lat, plan.arrival_runway.lon,
+                       plan.arrival_runway.heading_deg, gs, elev)
+    if phase is PilotPhase.TAXI_IN:
+        if not plan.taxi_in.points:
+            raise ValueError("заруливание: нужен маршрут")
+        first = plan.taxi_in.points[0]
+        heading = plan.arrival_runway.heading_deg
+        if len(plan.taxi_in.points) > 1:
+            nxt = plan.taxi_in.points[1]
+            heading = bearing_deg(first.lat, first.lon, nxt.lat, nxt.lon)
+        return _ground(first.lat, first.lon, heading, 0.0, elev)
+    if phase is PilotPhase.ARRIVED:
+        gate = plan.arrival_stand
+        return _ground(gate.lat, gate.lon, gate.heading_deg, 0.0, elev)
+    raise ValueError(f"неизвестная фаза {phase}")
+
+
+class Pilot:
+    """Один борт. ``step`` двигает фазу и кинематику. Ветер — снаружи, один на всех.
+
+    ``auto_clear`` сам выдаёт то разрешение, которого фаза ждёт: так
+    headless-рейс проходит без диспетчера. Без флага фаза стоит, пока
+    не позовут ``grant`` или ``release_hold``.
+    """
+
+    def __init__(
+        self,
+        plan: PilotPlan,
+        performance: AircraftPerformance,
+        *,
+        phase: PilotPhase = PilotPhase.PARKED,
+        state: KinematicState | None = None,
+        wind: Wind | None = None,
+        auto_clear: bool = False,
+    ) -> None:
+        self.plan = plan
+        self.performance = performance
+        self.auto_clear = auto_clear
+        self.phase = phase
+        self.t = 0.0
+        self.phase_started = 0.0
+        self.phases = [phase]
+        self.phase_at = [0.0]
+        self.events: list[PilotEvent] = []
+        self.waiting_for: Clearance | None = None
+        self.last_command = KinematicCommand()
+        self.record_commands = False
+        self.commands: list[tuple[PilotPhase, KinematicCommand]] = []
+        self.ground_hold = False
+        self.lineup_forced = False
+        self.liftoff_m: float | None = None
+        self.approach_heading_error = 0.0
+        self.min_agl = 0.0
+        self.max_alt = plan.elevation_ft
+        self._granted: set[Clearance] = set()
+        self._chase = Chase((), capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
+        self._hold_open = False
+        self._hold_token = 0
+        self._released_token = 0
+        self._push_aimed = False
+        self._push_done = False
+        self._lined = False
+        self._announced_ready = False
+        self._missed: tuple[RoutePoint, ...] | None = None
+        self._leg_heading = plan.departure_runway.heading_deg
+        wind = wind if wind is not None else Wind.calm()
+        if state is None:
+            state = initial_state(plan, phase, performance, wind)
+        else:
+            _check_supplied(phase, state, plan)
+        self._announced_airborne = not state.on_ground
+        self.kinematics = AircraftKinematics(performance, state, wind)
+        self._arm_phase(phase)
+
+    @property
+    def state(self) -> KinematicState:
+        return self.kinematics.state
+
+    @property
+    def surfaces(self) -> Surfaces:
+        return presentation(self.phase, self.state)
+
+    def grant(self, clearance: Clearance) -> None:
+        """Разрешение диспетчера. ``HOLD`` отпускает текущее ожидание на рулении."""
+        if clearance is Clearance.HOLD:
+            self.release_hold()
+            return
+        self._granted.add(clearance)
+        if self.waiting_for is clearance:
+            self.waiting_for = None
+
+    def release_hold(self) -> None:
+        self._released_token = self._hold_token
+        if self.waiting_for is Clearance.HOLD:
+            self.waiting_for = None
+
+    def set_ground_hold(self, held: bool) -> None:
+        """#32 останавливает борт на рулении. Фаза и курсор не двигаются."""
+        self.ground_hold = bool(held)
+
+    def go_around(self) -> bool:
+        """Уход с захода или с ещё не приземлённой посадки. Путь — курс ВПП.
+
+        Процедуру ухода подставит #30. Пока одна точка впереди и набор,
+        чтобы #32 мог увести борт с занятой полосы.
+        """
+        state = self.state
+        if self.phase not in (PilotPhase.APPROACH, PilotPhase.LANDING) or state.on_ground:
+            return False
+        runway = self.plan.arrival_runway
+        lat, lon = destination(state.lat, state.lon, runway.heading_deg, 8.0)
+        alt = max(state.alt_ft + 1500.0, runway.elevation_ft + 2000.0)
+        self._missed = (RoutePoint(lat, lon, "missed", alt),)
+        self._enter(PilotPhase.CLIMB)
+        self._emit(PilotEvent.GO_AROUND)
+        return True
+
+    def step(self, dt: float) -> KinematicState:
+        """Один интервал. Внутри режется по 0.25 с, чтобы точка сменилась до разворота назад."""
+        _check_dt(dt)
+        if dt == 0.0:
+            return self.state
+        self._apply_auto_clear()
+        left = float(dt)
+        while left > 1e-12:
+            part = min(_CHUNK_S, left)
+            self.t += part
+            self._once(part)
+            self._note_envelope()
+            left -= part
+        return self.state
+
+    def protocol_fields(self, *, spawn: bool) -> dict:
+        """Кадр ``spawn`` или ``update`` v1. ``t_s`` нет: это не часы сценария.
+
+        Поза — из кинематики. Шасси, закрылки, огни и нули спойлеров с реверсом
+        добавляет фаза: в ``pose_fields()`` их нет.
+        """
+        state = self.state
+        surf = self.surfaces
+        body = state.pose_fields()
+        body["id"] = self.plan.ident
+        body["gear"] = surf.gear
+        body["flaps"] = surf.flaps
+        body["spoilers"] = surf.spoilers
+        body["reverse"] = surf.reverse
+        body["lights"] = surf.lights.as_dict()
+        if spawn:
+            body["icao_type"] = self.plan.icao_type
+            body["callsign"] = self.plan.callsign
+            if self.plan.airline:
+                body["airline"] = self.plan.airline
+            if self.plan.mode_s is not None:
+                body["mode_s"] = self.plan.mode_s
+        return body
+
+    def status(self) -> str:
+        state = self.state
+        wait = self.waiting_for.value if self.waiting_for is not None else "-"
+        return (
+            f"{self.phase.value} t={self.t:.0f} alt={state.alt_ft:.0f} "
+            f"gs={state.gs_kt:.0f} ias={state.ias_kt:.0f} vs={state.vs_fpm:.0f} "
+            f"hdg={state.heading_deg:.0f} ground={state.on_ground} wait={wait}"
+        )
+
+    def _apply_auto_clear(self) -> None:
+        if not self.auto_clear or self.waiting_for is None:
+            return
+        self.grant(self.waiting_for)
+
+    def _once(self, dt: float) -> None:
+        phase = self.phase
+        if phase is PilotPhase.PARKED:
+            self._parked(dt)
+        elif phase is PilotPhase.PUSHBACK:
+            self._pushback(dt)
+        elif phase is PilotPhase.TAXI_OUT:
+            self._taxi(dt, to_lineup=True)
+        elif phase is PilotPhase.LINEUP:
+            self._lineup(dt)
+        elif phase is PilotPhase.TAKEOFF:
+            self._takeoff(dt)
+        elif phase is PilotPhase.CLIMB:
+            self._climb(dt)
+        elif phase is PilotPhase.CRUISE:
+            self._cruise(dt)
+        elif phase is PilotPhase.DESCENT:
+            self._descent(dt)
+        elif phase is PilotPhase.APPROACH:
+            self._approach(dt)
+        elif phase is PilotPhase.LANDING:
+            self._landing(dt)
+        elif phase is PilotPhase.TAXI_IN:
+            self._taxi(dt, to_lineup=False)
+        else:
+            self._arrived(dt)
+
+    def _parked(self, dt: float) -> None:
+        if self._cleared_to_leave_stand():
+            self._enter(PilotPhase.PUSHBACK if self.plan.pushback.points else PilotPhase.TAXI_OUT)
+            return
+        self._stop(dt, self.plan.stand.heading_deg)
+        if self._announced_ready or self.t < self.plan.ready_s:
+            return
+        self._announced_ready = True
+        if self.plan.pushback.points:
+            self._emit(PilotEvent.READY_FOR_PUSHBACK)
+            self.waiting_for = Clearance.PUSHBACK
+        else:
+            self._emit(PilotEvent.READY_TO_TAXI)
+            self.waiting_for = Clearance.TAXI
+
+    def _cleared_to_leave_stand(self) -> bool:
+        if self.plan.pushback.points:
+            return Clearance.PUSHBACK in self._granted
+        return Clearance.TAXI in self._granted
+
+    def _pushback(self, dt: float) -> None:
+        if self._push_done and Clearance.TAXI in self._granted:
+            self._enter(PilotPhase.TAXI_OUT)
+            return
+        if self.ground_hold:
+            self._stop(dt, self.state.heading_deg)
+            return
+        if not self._push_aimed:
+            self._aim_along_chase()
+            self._push_aimed = True
+        if self._push_done:
+            self._stop(dt, self.state.heading_deg)
+            return
+        point = self._chase.current()
+        if point is None:
+            self._finish_pushback()
+            self._stop(dt, self.state.heading_deg)
+            return
+        self._fly(dt, self._speed(SpeedSegment.PUSHBACK, lat=point.lat, lon=point.lon, airborne=False))
+        self._chase.observe(self.state.lat, self.state.lon, self.state.gs_kt, self.state.track_deg)
+        if self._chase.done or self._chase.holding:
+            self._finish_pushback()
+
+    def _finish_pushback(self) -> None:
+        if self._push_done:
+            return
+        self._push_done = True
+        self._emit(PilotEvent.PUSHBACK_COMPLETE)
+        self._emit(PilotEvent.READY_TO_TAXI)
+        self.waiting_for = Clearance.TAXI
+
+    def _aim_along_chase(self) -> None:
+        """Нос на первую точку. Тягач разворачивает борт, модель назад не едет."""
+        point = self._chase.current()
+        if point is None:
+            return
+        state = self.state
+        bearing = bearing_deg(state.lat, state.lon, point.lat, point.lon)
+        state.heading_deg = bearing
+        state.track_deg = bearing
+
+    def _taxi(self, dt: float, *, to_lineup: bool) -> None:
+        if self.ground_hold:
+            self._stop(dt, self.state.heading_deg)
+            return
+        if self._chase.holding:
+            self._hold(dt, to_lineup=to_lineup)
+            return
+        if self._chase.done:
+            if to_lineup:
+                self._enter(PilotPhase.LINEUP)
+                return
+            # Точка стоянки захвачена на скорости руления. Гасим её здесь,
+            # иначе «на стоянке» ещё катится.
+            self._stop(dt, self.state.heading_deg)
+            if self.state.gs_kt < 1.0:
+                self._enter(PilotPhase.ARRIVED)
+            return
+        point = self._chase.current()
+        if point is None:
+            self._chase.done = True
+            self._stop(dt, self.state.heading_deg)
+            return
+        segment = self._taxi_segment(point)
+        self._fly(dt, self._speed(segment, lat=point.lat, lon=point.lon, airborne=False))
+        self._chase.observe(self.state.lat, self.state.lon, self.state.gs_kt, self.state.track_deg)
+
+    def _taxi_segment(self, point: RoutePoint) -> SpeedSegment:
+        state = self.state
+        dist = meters(state.lat, state.lon, point.lat, point.lon)
+        bearing = bearing_deg(state.lat, state.lon, point.lat, point.lon)
+        sharp = angle_diff(bearing, state.heading_deg) > 50.0 and dist < 250.0
+        near_hold = self._chase.is_hold(point) and dist < 180.0
+        last = self._chase.index >= len(self._chase.points) - 1
+        close_end = last and dist < 220.0
+        if sharp or near_hold or close_end:
+            return SpeedSegment.TAXI_SLOW
+        return SpeedSegment.TAXI
+
+    def _hold(self, dt: float, *, to_lineup: bool) -> None:
+        if not self._hold_open:
+            self._hold_open = True
+            self._hold_token += 1
+            self._emit(PilotEvent.HOLDING_SHORT)
+            last = self._chase.index >= len(self._chase.points) - 1
+            self.waiting_for = Clearance.LINEUP if to_lineup and last else Clearance.HOLD
+        if self._hold_released(to_lineup):
+            self._hold_open = False
+            self.waiting_for = None
+            done_after = self._chase.index >= len(self._chase.points) - 1
+            self._chase.release()
+            if to_lineup and done_after:
+                self._enter(PilotPhase.LINEUP)
+            return
+        self._stop(dt, self.state.heading_deg)
+
+    def _hold_released(self, to_lineup: bool) -> bool:
+        if self.waiting_for is Clearance.LINEUP:
+            return Clearance.LINEUP in self._granted
+        if self.waiting_for is Clearance.HOLD:
+            return self._released_token >= self._hold_token
+        return self._released_token >= self._hold_token or (to_lineup and Clearance.LINEUP in self._granted)
+
+    def _lineup(self, dt: float) -> None:
+        if self._lined and Clearance.TAKEOFF in self._granted:
+            self._enter(PilotPhase.TAKEOFF)
+            return
+        if self.ground_hold:
+            self._stop(dt, self.state.heading_deg)
+            return
+        state = self.state
+        runway = self.plan.departure_runway
+        point = self.plan.lineup
+        dist = meters(state.lat, state.lon, point.lat, point.lon)
+        error = angle_diff(state.heading_deg, runway.heading_deg)
+        if dist > 70.0 and self.t - self.phase_started < LINEUP_FORCE_S:
+            self._fly(dt, self._speed(SpeedSegment.TAXI_SLOW, lat=point.lat, lon=point.lon, airborne=False))
+        else:
+            if self.t - self.phase_started >= LINEUP_FORCE_S and error > LINEUP_ALIGN_DEG:
+                state.heading_deg = runway.heading_deg
+                state.track_deg = runway.heading_deg
+                self.lineup_forced = True
+                error = 0.0
+            gs = 0.0 if error <= LINEUP_ALIGN_DEG else self.performance.taxi_slow_kt
+            self._fly(dt, KinematicCommand(gs_kt=gs, heading_deg=runway.heading_deg, airborne=False))
+        state = self.state
+        dist = meters(state.lat, state.lon, point.lat, point.lon)
+        error = angle_diff(state.heading_deg, runway.heading_deg)
+        if not self._lined and dist < 80.0 and error <= LINEUP_ALIGN_DEG and state.gs_kt < 6.0:
+            self._lined = True
+            self._emit(PilotEvent.LINED_UP)
+            self.waiting_for = Clearance.TAKEOFF
+
+    def _takeoff(self, dt: float) -> None:
+        runway = self.plan.departure_runway
+        # Высота без вертикали: вместе модель оставит только вертикаль.
+        # Цель выше полосы разрешает отрыв, набор до неё доделает фаза набора.
+        self._fly(dt, self._speed(
+            SpeedSegment.TAKEOFF,
+            alt_ft=self.plan.cruise_alt_ft,
+            heading_deg=runway.heading_deg,
+            airborne=True,
+        ))
+        state = self.state
+        if not state.on_ground and not self._announced_airborne:
+            self._announced_airborne = True
+            self.liftoff_m = meters(state.lat, state.lon, self.plan.lineup.lat, self.plan.lineup.lon)
+            self._emit(PilotEvent.AIRBORNE)
+        if not state.on_ground and state.alt_ft - state.ground_ft >= CLIMB_AGL_FT:
+            self._enter(PilotPhase.CLIMB)
+
+    def _climb(self, dt: float) -> None:
+        # Ограничение точки, которую уже переросли, вниз не тянет: набор
+        # продолжает к эшелону, а не снижается обратно на 2500.
+        point = self._chase.current()
+        target = self.plan.cruise_alt_ft
+        if point is not None and point.alt_ft is not None and self.state.alt_ft < float(point.alt_ft) + 150.0:
+            target = min(float(point.alt_ft), self.plan.cruise_alt_ft)
+        self._fly_towards(dt, self._climb_segment(), target, point)
+        if self._missed is not None and self._chase.done:
+            return
+        if self._leveled(self.plan.cruise_alt_ft) and self._chase.done:
+            self._enter(PilotPhase.CRUISE)
+
+    def _cruise(self, dt: float) -> None:
+        self._fly_towards(dt, SpeedSegment.CRUISE, self.plan.cruise_alt_ft, self._chase.current())
+        if self._chase.done and self._leveled(self.plan.cruise_alt_ft):
+            self._enter(PilotPhase.DESCENT)
+
+    def _descent(self, dt: float) -> None:
+        floor = self._descent_floor()
+        target_alt, point = self._vertical_target(floor)
+        self._fly_towards(dt, SpeedSegment.DESCENT, target_alt, point)
+        if self._chase.done and abs(self.state.alt_ft - floor) < 450.0:
+            self._enter(PilotPhase.APPROACH)
+
+    def _descent_floor(self) -> float:
+        if self.plan.descent and self.plan.descent[-1].alt_ft is not None:
+            return float(self.plan.descent[-1].alt_ft)
+        return self.plan.arrival_runway.elevation_ft + 1500.0
+
+    def _approach(self, dt: float) -> None:
+        state = self.state
+        runway = self.plan.arrival_runway
+        dist = meters(state.lat, state.lon, runway.lat, runway.lon)
+        vs = self._approach_vs(dist)
+        point = self._chase.current()
+        if point is not None:
+            command = self._speed(SpeedSegment.APPROACH, vs_fpm=vs, lat=point.lat, lon=point.lon, airborne=True)
+        else:
+            command = self._speed(
+                SpeedSegment.APPROACH, vs_fpm=vs, heading_deg=runway.heading_deg, airborne=True,
+            )
+        self._fly(dt, command)
+        state = self.state
+        self._chase.observe(state.lat, state.lon, state.gs_kt, state.track_deg)
+        dist = meters(state.lat, state.lon, runway.lat, runway.lon)
+        if dist < 3000.0:
+            error = angle_diff(state.heading_deg, runway.heading_deg)
+            if error > self.approach_heading_error:
+                self.approach_heading_error = error
+        if state.on_ground:
+            self._enter(PilotPhase.LANDING)
+
+    def _approach_vs(self, dist_m: float) -> float:
+        """Только вертикаль, без высоты: луч 3° плюс поправка, если борт выше или ниже."""
+        state = self.state
+        runway = self.plan.arrival_runway
+        bearing = bearing_deg(state.lat, state.lon, runway.lat, runway.lon)
+        behind = angle_diff(bearing, runway.heading_deg) > 90.0
+        gs = max(state.gs_kt, 80.0)
+        vs = glideslope_vs_fpm(gs)
+        if not behind:
+            desired = approach_altitude_ft(dist_m, runway.elevation_ft)
+            vs += _clamp((desired - state.alt_ft) / 10.0 * 60.0, -800.0, 1000.0)
+        return _clamp(vs, -self.performance.max_descent_fpm, 600.0)
+
+    def _landing(self, dt: float) -> None:
+        runway = self.plan.arrival_runway
+        self._fly(dt, self._speed(
+            SpeedSegment.LANDING_ROLL, heading_deg=runway.heading_deg, airborne=False,
+        ))
+        if self.state.on_ground and self.state.gs_kt < 25.0:
+            self._enter(PilotPhase.TAXI_IN)
+
+    def _arrived(self, dt: float) -> None:
+        self._stop(dt, self.state.heading_deg)
+
+    def _fly_towards(self, dt: float, segment: SpeedSegment, alt_ft: float, point: RoutePoint | None) -> None:
+        if point is not None:
+            self._fly(dt, self._speed(segment, alt_ft=alt_ft, lat=point.lat, lon=point.lon, airborne=True))
+            self._leg_heading = bearing_deg(self.state.lat, self.state.lon, point.lat, point.lon)
+        else:
+            # Участок кончился, высота ещё нет. Курсом, не точкой позади.
+            self._fly(dt, self._speed(
+                segment, alt_ft=alt_ft, heading_deg=self._leg_heading, airborne=True,
+            ))
+        if point is not None:
+            self._chase.observe(self.state.lat, self.state.lon, self.state.gs_kt, self.state.track_deg)
+
+    def _vertical_target(self, default_alt: float) -> tuple[float, RoutePoint | None]:
+        point = self._chase.current()
+        if point is None:
+            return default_alt, None
+        if point.alt_ft is None:
+            return default_alt, point
+        return float(point.alt_ft), point
+
+    def _climb_segment(self) -> SpeedSegment:
+        if self.state.alt_ft < INITIAL_CLIMB_FT:
+            return SpeedSegment.INITIAL_CLIMB
+        return SpeedSegment.CLIMB
+
+    def _leveled(self, alt_ft: float) -> bool:
+        state = self.state
+        return abs(state.alt_ft - alt_ft) < ALT_TOL_FT and abs(state.vs_fpm) < VS_LEVEL_FPM
+
+    def _speed(self, segment: SpeedSegment, **kwargs) -> KinematicCommand:
+        if kwargs.get("alt_ft") is not None and kwargs.get("vs_fpm") is not None:
+            raise RuntimeError("высота и вертикальная скорость заданы вместе")
+        target = scheduled_speed(self.performance, segment, self.state.alt_ft)
+        return command_with_speed(target, **kwargs)
+
+    def _stop(self, dt: float, heading: float) -> None:
+        self._fly(dt, KinematicCommand(gs_kt=0.0, heading_deg=heading, airborne=False))
+
+    def _fly(self, dt: float, command: KinematicCommand) -> None:
+        if command.alt_ft is not None and command.vs_fpm is not None:
+            raise RuntimeError("высота и вертикальная скорость заданы вместе")
+        self.last_command = command
+        if self.record_commands:
+            self.commands.append((self.phase, command))
+        self.kinematics.step(dt, command)
+
+    def _note_envelope(self) -> None:
+        state = self.state
+        agl = state.alt_ft - state.ground_ft
+        if agl < self.min_agl:
+            self.min_agl = agl
+        if state.alt_ft > self.max_alt:
+            self.max_alt = state.alt_ft
+
+    def _enter(self, phase: PilotPhase) -> None:
+        if phase is self.phase:
+            return
+        old = self.phase
+        self.phase = phase
+        self.phases.append(phase)
+        self.phase_at.append(self.t)
+        self.phase_started = self.t
+        self._arm_phase(phase)
+        log.info("AI-фаза: %s -> %s", PHASE_RU[old], PHASE_RU[phase])
+        if phase is PilotPhase.CRUISE:
+            self._emit(PilotEvent.LEVEL_CRUISE)
+        elif phase is PilotPhase.APPROACH:
+            self._emit(PilotEvent.APPROACHING)
+        elif phase is PilotPhase.LANDING:
+            self._emit(PilotEvent.LANDED)
+        elif phase is PilotPhase.ARRIVED:
+            self._emit(PilotEvent.ON_STAND)
+
+    def _arm_phase(self, phase: PilotPhase) -> None:
+        state = self.state
+        self._hold_open = False
+        if phase is PilotPhase.PUSHBACK:
+            self._chase = Chase(self.plan.pushback.points, capture_m=PUSH_CAPTURE_M, pass_m=PUSH_PASS_M)
+            self._push_aimed = False
+            self._push_done = False
+        elif phase is PilotPhase.TAXI_OUT:
+            route = self.plan.taxi_out
+            self._chase = Chase(route.points, route.hold_shorts, capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+        elif phase is PilotPhase.TAXI_IN:
+            route = self.plan.taxi_in
+            self._chase = Chase(route.points, route.hold_shorts, capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+        elif phase is PilotPhase.CLIMB:
+            points = self._missed if self._missed is not None else self.plan.climb
+            self._chase = Chase(points, capture_m=AIR_CAPTURE_M, pass_m=AIR_PASS_M)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+            self._leg_heading = state.heading_deg
+        elif phase is PilotPhase.CRUISE:
+            self._chase = Chase(self.plan.cruise, capture_m=AIR_CAPTURE_M, pass_m=AIR_PASS_M)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+            self._leg_heading = state.heading_deg
+        elif phase is PilotPhase.DESCENT:
+            self._chase = Chase(self.plan.descent, capture_m=AIR_CAPTURE_M, pass_m=AIR_PASS_M)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+            self._leg_heading = state.heading_deg
+        elif phase is PilotPhase.APPROACH:
+            self._chase = Chase(self.plan.approach, capture_m=400.0, pass_m=900.0)
+            self._chase.arm(state.lat, state.lon, state.track_deg)
+            self._leg_heading = self.plan.arrival_runway.heading_deg
+        else:
+            self._chase = Chase((), capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
+
+    def _emit(self, event: PilotEvent) -> None:
+        self.events.append(event)
+
+
+def _ground(lat: float, lon: float, heading: float, gs: float, elev: float) -> KinematicState:
+    heading = float(heading) % 360.0
+    speed = max(0.0, gs)
+    return KinematicState(
+        lat=lat, lon=lon, alt_ft=elev, heading_deg=heading,
+        ias_kt=speed, gs_kt=speed, vs_fpm=0.0, on_ground=True,
+        ground_ft=elev, track_deg=heading,
+    )
+
+
+def _taxi_start(plan: PilotPlan, elev: float) -> KinematicState:
+    if plan.pushback.points:
+        origin = plan.pushback.points[-1]
+    elif plan.taxi_out.points:
+        origin = plan.taxi_out.points[0]
+    else:
+        origin = RoutePoint(plan.stand.lat, plan.stand.lon, plan.stand.name)
+    heading = plan.stand.heading_deg
+    if plan.taxi_out.points:
+        nxt = plan.taxi_out.points[0]
+        if meters(origin.lat, origin.lon, nxt.lat, nxt.lon) > 5.0:
+            heading = bearing_deg(origin.lat, origin.lon, nxt.lat, nxt.lon)
+    return _ground(origin.lat, origin.lon, heading, 0.0, elev)
+
+
+def _along(points: tuple[RoutePoint, ...], fallback: float) -> tuple[RoutePoint, float]:
+    """Первая точка участка и курс на следующую. Пустой участок — ошибка."""
+    if not points:
+        raise ValueError("воздушный участок пуст")
+    origin = points[0]
+    heading = fallback
+    if len(points) > 1 and meters(origin.lat, origin.lon, points[1].lat, points[1].lon) > 5.0:
+        heading = bearing_deg(origin.lat, origin.lon, points[1].lat, points[1].lon)
+    return origin, heading
+
+
+def _air_at(
+    plan: PilotPlan,
+    point: RoutePoint,
+    heading: float,
+    segment: SpeedSegment,
+    *,
+    vs_sign: float,
+    performance: AircraftPerformance,
+    wind: Wind,
+    fallback_alt: float,
+) -> KinematicState:
+    alt = float(point.alt_ft) if point.alt_ft is not None else fallback_alt
+    if alt <= plan.elevation_ft:
+        alt = plan.elevation_ft + 800.0
+    ias = scheduled_speed(performance, segment, alt).knots
+    vs = 1200.0 * vs_sign
+    return KinematicState.flying(
+        point.lat, point.lon, heading_deg=heading, alt_ft=alt, ias_kt=ias,
+        vs_fpm=vs, ground_ft=plan.elevation_ft, wind=wind,
+    )
+
+
+def _cruise_start(plan: PilotPlan, performance: AircraftPerformance, wind: Wind) -> KinematicState:
+    if not plan.cruise:
+        raise ValueError("крейсер: нужна хотя бы одна точка")
+    first = plan.cruise[0]
+    if plan.climb:
+        origin = plan.climb[-1]
+        if meters(origin.lat, origin.lon, first.lat, first.lon) < 1000.0:
+            origin = _short_of(first, plan.departure_runway.heading_deg)
+    else:
+        origin = _short_of(first, plan.departure_runway.heading_deg)
+    heading = bearing_deg(origin.lat, origin.lon, first.lat, first.lon)
+    alt = plan.cruise_alt_ft
+    ias = scheduled_speed(performance, SpeedSegment.CRUISE, alt).knots
+    return KinematicState.flying(
+        origin.lat, origin.lon, heading_deg=heading, alt_ft=alt, ias_kt=ias,
+        vs_fpm=0.0, ground_ft=plan.elevation_ft, wind=wind,
+    )
+
+
+def _approach_start(plan: PilotPlan, performance: AircraftPerformance, wind: Wind) -> KinematicState:
+    runway = plan.arrival_runway
+    if plan.descent:
+        point = plan.descent[-1]
+        lat, lon = point.lat, point.lon
+        alt = float(point.alt_ft) if point.alt_ft is not None else runway.elevation_ft + 2000.0
+    elif plan.approach:
+        lat, lon = destination(runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, 8.0)
+        alt = approach_altitude_ft(8000.0, runway.elevation_ft)
+    else:
+        raise ValueError("заход: нужна точка снижения или порог")
+    if alt <= plan.elevation_ft + 100.0:
+        alt = plan.elevation_ft + 800.0
+    heading = bearing_deg(lat, lon, runway.lat, runway.lon)
+    ias = scheduled_speed(performance, SpeedSegment.APPROACH, alt).knots
+    vs = glideslope_vs_fpm(max(ias, 80.0))
+    return KinematicState.flying(
+        lat, lon, heading_deg=heading, alt_ft=alt, ias_kt=ias, vs_fpm=vs,
+        ground_ft=plan.elevation_ft, wind=wind,
+    )
+
+
+def _short_of(point: RoutePoint, heading: float) -> RoutePoint:
+    lat, lon = destination(point.lat, point.lon, (heading + 180.0) % 360.0, 3.0)
+    return RoutePoint(lat, lon, point.name, point.alt_ft)
+
+
+def _check_supplied(phase: PilotPhase, state: KinematicState, plan: PilotPlan) -> None:
+    if phase in _AIR_START and (state.on_ground or state.alt_ft <= state.ground_ft):
+        raise ValueError(f"{PHASE_RU[phase]}: борт должен быть в воздухе выше земли")
+    if phase in _GROUND_START and not state.on_ground:
+        raise ValueError(f"{PHASE_RU[phase]}: борт должен быть на земле")
+    if phase is PilotPhase.TAKEOFF and not state.on_ground and state.alt_ft - state.ground_ft > 3000.0:
+        raise ValueError("взлёт: слишком высоко для старта с разбега")
+    if phase is PilotPhase.LANDING and not state.on_ground and state.alt_ft - plan.elevation_ft > 1500.0:
+        raise ValueError("посадка: в воздухе выше круга это ещё заход")
+
+
+def _check_dt(dt: float) -> None:
+    if isinstance(dt, bool) or not isinstance(dt, (int, float)):
+        raise ValueError("dt: нужно число")
+    if dt != dt or dt in (float("inf"), float("-inf")):
+        raise ValueError("dt: нужно конечное число")
+    if dt < 0.0:
+        raise ValueError("dt: отрицательный шаг не двигает борт")
+    if dt > _MAX_STEP_S:
+        raise ValueError("dt: не больше 30 с за один шаг")
+
+
+def _latlon(lat: float, lon: float) -> None:
+    if not -90.0 <= float(lat) <= 90.0 or not -180.0 <= float(lon) <= 180.0:
+        raise ValueError("координата вне диапазона")
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value

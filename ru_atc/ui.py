@@ -24,6 +24,7 @@ def run_tk(app):
     menubar = tk.Menu(root)
     traffic_menu = tk.Menu(menubar, tearoff=0)
     traffic_menu.add_command(label="Сценарий UUEE", command=app.start_traffic_poc)
+    traffic_menu.add_command(label="Рейс UUEE", command=app.start_traffic_pattern)
     leave_var = tk.BooleanVar(value=bool((app.cfg.get("traffic") or {}).get("leave_stock_atc", False)))
     traffic_menu.add_checkbutton(
         label="Не трогать штатный ATC",
