@@ -48,7 +48,7 @@ def test_warning_only_on_string_mismatch():
     del old["plugin_version"]
     assert plugin_version_warning(old) is None
     assert plugin_version_warning(_status(plugin_version=1)) is None
-    assert plugin_version_warning("0.4.0-beta") is None
+    assert plugin_version_warning(__version__) is None
     assert plugin_version_warning(_status(plugin_version=None), app_version=1) is None
 
 
