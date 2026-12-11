@@ -15,17 +15,18 @@
 пересечение, а проезд по полосе.
 
 К ВПП назначения маршрут кончается на предварительном старте. Горячая зона 1204
-висит на ребре, поэтому держится тот его конец, с которого в зону въезжают.
-С противоположной стороны предварительный — другой конец того же ребра.
-06C и 24C — разные концы: зона ищется по точному имени и только у порога
-запрошенного конца. Зона противоположного конца маршрут не заканчивает.
-Узел на осевой сам по себе не предварительный: им становится вход в зону.
+ищется по точному имени конца и только у его порога. Если зона есть и на рулёжке,
+и на ребре ``runway``, предварительный — рулёжный конец рулёжного ребра: узел
+на осевой целью не становится. Ребро ``runway`` с зоной берётся, только когда
+рулёжной зоны этого конца нет. 06C и 24C друг друга не подменяют.
 Чужую ВПП проезжаем как пересечение, точка hold short остаётся на въезде.
 Полосу прибытия тоже можно пересечь, вдоль неё — нет.
 
-Стоянка к сети не привязана. Подвод — к ближайшему достижимому узлу в пределах
-``JOIN_MAX_M``. Более дальний узел внутри радиуса не берётся, даже если прямая
-до него короче пути по графу. Точка без рёбер внутри радиуса сеть не закрывает.
+Стоянка к сети не привязана. Подвод — к ближайшему достижимому узлу рулёжки в
+пределах ``JOIN_MAX_M``. Узел, у которого только рёбра ``runway``, стоянку не
+принимает, даже если он ближе. Более дальний узел внутри радиуса не берётся,
+даже если прямая до него короче пути по графу. Точка без рёбер внутри радиуса
+сеть не закрывает.
 Если все связанные узлы дальше, берётся ближайшая группа; связный тупик радиус
 не раздвигает. Если нос смотрит не на выбранный узел, перед рулением
 прямое выталкивание против курса стоянки на ``PUSHBACK_M`` (или короче,
@@ -235,8 +236,11 @@ class TaxiRouter:
             self._axis[ident] = float(runway.heading_true) % 360.0
             self._threshold[ident] = (runway.lat, runway.lon)
         self._taxi_nodes: Set[int] = set()
+        self._runway_nodes: Set[int] = set()
         for edge in network.edges:
             if edge.kind == "runway":
+                self._runway_nodes.add(edge.start_id)
+                self._runway_nodes.add(edge.end_id)
                 continue
             self._taxi_nodes.add(edge.start_id)
             self._taxi_nodes.add(edge.end_id)
@@ -293,19 +297,25 @@ class TaxiRouter:
         """Узлы предварительного и id рёбер, в которые въезжать уже нельзя.
 
         Зона 1204 этого точного конца (06C не заменяет 24C) и только та, что у
-        его порога. Класс ширины на такое ребро не проходит — пусто, а не объезд
-        по полосе. Зоны нет вовсе — ближайшие к порогу узлы рулёжки.
-        Ребро ``runway`` без зоны цель не создаёт: иначе предварительный
-        оказывается на осевой у первого пересечения.
+        его порога. Рулёжная зона важнее зоны на ребре ``runway``: иначе цель —
+        дальний узел осевой, а рулёжка у порога в кластер не попадает.
+        Класс ширины на такое ребро не проходит — пусто, а не объезд по полосе.
+        Зоны нет вовсе — ближайшие к порогу узлы рулёжки, не осевой.
         """
         zones = [edge for edge in self.network.edges if self._zone_exact(edge, ident)]
-        if not zones:
+        taxi_zones = [edge for edge in zones if edge.kind != "runway"]
+        pool = taxi_zones or [edge for edge in zones if edge.kind == "runway"]
+        if not pool:
             return set(self._threshold_goals(ident)), set()
-        fitting = [edge for edge in zones if width_fits(edge.width, width)]
+        fitting = [edge for edge in pool if width_fits(edge.width, width)]
         if not fitting:
             return set(), set()
         cluster = self._near_threshold_edges(ident, fitting)
-        return set(self._entrances(cluster)), {id(edge) for edge in cluster}
+        goals = self._hold_nodes(cluster, ident)
+        if not goals and taxi_zones:
+            # У рулёжной зоны оба конца на осевой — не подменять её полосой.
+            return set(), set()
+        return set(goals), {id(edge) for edge in cluster}
 
     def _zone_exact(self, edge: AptTaxiEdge, ident: str) -> bool:
         want = ident.strip().upper()
@@ -313,6 +323,71 @@ class TaxiRouter:
             for item in zone.runways:
                 if item.strip().upper() == want:
                     return True
+        return False
+
+    def _hold_nodes(self, edges: Sequence[AptTaxiEdge], ident: str) -> List[int]:
+        """Предварительный — рулёжный конец зоны, не узел на осевой этой ВПП.
+
+        «На осевой» — конец ребра ``runway`` с именем этого конца. Чужая полоса
+        узел не делает осевой: иначе предварительный уезжает за линию ожидания.
+        Оба конца на этой осевой — держим тот, откуда рулёжка уходит на перрон.
+        Оба на рулёжке — как раньше, с той стороны, откуда в зону въезжают.
+        """
+        found: List[int] = []
+        seen: Set[int] = set()
+        open_edges: List[AptTaxiEdge] = []
+        for edge in edges:
+            ends = [node_id for node_id in (edge.start_id, edge.end_id)
+                    if node_id in self.network.nodes]
+            on = [node_id for node_id in ends if self._on_this_runway(node_id, ident)]
+            off = [node_id for node_id in ends if node_id not in on]
+            if len(off) == 1 and on:
+                chosen = off
+            elif not on:
+                open_edges.append(edge)
+                continue
+            else:
+                # Оба конца на осевой: зона нарисована между теми же узлами, что и ВПП.
+                # Держим тот, откуда рулёжка продолжается на перрон.
+                apron = [node_id for node_id in ends if self._taxiway_beyond(node_id, edge)]
+                if len(apron) == 1:
+                    chosen = apron
+                else:
+                    open_edges.append(edge)
+                    continue
+            for node_id in chosen:
+                if node_id not in seen:
+                    seen.add(node_id)
+                    found.append(node_id)
+        for node_id in self._entrances(open_edges):
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+            found.append(node_id)
+        if found or any(edge.kind != "runway" for edge in edges):
+            return found
+        # Зоны только на осевой: другого конца нет, держим вход в ребро.
+        return self._entrances(edges)
+
+    def _on_this_runway(self, node_id: int, ident: str) -> bool:
+        for edge in self.network.edges:
+            if edge.kind != "runway" or node_id not in (edge.start_id, edge.end_id):
+                continue
+            names = _edge_runway_idents(edge.name)
+            if not names or any(_same_runway(item, ident) for item in names):
+                return True
+        return False
+
+    def _taxiway_beyond(self, node_id: int, edge: AptTaxiEdge) -> bool:
+        """С узла есть рулёжка, кроме самого ребра зоны."""
+        for link in self.network.outgoing(node_id):
+            if link.kind != "runway" and link.edge is not edge:
+                return True
+        for other in self.network.edges:
+            if other is edge or other.kind == "runway":
+                continue
+            if other.start_id == node_id or other.end_id == node_id:
+                return True
         return False
 
     def _entrances(self, edges: Sequence[AptTaxiEdge]) -> List[int]:
@@ -351,17 +426,17 @@ class TaxiRouter:
         if point is None or not self.network.nodes:
             return []
         lat, lon = point
-        pool = [node for node in self.network.nodes.values() if node.node_id in self._taxi_nodes]
+        pool = [node for node in self.network.nodes.values() if not self._runway_only(node.node_id)]
         if not pool:
-            pool = list(self.network.nodes.values())
+            return []
         ranked = sorted(pool, key=lambda node: self._node_meters(node, lat, lon))
         nearest = self._node_meters(ranked[0], lat, lon)
         return [node.node_id for node in ranked
                 if self._node_meters(node, lat, lon) <= nearest + THRESHOLD_SLACK_M]
 
-    def _linked(self, node: AptTaxiNode) -> bool:
-        """Узел хоть к одному ребру привязан. Висячая точка внутри радиуса сеть не закрывает."""
-        return node.node_id in self._taxi_nodes or bool(self.network.outgoing(node.node_id))
+    def _runway_only(self, node_id: int) -> bool:
+        """На узле есть осевая и нет ни одной рулёжки."""
+        return node_id in self._runway_nodes and node_id not in self._taxi_nodes
 
     def _join_pools(self, lat: float, lon: float):
         """Одна группа: узлы в пределах ``JOIN_MAX_M`` либо ближайшая, если все дальше.
@@ -375,8 +450,13 @@ class TaxiRouter:
             key=lambda item: item[0])
         if not ranked_all:
             return
-        linked = [item for item in ranked_all if self._linked(item[1])]
-        ranked = linked or ranked_all
+        # Подвод — к узлу с рулёжкой. Чистая осевая ближе перрона не перебивает.
+        # Точки без рёбер не прячут сеть, но и не заменяют её, если рулёжка есть.
+        taxi = [item for item in ranked_all if item[1].node_id in self._taxi_nodes]
+        if taxi:
+            ranked = taxi
+        else:
+            ranked = [item for item in ranked_all if not self._runway_only(item[1].node_id)] or ranked_all
         nearest = ranked[0][0]
         cut = self.join_max_m if nearest <= self.join_max_m else nearest + JOIN_BAND_M
         pool = [node for dist, node in ranked if dist <= cut + 1e-6]
@@ -689,7 +769,7 @@ class TaxiRouter:
         disp: List[str] = []
         speech: List[str] = []
         seen_twy = False
-        for kind, value in parts:
+        for kind, value in self._phrase_order(parts):
             if kind == "twy":
                 shown, spoken = _taxiway_words(value)
                 if not seen_twy:
@@ -703,6 +783,20 @@ class TaxiRouter:
                 disp.append(shown)
                 speech.append(spoken)
         return ", ".join(disp), ", ".join(speech)
+
+    def _phrase_order(self, parts: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+        """«по» стоит перед первой рулёжкой, а не после hold short на безымянном ребре.
+
+        Путь «без имени, зона 10L, Браво» иначе звучит «перед ВПП 10 левая ожидать, по Браво».
+        """
+        ordered = list(parts)
+        first = next((index for index, (kind, _value) in enumerate(ordered) if kind == "twy"), None)
+        if first is None or first == 0:
+            return ordered
+        lead = ordered[:first]
+        if any(kind != "hold" for kind, _value in lead):
+            return ordered
+        return [ordered[first], *lead, *ordered[first + 1:]]
 
     def _points(self, stand: AptStand, nodes: Sequence[int], links: Sequence[TaxiLink],
                 holds: Sequence[HoldShort], pushback: Optional[Pushback], origin_lat: float,
