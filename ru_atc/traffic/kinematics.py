@@ -5,6 +5,10 @@
 Автомат фаз (#29) ставит цель на каждом тике. Шасси, закрылки и огни
 здесь не считаются: их добавит фаза, когда соберёт кадр протокола v1.
 
+``KinematicState.flying`` собирает борт сразу в воздухе: высота, IAS,
+курс и вертикальная скорость. На создании ``AircraftKinematics`` ветер
+экземпляра переписывает путевую и путевой угол, чтобы первый кадр не врал.
+
 Разворот в воздухе — стандартный, 3°/с, пока крен от этой угловой
 скорости не упирается в предел (25° у земли и на посадочной скорости,
 30° выше — тот же порядок, что номинальный крен BADA 3 для гражданских).
@@ -205,23 +209,55 @@ class KinematicState:
     @classmethod
     def flying(
         cls, lat: float, lon: float, *, heading_deg: float, alt_ft: float,
-        ias_kt: float, ground_ft: float = 0.0,
+        ias_kt: float, vs_fpm: float = 0.0, ground_ft: float = 0.0,
+        wind: Wind | None = None,
     ) -> "KinematicState":
-        heading = float(heading_deg) % 360.0
-        tas = tas_from_ias(ias_kt, alt_ft)
+        """Борт уже в воздухе. Высота, IAS, курс и вертикальная скорость произвольные.
+
+        Высота строго выше земли: на самой полосе это ``parked``, и шаг
+        с нулевой вертикалью сразу поставил бы ``on_ground``. Путевая
+        считается из треугольника ``wind`` (штиль, если ветра нет).
+        ``AircraftKinematics`` при создании переписывает её своим ветром.
+        """
+        lat_v = _require_real(lat, "широта")
+        lon_v = _require_real(lon, "долгота")
+        alt_v = _require_real(alt_ft, "высота")
+        ground_v = _require_real(ground_ft, "высота земли")
+        ias_v = _require_real(ias_kt, "IAS")
+        vs_v = _require_real(vs_fpm, "вертикальная скорость")
+        if not -90.0 <= lat_v <= 90.0:
+            raise ValueError("широта вне -90..90")
+        if not -180.0 <= lon_v <= 180.0:
+            raise ValueError("долгота вне -180..180")
+        if not -2000.0 <= alt_v <= 200000.0:
+            raise ValueError("высота вне -2000..200000 футов")
+        if not alt_v > ground_v:
+            raise ValueError("в воздухе высота должна быть выше земли")
+        if ias_v < 0.0:
+            raise ValueError("IAS в воздухе не бывает отрицательной")
+        if ias_v > 2500.0:
+            raise ValueError("IAS вне 0..2500")
+        heading = _require_real(heading_deg, "курс") % 360.0
+        if heading >= 360.0:
+            heading = 0.0
+        tas = tas_from_ias(ias_v, alt_v)
+        gs, track = ground_from_air(heading, tas, wind if wind is not None else Wind.calm())
         return cls(
-            lat=lat, lon=lon, alt_ft=alt_ft, heading_deg=heading,
-            ias_kt=ias_kt, gs_kt=tas, vs_fpm=0.0, on_ground=False,
-            ground_ft=ground_ft, track_deg=heading,
+            lat=lat_v, lon=lon_v, alt_ft=alt_v, heading_deg=heading,
+            ias_kt=ias_v, gs_kt=gs, vs_fpm=vs_v, on_ground=False,
+            ground_ft=ground_v, track_deg=track,
         )
 
     def pose_fields(self) -> dict:
         """Поля позы протокола v1 без ``id``. Шасси и огни добавляет фаза.
 
         Крен вправо — положительный, как у X-Plane: правый разворот поднимает
-        его. Курс 0…360, тангаж носом вверх положительный.
+        его. Курс 0…360, тангаж носом вверх положительный. Путевая и
+        вертикальная зажаты в диапазон схемы, чтобы один кадр не отвергся.
         """
         heading = self.heading_deg % 360.0
+        if heading >= 360.0:
+            heading = 0.0
         return {
             "lat": self.lat,
             "lon": self.lon,
@@ -229,8 +265,8 @@ class KinematicState:
             "heading": heading,
             "pitch": _clamp(self.pitch_deg, -90.0, 90.0),
             "roll": _clamp(self.roll_deg, -180.0, 180.0),
-            "gs_kt": max(0.0, self.gs_kt),
-            "vs_fpm": 0.0 if self.on_ground else self.vs_fpm,
+            "gs_kt": _clamp(max(0.0, self.gs_kt), 0.0, 2500.0),
+            "vs_fpm": 0.0 if self.on_ground else _clamp(self.vs_fpm, -30000.0, 30000.0),
             "on_ground": self.on_ground,
             "nose_wheel_deg": _clamp(self.nose_wheel_deg, -90.0, 90.0),
         }
@@ -389,8 +425,10 @@ def approach_altitude_ft(distance_m: float, threshold_ft: float, angle_deg: floa
 class AircraftKinematics:
     """Один борт. ``wind`` можно подменить перед шагом: фаза берёт его из Web API.
 
+    На создании в воздухе путевая и путевой угол уже от этого ветра.
     ``step`` делит большой ``dt`` на куски по 0.1 с, но не больше 180 с
-    за вызов. Отрицательный и NaN состояние не двигают.
+    за вызов. Отрицательный ``dt`` состояние не двигает. Неконечные
+    ``dt``, команда или состояние — ``ValueError``.
     """
 
     def __init__(
@@ -402,6 +440,8 @@ class AircraftKinematics:
         self.performance = performance
         self.state = state
         self.wind = wind if wind is not None else Wind.calm()
+        if not state.on_ground:
+            _sync_airborne(state, self.wind)
 
     def step(self, dt: float, command: KinematicCommand | None = None) -> KinematicState:
         if not isinstance(dt, (int, float)) or isinstance(dt, bool):
@@ -413,6 +453,8 @@ class AircraftKinematics:
         if dt > 180.0:
             raise ValueError("dt: не больше 180 с за один шаг")
         cmd = command if command is not None else KinematicCommand()
+        _require_command(cmd)
+        _require_state(self.state)
         left = float(dt)
         while left > 1e-12:
             chunk = min(_MAX_STEP_S, left)
@@ -515,6 +557,11 @@ def _ground_speed(st: KinematicState, cmd: KinematicCommand, perf: AircraftPerfo
 
 
 def _fly_speed(st: KinematicState, cmd: KinematicCommand, perf: AircraftPerformance, dt: float) -> None:
+    # Выше Vmo или ниже нуля один тик уносит борт на тысячи километров.
+    if st.ias_kt < 0.0:
+        st.ias_kt = 0.0
+    elif st.ias_kt > perf.max_ias_kt:
+        st.ias_kt = perf.max_ias_kt
     floor = min_air_ias_kt(perf)
     target = st.ias_kt if cmd.ias_kt is None else cmd.ias_kt
     target = _clamp(target, floor, perf.max_ias_kt)
@@ -544,6 +591,8 @@ def _liftoff_requested(cmd: KinematicCommand, ground_ft: float) -> bool:
 
 
 def _vertical(st: KinematicState, cmd: KinematicCommand, perf: AircraftPerformance, dt: float) -> float:
+    # Диапазон кадра v1. Иначе вертикаль со спавна в десятки тысяч футов за тик.
+    current = _clamp(st.vs_fpm, -30000.0, 30000.0)
     upper = climb_fpm_available(perf, st.alt_ft)
     if st.ias_kt < perf.v2_kt:
         upper *= max(0.25, st.ias_kt / perf.v2_kt)
@@ -563,7 +612,7 @@ def _vertical(st: KinematicState, cmd: KinematicCommand, perf: AircraftPerforman
     if _landing(cmd, st.ground_ft) and 0.0 < agl < FLARE_AGL_FT and target < 0.0:
         mix = _clamp((FLARE_AGL_FT - agl) / FLARE_AGL_FT, 0.0, 1.0)
         target = target * (1.0 - mix) + FLARE_VS_FPM * mix
-    return _approach(st.vs_fpm, target, VS_JERK_FPM_S * dt)
+    return _approach(current, target, VS_JERK_FPM_S * dt)
 
 
 def _landing(cmd: KinematicCommand, ground_ft: float) -> bool:
@@ -617,6 +666,57 @@ def _cruise_ias(perf: AircraftPerformance, alt_ft: float) -> float:
 
 def _ias_for_mach(mach: float, alt_ft: float) -> float:
     return ias_from_tas(mach * speed_of_sound_kt(alt_ft), alt_ft)
+
+
+def _sync_airborne(st: KinematicState, wind: Wind) -> None:
+    """Путевая и путевой угол от текущего курса, IAS и ветра. Землю не трогает."""
+    tas = tas_from_ias(max(st.ias_kt, 0.0), st.alt_ft)
+    st.gs_kt, st.track_deg = ground_from_air(st.heading_deg, tas, wind)
+
+
+def _require_real(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}: нужно число")
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError(f"{name}: нужно конечное число")
+    return number
+
+
+def _require_command(cmd: KinematicCommand) -> None:
+    for name, value in (
+        ("IAS", cmd.ias_kt),
+        ("путевая", cmd.gs_kt),
+        ("высота", cmd.alt_ft),
+        ("вертикальная скорость", cmd.vs_fpm),
+        ("курс", cmd.heading_deg),
+        ("широта", cmd.lat),
+        ("долгота", cmd.lon),
+    ):
+        if value is not None:
+            _require_real(value, name)
+    if cmd.lat is not None and not -90.0 <= float(cmd.lat) <= 90.0:
+        raise ValueError("широта вне -90..90")
+    if cmd.lon is not None and not -180.0 <= float(cmd.lon) <= 180.0:
+        raise ValueError("долгота вне -180..180")
+
+
+def _require_state(st: KinematicState) -> None:
+    for name, value in (
+        ("широта", st.lat),
+        ("долгота", st.lon),
+        ("высота", st.alt_ft),
+        ("курс", st.heading_deg),
+        ("IAS", st.ias_kt),
+        ("путевая", st.gs_kt),
+        ("вертикальная скорость", st.vs_fpm),
+        ("тангаж", st.pitch_deg),
+        ("крен", st.roll_deg),
+        ("высота земли", st.ground_ft),
+        ("путевой угол", st.track_deg),
+        ("носовое колесо", st.nose_wheel_deg),
+    ):
+        _require_real(value, name)
 
 
 def _wind_velocity(wind: Wind) -> tuple[float, float]:
