@@ -161,6 +161,11 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
     outbound = None
     if end is not None and downwind is not None:
         outbound = bearing_deg(end.lat, end.lon, downwind[0], downwind[1])
+    # Прилёт с той же стороны круга, справа от курса 24C. Так STAR
+    # с входом у поля не уводит снижение на чужой берег.
+    inbound = outbound
+    if inbound is None and end is not None:
+        inbound = (end.heading_deg + 90.0) % 360.0
     from ..navdata.trajectory import assemble_flight, gradient_from_performance
     from .performance import load_performance
     try:
@@ -178,6 +183,7 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
             fixes=fixes,
             runways=runways,
             outbound_deg=outbound,
+            inbound_deg=inbound,
             # Примерно 11° восточного для Москвы. Истинный курс в записи (буква T)
             # склонение не получает. Учебный комплект записан истинными курсами.
             mag_var_deg=11.0,

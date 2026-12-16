@@ -907,6 +907,73 @@ def test_missed_cf_with_a_reciprocal_course_stays_ahead():
     assert meters(direct[-1].lat, direct[-1].lon, ahead[0], ahead[1]) < 50
 
 
+def test_star_without_enroute_follows_the_arrival_direction():
+    """UUEE: нет перехода в район, STAR берётся по пеленгу на вход, не по алфавиту.
+
+    Ожидаемые сектора: ROMT3E север и северо-восток, DIMG3E восток,
+    OLOP3E юго-восток, BUKU3E юг и юго-запад, DIPO3E запад, NAMI3E северо-запад.
+    Точка на пороге пеленг не даёт.
+    """
+    origin = (55.972, 37.415)
+    sectors = (
+        ("ROMT3E", 22.0),
+        ("DIMG3E", 90.0),
+        ("OLOP3E", 135.0),
+        ("BUKU3E", 202.0),
+        ("DIPO3E", 270.0),
+        ("NAMI3E", 315.0),
+    )
+    lines = []
+    book = _book(RW24C=origin)
+    for ident, bearing in sectors:
+        lat, lon = destination(origin[0], origin[1], bearing, 40.0)
+        fix = ident[:5]
+        book.add(fix, lat, lon, replace=True)
+        lines.append(f"STAR:010,5,{ident},RW24C,RW24C,UU,,,,,,IF;\n")
+        lines.append(f"STAR:020,5,{ident},RW24C,{fix},UU,,,,,,TF;\n")
+    legs, _records = parse_cifp_records("".join(lines), "UUEE")
+    expect = {
+        0: "ROMT3E", 45: "ROMT3E", 90: "DIMG3E", 135: "OLOP3E",
+        180: "BUKU3E", 225: "BUKU3E", 270: "DIPO3E", 315: "NAMI3E",
+    }
+    for direction, ident in expect.items():
+        chosen = select_star(legs, "24C", book, direction, origin)
+        assert chosen is not None and chosen[0] == ident, direction
+
+
+def test_later_missed_fixes_stay_on_their_published_positions():
+    """После первого участка ухода CF и TF кончаются на опубликованной точке.
+
+    Разворот обратно к полю нормален. Имя точки не пропадает.
+    """
+    heading = 10.0
+    thr = (55.60, 37.26)
+    beside = destination(thr[0], thr[1], heading + 90.0, 0.284)
+    back = destination(thr[0], thr[1], heading + 180.0, 20.0)
+    side = destination(thr[0], thr[1], heading + 40.0, 15.0)
+    book = _book(WNK=beside, LO=back, BEMAS=side)
+    points, _notes = build_tagged(
+        [
+            (_leg(fix="WNK", path_term="CF", course_deg=40, course_true=True), "missed"),
+            (_leg(seq=20, fix="LO", path_term="CF", course_deg=(heading + 180.0) % 360.0,
+                  course_true=True), "missed"),
+            (_leg(seq=30, fix="BEMAS", path_term="TF"), "missed"),
+        ],
+        book, elevation_ft=685, origin=thr, course_deg=heading,
+    )
+    named = {point.name: point for point in points if point.name}
+    assert "LO" in named and "BEMAS" in named
+    assert meters(named["LO"].lat, named["LO"].lon, back[0], back[1]) < 50
+    assert meters(named["BEMAS"].lat, named["BEMAS"].lon, side[0], side[1]) < 50
+    for point in points:
+        if not point.name:
+            continue
+        published = {"LO": back, "BEMAS": side, "WNK": beside}.get(point.name)
+        if published is None:
+            continue
+        assert meters(point.lat, point.lon, published[0], published[1]) < 50
+
+
 def test_pattern_cuts_a_sid_that_leaves_the_field():
     near = RoutePoint(55.972, 37.415, "near", 2500)
     far_lat, far_lon = destination(55.972, 37.415, 180, 168)

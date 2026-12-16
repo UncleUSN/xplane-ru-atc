@@ -508,7 +508,8 @@ def select_star(
     """STAR: переход со стороны рейса, общая часть, переход к ВПП.
 
     Тип 5 с ``RWxx`` или ``RWxxB`` — переход ВПП. ``ALL`` — общая часть
-    на каждый конец и в путь попадает один раз.
+    на каждый конец и в путь попадает один раз. Нет перехода в район —
+    схему выбирает пеленг на первую точку входа, не на пороге.
     """
     runway = norm_runway(runway)
     best = None
@@ -538,10 +539,16 @@ def select_star(
             runway_type = runway_parts[0][1]
             runway_rows = runway_parts[0][2]
         error = 0.0
-        if inbound_deg is not None and origin is not None and enroute is not None:
-            point = _first_fixed(enroute[2], fixes)
-            error = 180.0 if point is None else angle_diff(
-                bearing_deg(origin[0], origin[1], point[0], point[1]), inbound_deg)
+        if inbound_deg is not None and origin is not None:
+            if enroute is not None:
+                chunks = [enroute[2]]
+            else:
+                # Нет перехода в район: вход — первая дальняя точка общей части и ВПП.
+                chunks = []
+                if common_part is not None:
+                    chunks.append(common_part[2])
+                chunks.append(runway_rows)
+            error = _direction_error(origin, inbound_deg, _entry_point(chunks, fixes, origin))
         rnav = 0 if runway_type in "456" else 1
         key = (error, runway_rank, rnav, ident)
         if best_key is None or key < best_key:
@@ -641,6 +648,7 @@ class _Builder:
         self.points: list[TrackPoint] = []
         self.notes: list[str] = []
         self._seen: set[str] = set()
+        self._missed_opened = False
 
     def note(self, text: str) -> None:
         if text and text not in self._seen:
@@ -653,6 +661,9 @@ class _Builder:
             self._one(leg, nxt, segment)
 
     def _one(self, leg: ProcedureLeg, nxt: Optional[ProcedureLeg], segment: str) -> None:
+        self._opening_missed = segment == "missed" and not self._missed_opened
+        if segment == "missed":
+            self._missed_opened = True
         term = leg.path_term or "TF"
         simplified = term not in PROPER
         if simplified:
@@ -755,7 +766,8 @@ class _Builder:
         if course is None:
             self._straight(leg, segment, simplified)
             return
-        if segment == "missed" and self._have_start():
+        # Только первый участок ухода, от порога. Дальше курс ведёт на опубликованную точку.
+        if segment == "missed" and self._opening_missed and self._have_start():
             self._missed_cf(leg, place, course, segment, simplified)
             return
         if self._have_start():
@@ -771,10 +783,10 @@ class _Builder:
         self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
 
     def _missed_cf(self, leg, place, course, segment, simplified) -> None:
-        """Уход начинается на пороге и идёт вперёд по курсу ВПП.
+        """Первый участок ухода: от порога вперёд, если точка сбоку или сзади.
 
-        Точка CF у порога или сзади не тянет борт назад и вбок: короткий
-        набор по курсу полосы, затем выход на курс CF вперёд.
+        Следующие участки сюда не попадают: они кончаются на своей точке,
+        даже если для этого надо развернуться обратно к полю.
         """
         start = (self.cursor.lat, self.cursor.lon)
         heading = self.cursor.course if self.cursor.course is not None else course
@@ -1103,6 +1115,31 @@ def _scoring_point(
             fallback = found
         if _far_from(origin, found) or origin is None:
             return found
+    return fallback
+
+
+def _entry_point(
+    chunks: Sequence[Sequence[ProcedureLeg]],
+    fixes: FixBook,
+    origin: Optional[tuple[float, float]],
+) -> Optional[tuple[float, float]]:
+    """Первая точка прилёта, которая не лежит на пороге.
+
+    Вход STAR смотрит в сторону, откуда летит рейс. Точка на пороге
+    даёт пеленг на север и схему выбирает алфавит.
+    """
+    fallback = None
+    for rows in chunks:
+        for leg in rows:
+            found = fixes.resolve(leg.fix, leg.fix_region) if leg.fix else None
+            if found is None and leg.center_fix:
+                found = fixes.resolve(leg.center_fix, leg.center_region)
+            if found is None:
+                continue
+            if fallback is None:
+                fallback = found
+            if _far_from(origin, found) or origin is None:
+                return found
     return fallback
 
 
