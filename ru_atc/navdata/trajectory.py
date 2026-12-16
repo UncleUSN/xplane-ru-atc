@@ -476,15 +476,14 @@ def select_sid(
         error = 0.0
         if direction_deg is not None and origin is not None:
             if enroute is not None:
-                point = _last_fixed(enroute[2], fixes)
+                point = _scoring_point(enroute[2], fixes, origin)
             else:
-                point = _last_fixed(chosen_runway[3], fixes)
+                point = _scoring_point(chosen_runway[3], fixes, origin)
                 if common_part is not None:
-                    later = _last_fixed(common_part[2], fixes)
-                    if later is not None:
+                    later = _scoring_point(common_part[2], fixes, origin)
+                    if _far_from(origin, later):
                         point = later
-            error = 180.0 if point is None else angle_diff(
-                bearing_deg(origin[0], origin[1], point[0], point[1]), direction_deg)
+            error = _direction_error(origin, direction_deg, point)
         rnav = 0 if chosen_runway[1] in "456" else 1
         # Точный конец важнее RW24B и ALL, при прочих равных.
         key = (error, chosen_runway[0], rnav, ident)
@@ -779,10 +778,10 @@ class _Builder:
         """
         start = (self.cursor.lat, self.cursor.lon)
         heading = self.cursor.course if self.cursor.course is not None else course
-        dist_m = meters(start[0], start[1], place[0], place[1])
+        along = _along_m(start, heading, place)
         to_fix = bearing_deg(start[0], start[1], place[0], place[1])
-        ahead = dist_m > 1200.0 and angle_diff(to_fix, heading) < 50.0
-        if ahead:
+        # Точка впереди по полосе — летим на неё. Сбоку и сзади полосу не разворачиваем.
+        if along > 800.0 and angle_diff(to_fix, heading) < 70.0:
             self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
             return
         climb = destination(start[0], start[1], heading, 2.0 * NM_KM)
@@ -791,7 +790,11 @@ class _Builder:
         if _along_m(start, heading, join) < _along_m(start, heading, climb) - 50.0:
             join = destination(climb[0], climb[1], heading, 3.0 * NM_KM)
             course = heading
-        self._emit(join[0], join[1], leg, segment, name=leg.fix or "CF", simplified=simplified, course=course)
+        near_fix = meters(join[0], join[1], place[0], place[1]) < 800.0
+        self._emit(
+            join[0], join[1], leg, segment,
+            name=leg.fix if near_fix else "", simplified=simplified, course=course,
+        )
 
     def _leg_ca(self, leg, _nxt, segment, simplified) -> None:
         self._until_altitude(leg, segment, simplified)
@@ -1072,6 +1075,45 @@ class _Builder:
             self.note(f"{leg.path_term}: нет точки ожидания")
             return
         self._emit(place[0], place[1], leg, segment, name=leg.fix or leg.path_term, simplified=True)
+
+
+def _far_from(origin: Optional[tuple[float, float]], point: Optional[tuple[float, float]]) -> bool:
+    if origin is None or point is None:
+        return False
+    return haversine_km(origin[0], origin[1], point[0], point[1]) >= 1.0
+
+
+def _scoring_point(
+    rows: Sequence[ProcedureLeg],
+    fixes: FixBook,
+    origin: Optional[tuple[float, float]],
+) -> Optional[tuple[float, float]]:
+    """Последняя точка схемы, которая не лежит на пороге.
+
+    Точка в километре от порога даёт пеленг 0 и схема кажется уходящей на север.
+    """
+    fallback = None
+    for leg in reversed(rows):
+        found = fixes.resolve(leg.fix, leg.fix_region) if leg.fix else None
+        if found is None and leg.center_fix:
+            found = fixes.resolve(leg.center_fix, leg.center_region)
+        if found is None:
+            continue
+        if fallback is None:
+            fallback = found
+        if _far_from(origin, found) or origin is None:
+            return found
+    return fallback
+
+
+def _direction_error(
+    origin: tuple[float, float],
+    direction: float,
+    point: Optional[tuple[float, float]],
+) -> float:
+    if not _far_from(origin, point) or point is None:
+        return 180.0
+    return angle_diff(bearing_deg(origin[0], origin[1], point[0], point[1]), direction)
 
 
 def _along_m(origin: tuple[float, float], heading: float, point: tuple[float, float]) -> float:

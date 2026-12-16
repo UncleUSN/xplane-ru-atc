@@ -827,6 +827,86 @@ def angle_diff_ok(left: float, right: float) -> bool:
     return abs((left - right + 180) % 360 - 180) < 25.0
 
 
+def test_type4_and_type6_stay_split_when_type5_all_is_present():
+    """Обычные тип 4 (ВПП) и тип 6 (район) не склеиваются с типом 5 ALL."""
+    text = (
+        "SID:010,4,TOK1A,RW24C,RW24C,UU,,,,,,IF;\n"
+        "SID:020,4,TOK1A,RW24C,C24C,UU,,,,,,TF;\n"
+        "SID:010,5,TOK1A,ALL,D24C,UU,,,,,,TF;\n"
+        "SID:010,6,TOK1A,EAST,E24C,UU,,,,,,TF;\n"
+        "SID:010,6,TOK1A,NORTH,N24C,UU,,,,,,TF;\n"
+        "SID:010,4,OTHER,RW06C,RW06C,UU,,,,,,IF;\n"
+    )
+    legs, _records = parse_cifp_records(text, "UUEE")
+    origin = (55.97, 37.41)
+    book = _book(
+        RW24C=origin, C24C=(55.99, 37.45), D24C=(56.05, 37.55),
+        E24C=(55.97, 37.90), N24C=(56.30, 37.41), RW06C=(55.96, 37.30),
+    )
+    east = select_sid(legs, "24C", book, 90, origin)
+    north = select_sid(legs, "24C", book, 0, origin)
+    assert east is not None and east[0] == "TOK1A"
+    assert [role for role, _rows in east[1]] == ["runway", "common", "enroute"]
+    assert [leg.fix for _role, rows in east[1] for leg in rows] == ["RW24C", "C24C", "D24C", "E24C"]
+    assert north is not None
+    assert [leg.fix for _role, rows in north[1] for leg in rows][-1] == "N24C"
+    assert select_sid(legs, "06C", book, 270, origin)[0] == "OTHER"
+    star = (
+        "STAR:010,4,TUL1A,EAST,ENTRY,UU,,,,,,TF;\n"
+        "STAR:010,5,TUL1A,ALL,BASE,UU,,,,,,TF;\n"
+        "STAR:010,6,TUL1A,RW24C,FAF,UU,,,,,,TF;\n"
+    )
+    star_legs, _ = parse_cifp_records(star, "UUEE")
+    book.add("ENTRY", 56.10, 37.80, replace=True)
+    book.add("BASE", 56.00, 37.50, replace=True)
+    book.add("FAF", 55.99, 37.48, replace=True)
+    chosen = select_star(star_legs, "24C", book, 90, origin)
+    assert chosen is not None and chosen[0] == "TUL1A"
+    assert [role for role, _rows in chosen[1]] == ["enroute", "common", "runway"]
+    assert [leg.fix for _role, rows in chosen[1] for leg in rows] == ["ENTRY", "BASE", "FAF"]
+
+
+def test_sid_ending_on_the_runway_does_not_look_north():
+    """Последняя точка на пороге даёт пеленг 0. Такая схема не побеждает уход на восток."""
+    text = (
+        "SID:010,5,STUB1A,RW24C,RW24C,UU,,,,,,IF;\n"
+        "SID:010,5,EAST1A,RW24C,EAST,UU,,,,,,TF;\n"
+    )
+    legs, _ = parse_cifp_records(text, "UUEE")
+    origin = (55.97, 37.41)
+    book = _book(RW24C=origin, EAST=(55.97, 37.80))
+    picked = select_sid(legs, "24C", book, 90, origin)
+    assert picked is not None and picked[0] == "EAST1A"
+    north = select_sid(legs, "24C", book, 0, origin)
+    assert north is not None and north[0] == "EAST1A"
+
+
+def test_missed_cf_with_a_reciprocal_course_stays_ahead():
+    heading = 255.0
+    thr = (55.978, 37.442)
+    fix = destination(thr[0], thr[1], heading + 180.0, 0.4)
+    book = _book(BACK=fix)
+    points, _notes = build_tagged(
+        [(_leg(fix="BACK", path_term="CF", course_deg=(heading + 180.0) % 360.0, course_true=True), "missed")],
+        book, elevation_ft=628, origin=thr, course_deg=heading,
+    )
+    assert len(points) >= 2
+    previous = -1.0
+    for point in points:
+        along = _along_m(thr, heading, (point.lat, point.lon))
+        assert along > 500.0
+        assert along + 30.0 >= previous
+        previous = along
+    ahead = destination(thr[0], thr[1], heading, 5.0)
+    book.add("AHEAD", ahead[0], ahead[1], replace=True)
+    direct, _ = build_tagged(
+        [(_leg(fix="AHEAD", path_term="CF", course_deg=heading, course_true=True), "missed")],
+        book, elevation_ft=628, origin=thr, course_deg=heading,
+    )
+    assert direct[-1].name == "AHEAD"
+    assert meters(direct[-1].lat, direct[-1].lon, ahead[0], ahead[1]) < 50
+
+
 def test_pattern_cuts_a_sid_that_leaves_the_field():
     near = RoutePoint(55.972, 37.415, "near", 2500)
     far_lat, far_lon = destination(55.972, 37.415, 180, 168)
