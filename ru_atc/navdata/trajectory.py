@@ -417,11 +417,11 @@ def _pick_by_bearing(
     best = ordered[0]
     best_error = 999.0
     for part in ordered:
-        point = _first_fixed(part[2], fixes) if at_start else _last_fixed(part[2], fixes)
-        if point is None:
-            error = 180.0
+        if at_start:
+            point = _entry_point([part[2]], fixes, origin)
         else:
-            error = angle_diff(bearing_deg(origin[0], origin[1], point[0], point[1]), direction)
+            point = _scoring_point(part[2], fixes, origin)
+        error = _direction_error(origin, direction, point)
         if error < best_error - 0.05:
             best = part
             best_error = error

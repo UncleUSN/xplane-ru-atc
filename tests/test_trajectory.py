@@ -939,6 +939,22 @@ def test_star_without_enroute_follows_the_arrival_direction():
     for direction, ident in expect.items():
         chosen = select_star(legs, "24C", book, direction, origin)
         assert chosen is not None and chosen[0] == ident, direction
+    # Два перехода в район одной схемы. Первый фикс — порог, пеленг берётся со следующей точки.
+    twin = (
+        "STAR:010,1,ONE1A,EAST,RW24C,UU,,,,,,IF;\n"
+        "STAR:020,1,ONE1A,EAST,EASTF,UU,,,,,,TF;\n"
+        "STAR:010,1,ONE1A,NORTH,RW24C,UU,,,,,,IF;\n"
+        "STAR:020,1,ONE1A,NORTH,NRTHF,UU,,,,,,TF;\n"
+        "STAR:010,3,ONE1A,RW24C,FAF,UU,,,,,,TF;\n"
+    )
+    twin_legs, _ = parse_cifp_records(twin, "UUEE")
+    book.add("EASTF", *destination(origin[0], origin[1], 90, 30), replace=True)
+    book.add("NRTHF", *destination(origin[0], origin[1], 0, 30), replace=True)
+    book.add("FAF", *destination(origin[0], origin[1], 70, 12), replace=True)
+    east = select_star(twin_legs, "24C", book, 90, origin)
+    north = select_star(twin_legs, "24C", book, 0, origin)
+    assert east is not None and [leg.fix for _role, rows in east[1] for leg in rows][:2] == ["RW24C", "EASTF"]
+    assert north is not None and [leg.fix for _role, rows in north[1] for leg in rows][:2] == ["RW24C", "NRTHF"]
 
 
 def test_later_missed_fixes_stay_on_their_published_positions():
@@ -961,17 +977,29 @@ def test_later_missed_fixes_stay_on_their_published_positions():
         ],
         book, elevation_ft=685, origin=thr, course_deg=heading,
     )
+    direct = destination(thr[0], thr[1], heading, 8.0)
+    over = destination(thr[0], thr[1], heading + 180.0, 8.0)
+    book.add("AHEAD", direct[0], direct[1], replace=True)
+    book.add("FIELD", over[0], over[1], replace=True)
+    turned, _notes = build_tagged(
+        [
+            (_leg(fix="AHEAD", path_term="CF", course_deg=heading, course_true=True), "missed"),
+            (_leg(seq=20, fix="FIELD", path_term="DF"), "missed"),
+            (_leg(seq=30, fix="LO", path_term="TF"), "missed"),
+        ],
+        book, elevation_ft=685, origin=thr, course_deg=heading,
+    )
     named = {point.name: point for point in points if point.name}
     assert "LO" in named and "BEMAS" in named
     assert meters(named["LO"].lat, named["LO"].lon, back[0], back[1]) < 50
     assert meters(named["BEMAS"].lat, named["BEMAS"].lon, side[0], side[1]) < 50
-    for point in points:
-        if not point.name:
-            continue
-        published = {"LO": back, "BEMAS": side, "WNK": beside}.get(point.name)
-        if published is None:
-            continue
-        assert meters(point.lat, point.lon, published[0], published[1]) < 50
+    assert _along_m(thr, heading, (points[0].lat, points[0].lon)) > 1000.0
+    assert _along_m(thr, heading, (named["LO"].lat, named["LO"].lon)) < 0.0
+    turned_named = {point.name: point for point in turned if point.name}
+    assert meters(turned_named["AHEAD"].lat, turned_named["AHEAD"].lon, direct[0], direct[1]) < 50
+    assert meters(turned_named["FIELD"].lat, turned_named["FIELD"].lon, over[0], over[1]) < 50
+    assert meters(turned_named["LO"].lat, turned_named["LO"].lon, back[0], back[1]) < 50
+    assert _along_m(thr, heading, (turned_named["FIELD"].lat, turned_named["FIELD"].lon)) < 0.0
 
 
 def test_pattern_cuts_a_sid_that_leaves_the_field():
