@@ -52,11 +52,14 @@ def make_source(cfg, controller, airspace, demo: bool):
 
 
 class App:
-    def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False, traffic_poc: bool = False):
+    def __init__(self, cfg: dict, demo: bool = False, no_voice: bool = False, traffic_poc: bool = False,
+                 traffic_pattern: bool = False):
         self.cfg = cfg
         self.traffic_poc = traffic_poc
+        self.traffic_pattern = traffic_pattern
         self.plugin_link = None
         self.scripted = None
+        self.pattern = None
         self._csl_warned = False
         self._tcas_notice: str | None = None
         self._version_notice: str | None = None
@@ -251,6 +254,10 @@ class App:
                 for txt in self.pilot_bot.step(s):
                     self.pilot_says(txt)
             self.ui_q.put(("state", (s, self.ctl.status(), getattr(self.source, "error", None))))
+            pattern = self.pattern
+            if pattern is not None:
+                from .traffic.kinematics import Wind
+                pattern.set_wind(Wind.from_sim(s))
             self._note_csl()
             self._note_tcas()
             self._note_version()
@@ -343,7 +350,9 @@ class App:
         if self.fp_provider:
             self.fp_provider.start()
         self._start_plugin_link()
-        if self.traffic_poc:
+        if self.traffic_pattern:
+            self._start_pattern()
+        elif self.traffic_poc:
             self._start_scripted()
         self.stop_ev = threading.Event()
         threading.Thread(target=self.loop, args=(self.stop_ev,), daemon=True).start()
@@ -352,6 +361,8 @@ class App:
 
     def start_traffic_poc(self) -> None:
         """Включить сокет плагина и заново проиграть сценарий UUEE."""
+        self._stop_pattern()
+        self.traffic_pattern = False
         self.traffic_poc = True
         traffic = self.cfg.get("traffic")
         if not isinstance(traffic, dict):
@@ -391,9 +402,55 @@ class App:
         if traffic is not None:
             traffic.close()
 
+    def start_traffic_pattern(self) -> None:
+        """Включить сокет и вести рейс UUEE→UUEE по фазам, без скрипта точек."""
+        self._stop_scripted()
+        self.traffic_poc = False
+        self.traffic_pattern = True
+        traffic = self.cfg.get("traffic")
+        if not isinstance(traffic, dict):
+            traffic = {}
+            self.cfg["traffic"] = traffic
+        traffic["enabled"] = True
+        if self.plugin_link is None:
+            self._start_plugin_link()
+        self._start_pattern()
+
+    def _start_pattern(self) -> None:
+        self._stop_pattern()
+        if self.plugin_link is None:
+            log.warning("Рейс UUEE не запущен: сокет плагина не открыт")
+            self.ui_q.put(("hint_text", "Рейс UUEE не запущен: сокет плагина не открыт"))
+            return
+        try:
+            from .traffic.kinematics import load_performance
+            from .traffic.manager import TrafficManager
+            from .traffic.pattern import describe_pattern, uuee_local_plan
+            from .traffic.pilot import Pilot
+            plan = uuee_local_plan()
+            performance = load_performance().get(plan.icao_type)
+        except Exception as exc:
+            log.exception("Рейс UUEE")
+            self.ui_q.put(("hint_text", f"Рейс UUEE не собран: {exc}"))
+            return
+        manager = TrafficManager(self.plugin_link)
+        manager.add(Pilot(plan, performance, auto_clear=True))
+        manager.start()
+        self.pattern = manager
+        text = describe_pattern(plan)
+        log.info("%s", text)
+        self.ui_q.put(("info", text))
+
+    def _stop_pattern(self) -> None:
+        manager = self.pattern
+        self.pattern = None
+        if manager is not None:
+            manager.close()
+
     def stop(self):
         self.stop_ev.set()
         self._stop_scripted()
+        self._stop_pattern()
         self.source.stop()
         if self.fp_provider:
             self.fp_provider.stop()
@@ -578,6 +635,8 @@ def parse_args(argv):
     ap.add_argument("--arr", help="аэродром назначения (ICAO)")
     ap.add_argument("--traffic-poc", action="store_true",
                     help="три скриптовых борта в UUEE: руление к ВПП 24C, заход и стоянка")
+    ap.add_argument("--traffic-pattern", action="store_true",
+                    help="AI-рейс UUEE→UUEE по фазам: стоянка, круг и заход на 24C")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
 
@@ -602,7 +661,7 @@ def main(argv=None):
         cfg["ui"]["start_compact"] = True
     if a.rebuild_nav:
         cfg.setdefault("navdata", {})["rebuild"] = True
-    if a.traffic_poc:
+    if a.traffic_poc or a.traffic_pattern:
         traffic = cfg.get("traffic")
         if not isinstance(traffic, dict):
             traffic = {}
@@ -611,7 +670,11 @@ def main(argv=None):
     logp = setup_logging(cfg.get("log_dir", "logs"), a.verbose)
     for item in cache_problems:
         log.warning("Каталог данных недоступен для записи (нужна папка программы, не профиль): %s", item)
-    app = App(cfg, demo=a.demo, no_voice=a.no_voice, traffic_poc=a.traffic_poc)
+    app = App(
+        cfg, demo=a.demo, no_voice=a.no_voice,
+        traffic_poc=a.traffic_poc and not a.traffic_pattern,
+        traffic_pattern=a.traffic_pattern,
+    )
     print(f"RU ATC {__version__}")
     print(f"Лог: {logp}")
     if a.console or (cfg.get("ui") or {}).get("mode") == "console":
