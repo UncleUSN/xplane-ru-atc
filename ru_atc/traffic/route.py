@@ -55,6 +55,7 @@ class RoutePoint:
     alt_ft: float | None = None
     ias_kt: float | None = None
     ias_min_kt: float | None = None
+    fly_over: bool = False
 
     def __post_init__(self) -> None:
         if not -90.0 <= float(self.lat) <= 90.0:

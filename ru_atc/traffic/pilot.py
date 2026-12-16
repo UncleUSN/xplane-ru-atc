@@ -181,6 +181,7 @@ class Runway:
     lon: float
     heading_deg: float
     elevation_ft: float
+    tch_ft: float = 0.0
 
     def __post_init__(self) -> None:
         _latlon(self.lat, self.lon)
@@ -313,11 +314,15 @@ class Chase:
         for _ in range(8):
             point = self.points[self.index]
             dist = meters(lat, lon, point.lat, point.lon)
+            fly_over = bool(getattr(point, "fly_over", False))
+            # Пролёт над точкой: не срезать угол за 550 м. Захват — уже у точки.
+            capture = 90.0 if fly_over else self.capture_m
+            pass_limit = 350.0 if fly_over else self.pass_m
             passed = False
-            if gs >= 3.0 and dist <= self.pass_m:
+            if gs >= 3.0 and dist <= pass_limit:
                 bearing = bearing_deg(lat, lon, point.lat, point.lon)
                 passed = angle_diff(bearing, track) > 100.0
-            if dist > self.capture_m and not passed:
+            if dist > capture and not passed:
                 return
             if self.is_hold(point):
                 self.holding = True
@@ -899,7 +904,7 @@ class Pilot:
         gs = max(state.gs_kt, 80.0)
         vs = glideslope_vs_fpm(gs)
         if not behind:
-            desired = approach_altitude_ft(dist_m, runway.elevation_ft)
+            desired = approach_altitude_ft(dist_m, runway.elevation_ft + runway.tch_ft)
             vs += _clamp((desired - state.alt_ft) / 10.0 * 60.0, -800.0, 1000.0)
         return _clamp(vs, -self.performance.max_descent_fpm, 600.0)
 
@@ -1120,7 +1125,7 @@ def _approach_start(plan: PilotPlan, performance: AircraftPerformance, wind: Win
         alt = float(point.alt_ft) if point.alt_ft is not None else runway.elevation_ft + 2000.0
     elif plan.approach:
         lat, lon = destination(runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, 8.0)
-        alt = approach_altitude_ft(8000.0, runway.elevation_ft)
+        alt = approach_altitude_ft(8000.0, runway.elevation_ft + runway.tch_ft)
     else:
         raise ValueError("заход: нужна точка снижения или порог")
     if alt <= plan.elevation_ft + 100.0:

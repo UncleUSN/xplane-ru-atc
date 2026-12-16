@@ -144,7 +144,12 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
     outbound = None
     if end is not None and downwind is not None:
         outbound = bearing_deg(end.lat, end.lon, downwind[0], downwind[1])
-    from ..navdata.trajectory import assemble_flight
+    from ..navdata.trajectory import assemble_flight, gradient_from_performance
+    from .performance import load_performance
+    try:
+        climb = gradient_from_performance(load_performance().get("A320"))
+    except (OSError, ValueError, KeyError):
+        climb = None
     try:
         trajectory = assemble_flight(
             departure_airport="UUEE",
@@ -159,6 +164,7 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
             # Примерно 11° восточного для Москвы. Истинный курс в записи (буква T)
             # склонение не получает. Учебный комплект записан истинными курсами.
             mag_var_deg=11.0,
+            climb_gradient=climb,
         )
     except Exception:
         log.exception("Рейс UUEE: траектория CIFP не собралась")
@@ -176,6 +182,7 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
         sid_name=trajectory.sid_name,
         star_name=trajectory.star_name,
         approach_name=trajectory.approach_name,
+        arrival_runway=replace(base.arrival_runway, tch_ft=trajectory.tch_ft),
     )
     log.info(
         "Рейс UUEE: %s SID %s, STAR %s, заход %s",
