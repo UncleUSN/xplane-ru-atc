@@ -1,7 +1,9 @@
 """apt.dat 1200 (и старые 1050–1130): заголовок аэродрома, ВПП, частоты, сеть руления и стоянки.
 
-Ряд 100: после семи общих полей два конца ВПП. Лишние колонки более новых
-редакций не сбивают разбор: концы ищутся по идентификатору ``06L`` / ``24C``.
+Ряд 100: восемь общих полей (код и семь параметров), затем по девять полей
+на конец. Идентификатор — первое поле конца, широта и долгота — два следующих.
+Числа вроде длины концевой полосы безопасности (``43``, ``76``) идентификатором
+не считаются: они стоят между концами и тоже похожи на ``01``.
 Если в записи есть ряды 1050–1056, ряды 50–56 того же аэродрома игнорируются,
 как это делает X-Plane.
 Идентификатор: ``1302 icao_id``, если он есть, иначе код в заголовке ряда 1.
@@ -21,7 +23,7 @@
   Сам ряд 15 открытую стоянку 1300 не закрывает: 1301 после него всё ещё её.
 
 Поиск пути, запрет руления вдоль ВПП, точка hold short и выталкивание сюда не входят:
-их строит маршрут поверх ``TaxiNetwork``.
+их строит ``taxi_route`` поверх готового ``TaxiNetwork``.
 """
 from __future__ import annotations
 
@@ -216,7 +218,7 @@ class TaxiNetwork:
     """Граф руления одного аэродрома.
 
     ``outgoing`` отдаёт все направления, в том числе рёбра ``runway`` и горячие зоны.
-    Запрет ехать вдоль ВПП, выбор точки hold short и сам поиск пути — задача маршрута.
+    Запрет ехать вдоль ВПП, выбор точки hold short и сам поиск пути — в ``taxi_route``.
     Стоянка к узлу ребром не привязана: в apt.dat ряд 1300 тоже не соединён с сетью.
     """
 
@@ -305,8 +307,9 @@ def comm_mhz(code: int, raw: str) -> Optional[float]:
 
 
 def _heading(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    # Курс конца — направление от противоположного порога к этому.
-    return bearing_deg(lat2, lon2, lat1, lon1)
+    # Курс конца — куда взлетают с этого порога: от него к противоположному.
+    # Обратное направление было бы курсом встречного конца (06L читался бы как 255).
+    return bearing_deg(lat1, lon1, lat2, lon2)
 
 
 def _length_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -342,24 +345,49 @@ def _node_id(token: str) -> Optional[int]:
     return int(token)
 
 
+# Код ряда и семь общих полей уже отрезаны. Дальше два конца по девять полей:
+# идентификатор, широта, долгота, смещение порога, КПБ, маркировка, огни захода,
+# огни зоны приземления, огни REIL.
+_RUNWAY_END_FIELDS = 9
+
+
+def _runway_end_at(tokens: List[str], index: int):
+    if index + 2 >= len(tokens):
+        return None
+    ident = tokens[index].upper()
+    if not _RUNWAY.match(ident):
+        return None
+    try:
+        lat = float(tokens[index + 1])
+        lon = float(tokens[index + 2])
+    except ValueError:
+        return None
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        return None
+    if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
+        return None
+    return ident, lat, lon
+
+
 def _runway_ends(tokens: List[str]) -> Optional[tuple]:
+    """Два конца ряда 100. Сначала фиксированные места 0 и 9.
+
+    Поиск «любой токен похож на ``06L``» принимает длину КПБ (``43``, ``76``)
+    за встречный конец: у UUWW полоса 01/19 превращалась в 01/43.
+    Старый короткий ряд, где на месте 9 идентификатора нет, разбирается поиском.
+    """
+    if len(tokens) >= _RUNWAY_END_FIELDS * 2:
+        first = _runway_end_at(tokens, 0)
+        second = _runway_end_at(tokens, _RUNWAY_END_FIELDS)
+        if first and second:
+            return first, second
     indexes = [i for i, token in enumerate(tokens) if _RUNWAY.match(token)]
     if len(indexes) < 2:
         return None
-    i1, i2 = indexes[0], indexes[1]
-
-    def end(index: int):
-        if index + 2 >= len(tokens):
-            return None
-        try:
-            return tokens[index].upper(), float(tokens[index + 1]), float(tokens[index + 2])
-        except ValueError:
-            return None
-
-    a, b = end(i1), end(i2)
-    if not a or not b:
+    first, second = _runway_end_at(tokens, indexes[0]), _runway_end_at(tokens, indexes[1])
+    if not first or not second:
         return None
-    return a, b
+    return first, second
 
 
 def _runway_list(text: str) -> Tuple[str, ...]:

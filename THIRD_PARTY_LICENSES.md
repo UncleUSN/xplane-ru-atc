@@ -112,6 +112,10 @@ pygame нужен только для кнопки джойстика, pyttsx3 �
 
 **nlohmann/json** 3.11.3. Заголовок [json.hpp](plugin/third_party/nlohmann/json.hpp), лицензия **MIT**, copyright (c) Niels Lohmann. Текст: [LICENSE.MIT](plugin/third_party/nlohmann/LICENSE.MIT) и [тот же файл на GitHub](https://github.com/nlohmann/json/blob/v3.11.3/LICENSE.MIT). Это один заголовок в репозитории, не сабмодуль. Собранная папка кладёт его в `licenses/nlohmann-json-MIT.txt`. Плагин подключает библиотеку как есть и не меняет её исходник.
 
+## Выгрузки apt.dat в тестах
+
+`tests/fixtures/gateway/*_taxi.dat` — урезанные куски `apt.dat` рекомендованных сборок X-Plane Scenery Gateway: UUEE 89298, UUWW 85098, UUDD 90987, ULLI 107777. У пакетов лицензия **GPL-2.0**. В фикстурах оставлены заголовок аэродрома, ряд 100, сеть руления 1201/1202/1204 и стоянки 1300/1301. Полигоны, служебные дороги и кривые Безье убраны. Это тест маршрута, не копия декораций.
+
 ## X-Plane Web API и Zibo
 
 **Web API.** Описание интерфейса: [X-Plane local Web API](https://developer.x-plane.com/article/x-plane-web-api/) (обновление 20 октября 2026). Отдельной платы или запрета коммерческих внешних программ в этой статье нет. Программа ходит на `localhost:8086` к уже запущенному симулятору и не содержит файлов X-Plane. Копия X-Plane 12 должна быть у пользователя.
