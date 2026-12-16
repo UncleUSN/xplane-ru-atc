@@ -42,12 +42,19 @@ class Lights:
 
 @dataclass(frozen=True, slots=True)
 class RoutePoint:
-    """Точка ломаной. ``alt_ft`` — ограничение высоты воздушного участка, не земля."""
+    """Точка ломаной. ``alt_ft`` — высота, к которой идёт участок, не земля.
+
+    ``ias_kt`` — не быстрее этого (ограничение «не выше»). ``ias_min_kt`` —
+    не медленнее. Оба пустые — скорость берёт фаза из расписания. Ниже FL100
+    потолок 250 узлов всё равно режет ``scheduled_speed`` и ``constrained_ias``.
+    """
 
     lat: float
     lon: float
     name: str = ""
     alt_ft: float | None = None
+    ias_kt: float | None = None
+    ias_min_kt: float | None = None
 
     def __post_init__(self) -> None:
         if not -90.0 <= float(self.lat) <= 90.0:
@@ -57,6 +64,9 @@ class RoutePoint:
         alt = self.alt_ft
         if alt is not None and not -2000.0 <= float(alt) <= 200000.0:
             raise ValueError("высота точки маршрута вне -2000..200000 футов")
+        for value in (self.ias_kt, self.ias_min_kt):
+            if value is not None and not 40.0 <= float(value) <= 400.0:
+                raise ValueError("скорость точки маршрута вне 40..400 узлов")
 
 
 @dataclass(frozen=True, slots=True)

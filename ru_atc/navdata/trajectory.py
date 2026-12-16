@@ -1,0 +1,1473 @@
+"""Траектория AI из участков CIFP.
+
+Правильно строятся IF, TF, CF, DF, CA, VA, VI и RF. Остальные пути
+упрощены и помечены: прямая, короткая дуга или одна точка вместо
+ожидания и процедурного разворота. Ограничение высоты и скорости
+переносится на точку. Курсы с буквой ``T`` — истинные, остальные
+магнитные: к ним прибавляется склонение, по умолчанию ноль.
+
+Финал захода — луч 3° к порогу и точка выравнивания. Схема кэша
+навигации от этого не меняется: геометрия читается из файла CIFP,
+а не из сводной таблицы процедур.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+from ..airspace import angle_diff, bearing_deg, destination, haversine_km
+from ..traffic.kinematics import (
+    FLARE_AGL_FT,
+    GLIDESLOPE_DEG,
+    approach_altitude_ft,
+)
+from ..traffic.route import RoutePoint, meters
+from .parse_apt import _runway_ends
+from .parse_cifp import ProcedureLeg, parse_cifp_file
+from .parse_nav import parse_fix_file, parse_nav_file
+
+log = logging.getLogger(__name__)
+
+NM_KM = 1.852
+FT_PER_NM = 6076.12
+# Между минимумом TERPS (200 фут/м.миля) и обычным набором реактивного.
+CLIMB_FT_PER_NM = 500.0
+MIN_FINAL_M = 8000.0
+_FINAL_STEP_M = 2000.0
+
+# IF/TF/CF/DF/CA/VA/VI/RF — по геометрии участка. Остальное упрощено.
+PROPER = frozenset({"IF", "TF", "CF", "DF", "CA", "VA", "VI", "RF"})
+_SIMPLIFIED = {
+    "FA": "FA упрощён: курс от точки до высоты",
+    "FC": "FC упрощён: курс от точки на заданную дальность",
+    "FD": "FD упрощён: курс от точки до удаления DME",
+    "FM": "FM упрощён: курс до ручного конца, 10 м. миль",
+    "CD": "CD упрощён: курс до удаления DME",
+    "CI": "CI упрощён: курс до перехвата следующего участка",
+    "CR": "CR упрощён: курс до радиала",
+    "AF": "AF упрощён: дуга DME по rho, без входного радиала",
+    "VD": "VD упрощён: курс до удаления DME",
+    "VM": "VM упрощён: курс до ручного конца, 10 м. миль",
+    "VR": "VR упрощён: курс до радиала",
+    "PI": "PI упрощён: процедурный разворот сведён к выходу и возврату",
+    "HA": "HA упрощён: ожидание сведено к точке",
+    "HF": "HF упрощён: ожидание сведено к точке",
+    "HM": "HM упрощён: ожидание сведено к точке",
+}
+
+# Тип участка ARINC: какая это часть схемы.
+_SID_RUNWAY = frozenset("14FTR")
+_SID_COMMON = frozenset("25MN")
+_SID_ENROUTE = frozenset("36SVP")
+_STAR_ENROUTE = frozenset("147FR")
+_STAR_COMMON = frozenset("258MN")
+_STAR_RUNWAY = frozenset("369SP")
+_APPROACH_RANK = {
+    "I": 0, "J": 1, "H": 2, "R": 3, "P": 4, "L": 5, "X": 6, "B": 7,
+    "U": 8, "D": 9, "S": 10, "V": 11, "T": 12, "Q": 13, "N": 14, "F": 15, "G": 16,
+}
+_RUNWAY = re.compile(r"^(?:RW)?0?(\d{1,2})([LRC])?$", re.I)
+_IDENT_RUNWAY = re.compile(r"(\d{2}[LRC]?)")
+
+
+def norm_runway(value: str) -> str:
+    """``RW24C``, ``24C`` и ``6`` становятся ``24C`` / ``06``."""
+    match = _RUNWAY.match((value or "").strip().upper())
+    if not match:
+        return ""
+    side = (match.group(2) or "").upper()
+    return f"{int(match.group(1)):02d}{side}"
+
+
+def opposite_runway(ident: str) -> str:
+    """Встречный конец: 24C и 06C, 01 и 19, левая меняется с правой."""
+    name = norm_runway(ident)
+    if not name:
+        return ""
+    number = int(name[:2])
+    side = name[2:]
+    other = (number + 18) % 36
+    if other == 0:
+        other = 36
+    swap = {"L": "R", "R": "L", "C": "C"}
+    return f"{other:02d}{swap.get(side, side)}"
+
+
+def runway_in_ident(ident: str) -> str:
+    """``I24C`` и ``R10LY`` содержат конец ВПП. Имя без цифр — пусто."""
+    match = _IDENT_RUNWAY.search((ident or "").upper())
+    if not match:
+        return ""
+    return norm_runway(match.group(1))
+
+
+@dataclass(frozen=True)
+class RunwayEnd:
+    airport: str
+    ident: str
+    lat: float
+    lon: float
+    heading_deg: float
+    elevation_ft: float
+
+
+@dataclass
+class FixBook:
+    """Идентификатор точки → координаты. Регион уточняет, если он задан."""
+
+    _by_region: dict[tuple[str, str], tuple[float, float]] = field(default_factory=dict)
+    _any: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    def add(self, ident: str, lat: float, lon: float, region: str = "", *, replace: bool = False) -> None:
+        name = (ident or "").strip().upper()
+        if not name:
+            return
+        area = (region or "").strip().upper()
+        if area:
+            key = (name, area)
+            if replace or key not in self._by_region:
+                self._by_region[key] = (lat, lon)
+        if replace or name not in self._any:
+            self._any[name] = (lat, lon)
+
+    def resolve(self, ident: str, region: str = "") -> Optional[tuple[float, float]]:
+        name = (ident or "").strip().upper()
+        if not name:
+            return None
+        area = (region or "").strip().upper()
+        if area and (name, area) in self._by_region:
+            return self._by_region[(name, area)]
+        return self._any.get(name)
+
+
+@dataclass(frozen=True)
+class TrackPoint:
+    """Точка построенного пути. В пилота уходит ``route()``."""
+
+    lat: float
+    lon: float
+    name: str = ""
+    alt_ft: Optional[float] = None
+    alt_min_ft: Optional[float] = None
+    alt_max_ft: Optional[float] = None
+    ias_max_kt: Optional[float] = None
+    ias_min_kt: Optional[float] = None
+    path_term: str = ""
+    simplified: bool = False
+    role: str = ""
+    segment: str = ""
+
+    def route(self) -> RoutePoint:
+        cap = self.ias_max_kt if self.ias_max_kt and 40.0 <= self.ias_max_kt <= 400.0 else None
+        floor = self.ias_min_kt if self.ias_min_kt and 40.0 <= self.ias_min_kt <= 400.0 else None
+        alt = self.alt_ft
+        if alt is not None and not -2000.0 <= alt <= 200000.0:
+            alt = None
+        return RoutePoint(self.lat, self.lon, self.name, alt, cap, floor)
+
+
+@dataclass(frozen=True)
+class BuiltPath:
+    airport: str
+    kind: str
+    ident: str
+    runway: str
+    points: tuple[TrackPoint, ...]
+    missed: tuple[TrackPoint, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FlightTrajectory:
+    """Списки точек фаз. Пустой список — фаза остаётся как была у плана."""
+
+    climb: tuple[RoutePoint, ...] = ()
+    cruise: tuple[RoutePoint, ...] = ()
+    descent: tuple[RoutePoint, ...] = ()
+    approach: tuple[RoutePoint, ...] = ()
+    missed: tuple[RoutePoint, ...] = ()
+    sid_name: str = ""
+    star_name: str = ""
+    approach_name: str = ""
+    notes: tuple[str, ...] = ()
+    sid: Optional[BuiltPath] = None
+    star: Optional[BuiltPath] = None
+    approach_path: Optional[BuiltPath] = None
+
+
+def altitude_aim(leg: ProcedureLeg) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Цель, нижняя и верхняя границы. ``B`` — между двумя высотами.
+
+    Плюс — не ниже первой, минус — не выше. Пустой код при одной высоте —
+    пересечь её. ``C`` берёт вторую высоту как «не ниже».
+    """
+    first, second = leg.alt1_ft, leg.alt2_ft
+    code = (leg.alt_desc or "").upper()
+    if code == "+" and first is not None:
+        return first, first, None
+    if code == "-" and first is not None:
+        return first, None, first
+    if code == "B" and first is not None and second is not None:
+        low, high = sorted((first, second))
+        return (low + high) / 2.0, low, high
+    if code == "C" and second is not None:
+        return second, second, None
+    if first is not None:
+        return first, None, None
+    return None, None, None
+
+
+def speed_limits(leg: ProcedureLeg) -> tuple[Optional[float], Optional[float]]:
+    """Пара (не быстрее, не медленнее). Плюс в описании — нижняя граница."""
+    if leg.speed_kt is None:
+        return None, None
+    if (leg.speed_desc or "").upper() == "+":
+        return None, leg.speed_kt
+    return leg.speed_kt, None
+
+
+def true_course(leg: ProcedureLeg, mag_var_deg: float, fallback: Optional[float] = None) -> Optional[float]:
+    """Истинный курс участка. Магнитный сдвигается на склонение (восток — плюс)."""
+    if leg.course_deg is None:
+        return fallback
+    if leg.course_true:
+        return leg.course_deg % 360.0
+    return (leg.course_deg + mag_var_deg) % 360.0
+
+
+def _sid_role(route_type: str) -> str:
+    if route_type in _SID_RUNWAY:
+        return "runway"
+    if route_type in _SID_COMMON:
+        return "common"
+    if route_type in _SID_ENROUTE:
+        return "enroute"
+    return ""
+
+
+def _star_role(route_type: str) -> str:
+    if route_type in _STAR_ENROUTE:
+        return "enroute"
+    if route_type in _STAR_COMMON:
+        return "common"
+    if route_type in _STAR_RUNWAY:
+        return "runway"
+    return ""
+
+
+def _transition_rank(transition: str, runway: str) -> Optional[int]:
+    """0 — этот конец, 1 — ALL. Чужой конец не подходит."""
+    got = norm_runway(transition)
+    if got and got == runway:
+        return 0
+    if (transition or "").strip().upper() in ("", "ALL"):
+        return 1
+    return None
+
+
+def _groups(legs: Sequence[ProcedureLeg], kind: str) -> dict[str, list[tuple[str, str, list[ProcedureLeg]]]]:
+    buckets: dict[tuple[str, str, str], list[ProcedureLeg]] = {}
+    for leg in legs:
+        if leg.kind != kind:
+            continue
+        key = (leg.ident, leg.route_type, leg.transition)
+        buckets.setdefault(key, []).append(leg)
+    by_ident: dict[str, list[tuple[str, str, list[ProcedureLeg]]]] = {}
+    for (ident, route_type, transition), rows in buckets.items():
+        rows.sort(key=lambda item: (item.seq, item.fix))
+        by_ident.setdefault(ident, []).append((route_type, transition, rows))
+    return by_ident
+
+
+def _last_fixed(rows: Sequence[ProcedureLeg], fixes: FixBook) -> Optional[tuple[float, float]]:
+    for leg in reversed(rows):
+        found = fixes.resolve(leg.fix, leg.fix_region) if leg.fix else None
+        if found:
+            return found
+        found = fixes.resolve(leg.center_fix, leg.center_region) if leg.center_fix else None
+        if found:
+            return found
+    return None
+
+
+def _first_fixed(rows: Sequence[ProcedureLeg], fixes: FixBook) -> Optional[tuple[float, float]]:
+    for leg in rows:
+        found = fixes.resolve(leg.fix, leg.fix_region) if leg.fix else None
+        if found:
+            return found
+    return None
+
+
+def _pick_by_bearing(
+    parts: Sequence[tuple[str, str, list[ProcedureLeg]]],
+    fixes: FixBook,
+    origin: Optional[tuple[float, float]],
+    direction: Optional[float],
+    *,
+    at_start: bool,
+) -> Optional[tuple[str, str, list[ProcedureLeg]]]:
+    if not parts:
+        return None
+    ordered = sorted(parts, key=lambda item: (item[1], item[0]))
+    if direction is None or origin is None:
+        return ordered[0]
+    best = ordered[0]
+    best_error = 999.0
+    for part in ordered:
+        point = _first_fixed(part[2], fixes) if at_start else _last_fixed(part[2], fixes)
+        if point is None:
+            error = 180.0
+        else:
+            error = angle_diff(bearing_deg(origin[0], origin[1], point[0], point[1]), direction)
+        if error < best_error - 0.05:
+            best = part
+            best_error = error
+    return best
+
+
+def select_sid(
+    legs: Sequence[ProcedureLeg],
+    runway: str,
+    fixes: FixBook,
+    direction_deg: Optional[float] = None,
+    origin: Optional[tuple[float, float]] = None,
+) -> Optional[tuple[str, list[tuple[str, list[ProcedureLeg]]]]]:
+    """SID этой ВПП: переход ВПП, общая часть, переход в район полёта.
+
+    Из нескольких схем берётся та, чей конец ближе к направлению рейса.
+    При равном угле раньше идёт RNAV, затем имя по алфавиту.
+    """
+    runway = norm_runway(runway)
+    best = None
+    best_key = None
+    for ident, parts in _groups(legs, "sid").items():
+        runway_parts = []
+        for route_type, transition, rows in parts:
+            if _sid_role(route_type) != "runway":
+                continue
+            rank = _transition_rank(transition, runway)
+            if rank is None:
+                continue
+            runway_parts.append((rank, route_type, transition, rows))
+        if not runway_parts:
+            continue
+        runway_parts.sort(key=lambda item: (item[0], item[1], item[2]))
+        chosen_runway = runway_parts[0]
+        common = [item for item in parts if _sid_role(item[0]) == "common"]
+        enroutes = [item for item in parts if _sid_role(item[0]) == "enroute"]
+        common_part = _pick_by_bearing(common, fixes, origin, None, at_start=False)
+        enroute = _pick_by_bearing(enroutes, fixes, origin, direction_deg, at_start=False)
+        error = 0.0
+        if direction_deg is not None and origin is not None and enroute is not None:
+            point = _last_fixed(enroute[2], fixes)
+            error = 180.0 if point is None else angle_diff(
+                bearing_deg(origin[0], origin[1], point[0], point[1]), direction_deg)
+        rnav = 0 if chosen_runway[1] in "456" else 1
+        key = (error, rnav, ident)
+        if best_key is None or key < best_key:
+            best_key = key
+            ordered = [("runway", chosen_runway[3])]
+            if common_part is not None:
+                ordered.append(("common", common_part[2]))
+            if enroute is not None:
+                ordered.append(("enroute", enroute[2]))
+            best = (ident, ordered)
+    return best
+
+
+def select_star(
+    legs: Sequence[ProcedureLeg],
+    runway: str,
+    fixes: FixBook,
+    inbound_deg: Optional[float] = None,
+    origin: Optional[tuple[float, float]] = None,
+) -> Optional[tuple[str, list[tuple[str, list[ProcedureLeg]]]]]:
+    """STAR: переход со стороны рейса, общая часть, переход к ВПП."""
+    runway = norm_runway(runway)
+    best = None
+    best_key = None
+    for ident, parts in _groups(legs, "star").items():
+        runway_parts = []
+        for route_type, transition, rows in parts:
+            if _star_role(route_type) != "runway":
+                continue
+            rank = _transition_rank(transition, runway)
+            if rank is None:
+                continue
+            runway_parts.append((rank, route_type, rows))
+        if not runway_parts:
+            continue
+        runway_parts.sort(key=lambda item: item[0])
+        enroutes = [item for item in parts if _star_role(item[0]) == "enroute"]
+        common = [item for item in parts if _star_role(item[0]) == "common"]
+        enroute = _pick_by_bearing(enroutes, fixes, origin, inbound_deg, at_start=True)
+        common_part = _pick_by_bearing(common, fixes, origin, None, at_start=True)
+        error = 0.0
+        if inbound_deg is not None and origin is not None and enroute is not None:
+            point = _first_fixed(enroute[2], fixes)
+            error = 180.0 if point is None else angle_diff(
+                bearing_deg(origin[0], origin[1], point[0], point[1]), inbound_deg)
+        rnav = 0 if runway_parts[0][1] in "456" else 1
+        key = (error, rnav, ident)
+        if best_key is None or key < best_key:
+            best_key = key
+            ordered = []
+            if enroute is not None:
+                ordered.append(("enroute", enroute[2]))
+            if common_part is not None:
+                ordered.append(("common", common_part[2]))
+            ordered.append(("runway", runway_parts[0][2]))
+            best = (ident, ordered)
+    return best
+
+
+def select_approach(
+    legs: Sequence[ProcedureLeg],
+    runway: str,
+    fixes: FixBook,
+    inbound_deg: Optional[float] = None,
+    origin: Optional[tuple[float, float]] = None,
+) -> Optional[tuple[str, list[ProcedureLeg], list[ProcedureLeg], list[ProcedureLeg]]]:
+    """Заход на эту ВПП. ILS раньше RNAV, RNAV раньше VOR и NDB.
+
+    Возвращает имя, переход (фидер), участки до MAP и участки ухода.
+    """
+    runway = norm_runway(runway)
+    best = None
+    best_key = None
+    for ident, parts in _groups(legs, "approach").items():
+        named = runway_in_ident(ident)
+        if named and named != runway:
+            continue
+        finals = []
+        feeders = []
+        missed: list[ProcedureLeg] = []
+        for route_type, transition, rows in parts:
+            if route_type == "Z":
+                missed.extend(rows)
+                continue
+            if route_type == "A":
+                feeders.append((route_type, transition, rows))
+                continue
+            rank = _transition_rank(transition, runway)
+            if named:
+                if rank is None and norm_runway(transition):
+                    continue
+                finals.append((0 if rank == 0 else 1, route_type, rows))
+            elif rank is not None:
+                finals.append((rank, route_type, rows))
+        if not finals:
+            continue
+        finals.sort(key=lambda item: (item[0], item[1]))
+        route_type = finals[0][1]
+        body, after_map = _split_missed(finals[0][2])
+        missed_rows = list(after_map) + missed
+        feeder = _pick_by_bearing(feeders, fixes, origin, inbound_deg, at_start=True)
+        feeder_rows = list(feeder[2]) if feeder is not None else []
+        key = (_APPROACH_RANK.get(route_type, 50), ident)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = (ident, feeder_rows, body, missed_rows)
+    return best
+
+
+def _split_missed(rows: Sequence[ProcedureLeg]) -> tuple[list[ProcedureLeg], list[ProcedureLeg]]:
+    body: list[ProcedureLeg] = []
+    missed: list[ProcedureLeg] = []
+    passed = False
+    for leg in rows:
+        if passed:
+            missed.append(leg)
+            continue
+        body.append(leg)
+        if leg.missed_point:
+            passed = True
+    return body, missed
+
+
+class _Cursor:
+    def __init__(self, alt_ft: float, course: Optional[float] = None) -> None:
+        self.lat: Optional[float] = None
+        self.lon: Optional[float] = None
+        self.alt_ft = alt_ft
+        self.course = course
+
+
+class _Builder:
+    def __init__(self, fixes: FixBook, mag_var_deg: float, elevation_ft: float, course: Optional[float] = None) -> None:
+        self.fixes = fixes
+        self.mag_var = mag_var_deg
+        self.cursor = _Cursor(elevation_ft, course)
+        self.points: list[TrackPoint] = []
+        self.notes: list[str] = []
+        self._seen: set[str] = set()
+
+    def note(self, text: str) -> None:
+        if text and text not in self._seen:
+            self._seen.add(text)
+            self.notes.append(text)
+
+    def build(self, tagged: Sequence[tuple[ProcedureLeg, str]]) -> None:
+        for index, (leg, segment) in enumerate(tagged):
+            nxt = tagged[index + 1][0] if index + 1 < len(tagged) else None
+            self._one(leg, nxt, segment)
+
+    def _one(self, leg: ProcedureLeg, nxt: Optional[ProcedureLeg], segment: str) -> None:
+        term = leg.path_term or "TF"
+        simplified = term not in PROPER
+        if simplified:
+            self.note(_SIMPLIFIED.get(term, f"{term} упрощён: прямая к точке"))
+        method = getattr(self, f"_leg_{term.lower()}", None)
+        if method is None:
+            self._straight(leg, segment, simplified=True)
+            return
+        method(leg, nxt, segment, simplified)
+
+    def _course_of(self, leg: ProcedureLeg) -> Optional[float]:
+        return true_course(leg, self.mag_var, self.cursor.course)
+
+    def _place(self, leg: ProcedureLeg) -> Optional[tuple[float, float]]:
+        if not leg.fix:
+            return None
+        return self.fixes.resolve(leg.fix, leg.fix_region)
+
+    def _emit(
+        self,
+        lat: float,
+        lon: float,
+        leg: Optional[ProcedureLeg],
+        segment: str,
+        *,
+        name: str = "",
+        simplified: bool = False,
+        role: str = "fix",
+        course: Optional[float] = None,
+    ) -> None:
+        aim, low, high = altitude_aim(leg) if leg is not None else (None, None, None)
+        cap, floor = speed_limits(leg) if leg is not None else (None, None)
+        if aim is not None:
+            self.cursor.alt_ft = aim
+        if (
+            self.points
+            and role == "fix"
+            and meters(self.points[-1].lat, self.points[-1].lon, lat, lon) < 20.0
+        ):
+            previous = self.points[-1]
+            self.points[-1] = TrackPoint(
+                lat, lon,
+                name or previous.name,
+                aim if aim is not None else previous.alt_ft,
+                low if low is not None else previous.alt_min_ft,
+                high if high is not None else previous.alt_max_ft,
+                cap if cap is not None else previous.ias_max_kt,
+                floor if floor is not None else previous.ias_min_kt,
+                leg.path_term if leg is not None else previous.path_term,
+                simplified or previous.simplified,
+                role,
+                segment or previous.segment,
+            )
+        else:
+            self.points.append(TrackPoint(
+                lat, lon, name, aim, low, high, cap, floor,
+                leg.path_term if leg is not None else "",
+                simplified, role, segment,
+            ))
+        self.cursor.lat = lat
+        self.cursor.lon = lon
+        if course is not None:
+            self.cursor.course = course % 360.0
+
+    def _have_start(self) -> bool:
+        return self.cursor.lat is not None and self.cursor.lon is not None
+
+    def _leg_if(self, leg, _nxt, segment, simplified) -> None:
+        place = self._place(leg)
+        if place is None:
+            self.note(f"IF {leg.fix or '?'}: точки нет, участок пропущен")
+            return
+        self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified)
+
+    def _leg_tf(self, leg, _nxt, segment, simplified) -> None:
+        self._straight(leg, segment, simplified)
+
+    def _leg_df(self, leg, _nxt, segment, simplified) -> None:
+        # DF — прямая от текущей точки к заданной, без путевого угла в записи.
+        self._straight(leg, segment, simplified)
+
+    def _straight(self, leg, segment, simplified) -> None:
+        place = self._place(leg)
+        if place is None:
+            self.note(f"{leg.path_term} {leg.fix or '?'}: точки нет, участок пропущен")
+            return
+        course = None
+        if self._have_start():
+            course = bearing_deg(self.cursor.lat, self.cursor.lon, place[0], place[1])
+        self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
+
+    def _leg_cf(self, leg, _nxt, segment, simplified) -> None:
+        place = self._place(leg)
+        course = self._course_of(leg)
+        if place is None:
+            self.note(f"CF {leg.fix or '?'}: точки нет, участок пропущен")
+            return
+        if course is None:
+            self._straight(leg, segment, simplified)
+            return
+        if self._have_start():
+            back = (course + 180.0) % 360.0
+            dist = haversine_km(place[0], place[1], self.cursor.lat, self.cursor.lon)
+            seen = bearing_deg(place[0], place[1], self.cursor.lat, self.cursor.lon)
+            along = dist * math.cos(math.radians((seen - back + 540.0) % 360.0 - 180.0))
+            if along < 0.3:
+                along = 2.0 * NM_KM
+            lead = destination(place[0], place[1], back, along)
+            if meters(lead[0], lead[1], self.cursor.lat, self.cursor.lon) > 40.0:
+                self._emit(lead[0], lead[1], leg, segment, name="", simplified=simplified, role="intercept", course=course)
+        self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
+
+    def _leg_ca(self, leg, _nxt, segment, simplified) -> None:
+        self._until_altitude(leg, segment, simplified)
+
+    def _leg_va(self, leg, _nxt, segment, simplified) -> None:
+        # VA — курс носа, CA — путевой. Без ветра геометрия одна.
+        self._until_altitude(leg, segment, simplified)
+
+    def _until_altitude(self, leg, segment, simplified) -> None:
+        if not self._have_start():
+            self.note(f"{leg.path_term}: нет точки старта")
+            return
+        course = self._course_of(leg)
+        if course is None:
+            self.note(f"{leg.path_term}: нет курса, участок пропущен")
+            return
+        aim, _, _ = altitude_aim(leg)
+        target = self.cursor.alt_ft if aim is None else aim
+        delta = target - self.cursor.alt_ft
+        gradient = CLIMB_FT_PER_NM
+        angle = leg.vertical_angle_deg
+        if angle is not None and abs(angle) >= 0.2:
+            gradient = max(80.0, abs(math.tan(math.radians(angle))) * FT_PER_NM)
+        distance_nm = max(0.4, delta / gradient) if delta > 40.0 else 0.4
+        lat, lon = destination(self.cursor.lat, self.cursor.lon, course, distance_nm * NM_KM)
+        self._emit(lat, lon, leg, segment, name=leg.fix or leg.path_term, simplified=simplified, course=course)
+
+    def _leg_vi(self, leg, nxt, segment, simplified) -> None:
+        self._to_intercept(leg, nxt, segment, simplified)
+
+    def _leg_ci(self, leg, nxt, segment, simplified) -> None:
+        self._to_intercept(leg, nxt, segment, simplified)
+
+    def _to_intercept(self, leg, nxt, segment, simplified) -> None:
+        if not self._have_start():
+            self.note(f"{leg.path_term}: нет точки старта")
+            return
+        heading = self._course_of(leg)
+        if heading is None:
+            self.note(f"{leg.path_term}: нет курса")
+            return
+        hit = self._intercept(heading, nxt)
+        if hit is None:
+            self.note(f"{leg.path_term}: перехват не сошёлся, 5 м. миль по курсу")
+            hit = destination(self.cursor.lat, self.cursor.lon, heading, 5.0 * NM_KM)
+        self._emit(hit[0], hit[1], leg, segment, name=leg.fix or leg.path_term, simplified=simplified, course=heading)
+
+    def _intercept(self, heading: float, nxt: Optional[ProcedureLeg]) -> Optional[tuple[float, float]]:
+        if nxt is None or not self._have_start():
+            return None
+        course = true_course(nxt, self.mag_var, None)
+        fix = self.fixes.resolve(nxt.fix, nxt.fix_region) if nxt.fix else None
+        if course is not None and fix is not None:
+            return self._ray_cross_line(heading, fix, course)
+        if nxt.recommended_navaid and nxt.theta_deg is not None:
+            navaid = self.fixes.resolve(nxt.recommended_navaid)
+            if navaid is not None:
+                radial = (nxt.theta_deg + self.mag_var) % 360.0
+                return self._ray_cross_line(heading, navaid, radial)
+        if fix is not None:
+            return self._ray_nearest(heading, fix)
+        return None
+
+    def _local(self, lat: float, lon: float) -> tuple[float, float]:
+        lat0, lon0 = self.cursor.lat, self.cursor.lon
+        north = (lat - lat0) * 111320.0
+        east = (lon - lon0) * 111320.0 * math.cos(math.radians(lat0))
+        return east, north
+
+    def _world(self, east: float, north: float) -> tuple[float, float]:
+        lat0, lon0 = self.cursor.lat, self.cursor.lon
+        lat = lat0 + north / 111320.0
+        scale = 111320.0 * max(0.2, math.cos(math.radians(lat0)))
+        return lat, lon0 + east / scale
+
+    def _ray_cross_line(self, heading: float, fix: tuple[float, float], course: float) -> Optional[tuple[float, float]]:
+        fx, fy = self._local(fix[0], fix[1])
+        hx, hy = math.sin(math.radians(heading)), math.cos(math.radians(heading))
+        dx, dy = math.sin(math.radians(course)), math.cos(math.radians(course))
+        det = hx * dy - hy * dx
+        if abs(det) < 1e-8:
+            return None
+        distance = (fx * dy - fy * dx) / det
+        if distance < 80.0 or distance > 40.0 * NM_KM * 1000.0:
+            return None
+        return self._world(hx * distance, hy * distance)
+
+    def _ray_nearest(self, heading: float, fix: tuple[float, float]) -> Optional[tuple[float, float]]:
+        """Ближайшая к точке позиция на луче курса. Это перехват DF/TF, если луч мимо не уходит."""
+        fx, fy = self._local(fix[0], fix[1])
+        hx, hy = math.sin(math.radians(heading)), math.cos(math.radians(heading))
+        distance = fx * hx + fy * hy
+        if distance < 80.0 or distance > 40.0 * NM_KM * 1000.0:
+            return None
+        return self._world(hx * distance, hy * distance)
+
+    def _leg_rf(self, leg, _nxt, segment, simplified) -> None:
+        end = self._place(leg)
+        if end is None:
+            self.note(f"RF {leg.fix or '?'}: точки нет, участок пропущен")
+            return
+        if not self._have_start():
+            self._emit(end[0], end[1], leg, segment, name=leg.fix, simplified=simplified)
+            return
+        center = self.fixes.resolve(leg.center_fix, leg.center_region) if leg.center_fix else None
+        radius_m = (leg.arc_radius_nm or 0.0) * NM_KM * 1000.0
+        turn = leg.turn if leg.turn in ("L", "R") else ""
+        start = (self.cursor.lat, self.cursor.lon)
+        if center is None and radius_m > 50.0 and turn:
+            center = _center_from_radius(start, end, radius_m, turn)
+        if center is None:
+            self.note("RF: нет центра дуги, участок заменён прямой")
+            self._straight(leg, segment, True)
+            return
+        radius = meters(center[0], center[1], end[0], end[1])
+        if radius < 30.0:
+            self._emit(end[0], end[1], leg, segment, name=leg.fix, simplified=simplified)
+            return
+        self._arc(center, start, end, turn, radius, leg, segment, simplified)
+
+    def _leg_af(self, leg, _nxt, segment, simplified) -> None:
+        end = self._place(leg)
+        navaid = self.fixes.resolve(leg.recommended_navaid) if leg.recommended_navaid else None
+        if end is None or navaid is None or not leg.rho_nm or not self._have_start():
+            self._straight(leg, segment, True)
+            return
+        radius = leg.rho_nm * NM_KM * 1000.0
+        turn = leg.turn if leg.turn in ("L", "R") else ""
+        self._arc(navaid, (self.cursor.lat, self.cursor.lon), end, turn, radius, leg, segment, True)
+
+    def _arc(self, center, start, end, turn, radius, leg, segment, simplified) -> None:
+        b0 = bearing_deg(center[0], center[1], start[0], start[1])
+        b1 = bearing_deg(center[0], center[1], end[0], end[1])
+        right = (b1 - b0) % 360.0
+        left = (b0 - b1) % 360.0
+        if turn not in ("L", "R"):
+            turn = "R" if right <= left else "L"
+        sweep = right if turn == "R" else left
+        step = min(10.0, max(2.0, math.degrees(800.0 / max(radius, 1.0))))
+        count = 1 if sweep < 0.5 else max(1, min(64, int(math.ceil(sweep / step))))
+        for index in range(1, count + 1):
+            frac = index / count
+            bearing = (b0 + sweep * frac) if turn == "R" else (b0 - sweep * frac)
+            bearing %= 360.0
+            if index == count:
+                lat, lon = end
+                name = leg.fix
+                role = "fix"
+            else:
+                lat, lon = destination(center[0], center[1], bearing, radius / 1000.0)
+                name = ""
+                role = "arc"
+            tangent = (bearing + 90.0) % 360.0 if turn == "R" else (bearing - 90.0) % 360.0
+            self._emit(
+                lat, lon, leg, segment, name=name, simplified=simplified, role=role, course=tangent,
+            )
+
+    def _leg_cr(self, leg, nxt, segment, simplified) -> None:
+        # Радиала этого участка, не следующего: курс летим до неё.
+        self._radial(leg, segment)
+
+    def _leg_vr(self, leg, nxt, segment, simplified) -> None:
+        self._radial(leg, segment)
+
+    def _radial(self, leg, segment) -> None:
+        if not self._have_start():
+            self.note(f"{leg.path_term}: нет точки старта")
+            return
+        heading = self._course_of(leg)
+        navaid = self.fixes.resolve(leg.recommended_navaid) if leg.recommended_navaid else None
+        if heading is None or navaid is None or leg.theta_deg is None:
+            self._along(leg, segment, leg.distance_nm or 5.0, True)
+            return
+        radial = (leg.theta_deg + self.mag_var) % 360.0
+        hit = self._ray_cross_line(heading, navaid, radial)
+        if hit is None:
+            self.note(f"{leg.path_term}: радиал не пересечён, 5 м. миль по курсу")
+            hit = destination(self.cursor.lat, self.cursor.lon, heading, 5.0 * NM_KM)
+        self._emit(hit[0], hit[1], leg, segment, name=leg.fix or leg.path_term, simplified=True, course=heading)
+
+    def _leg_fa(self, leg, nxt, segment, simplified) -> None:
+        place = self._place(leg)
+        if place is not None:
+            self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=True)
+        self._until_altitude(leg, segment, True)
+
+    def _leg_fc(self, leg, _nxt, segment, simplified) -> None:
+        self._from_fix_distance(leg, segment, leg.distance_nm or 5.0)
+
+    def _leg_fd(self, leg, _nxt, segment, simplified) -> None:
+        self._from_fix_distance(leg, segment, leg.rho_nm or leg.distance_nm or 5.0)
+
+    def _leg_fm(self, leg, _nxt, segment, simplified) -> None:
+        self._from_fix_distance(leg, segment, leg.distance_nm or 10.0)
+
+    def _from_fix_distance(self, leg, segment, distance_nm: float) -> None:
+        place = self._place(leg)
+        if place is not None:
+            self.cursor.lat, self.cursor.lon = place
+        self._along(leg, segment, distance_nm, True)
+
+    def _leg_cd(self, leg, _nxt, segment, simplified) -> None:
+        self._along(leg, segment, leg.rho_nm or leg.distance_nm or 5.0, True)
+
+    def _leg_vd(self, leg, _nxt, segment, simplified) -> None:
+        self._along(leg, segment, leg.rho_nm or leg.distance_nm or 5.0, True)
+
+    def _leg_vm(self, leg, _nxt, segment, simplified) -> None:
+        self._along(leg, segment, leg.distance_nm or 10.0, True)
+
+    def _along(self, leg, segment, distance_nm: float, simplified: bool) -> None:
+        if not self._have_start():
+            self.note(f"{leg.path_term}: нет точки старта")
+            return
+        course = self._course_of(leg)
+        if course is None:
+            self.note(f"{leg.path_term}: нет курса")
+            return
+        lat, lon = destination(self.cursor.lat, self.cursor.lon, course, max(0.2, distance_nm) * NM_KM)
+        self._emit(lat, lon, leg, segment, name=leg.fix or leg.path_term, simplified=simplified, course=course)
+
+    def _leg_pi(self, leg, _nxt, segment, simplified) -> None:
+        place = self._place(leg)
+        if place is not None:
+            self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=True)
+        if not self._have_start():
+            return
+        course = self._course_of(leg) or self.cursor.course or 0.0
+        distance = leg.distance_nm or 4.0
+        turn = leg.turn if leg.turn in ("L", "R") else "R"
+        side = 90.0 if turn == "R" else -90.0
+        outbound = destination(self.cursor.lat, self.cursor.lon, course, distance * NM_KM)
+        abeam = destination(outbound[0], outbound[1], (course + side) % 360.0, NM_KM)
+        self._emit(outbound[0], outbound[1], leg, segment, name="", simplified=True, role="pi")
+        self._emit(abeam[0], abeam[1], leg, segment, name="", simplified=True, role="pi")
+        back = place or (self.points[0].lat, self.points[0].lon)
+        self._emit(back[0], back[1], leg, segment, name=leg.fix, simplified=True)
+
+    def _leg_ha(self, leg, nxt, segment, simplified) -> None:
+        self._hold(leg, segment)
+
+    def _leg_hf(self, leg, nxt, segment, simplified) -> None:
+        self._hold(leg, segment)
+
+    def _leg_hm(self, leg, nxt, segment, simplified) -> None:
+        self._hold(leg, segment)
+
+    def _hold(self, leg, segment) -> None:
+        place = self._place(leg)
+        if place is None and self._have_start():
+            place = (self.cursor.lat, self.cursor.lon)
+        if place is None:
+            self.note(f"{leg.path_term}: нет точки ожидания")
+            return
+        self._emit(place[0], place[1], leg, segment, name=leg.fix or leg.path_term, simplified=True)
+
+
+def _center_from_radius(start, end, radius_m: float, turn: str) -> Optional[tuple[float, float]]:
+    """Центр дуги по двум точкам, радиусу и стороне разворота."""
+    chord = meters(start[0], start[1], end[0], end[1])
+    if chord < 1.0:
+        return None
+    radius = max(radius_m, chord / 2.0 + 1.0)
+    half = chord / 2.0
+    height = math.sqrt(max(radius * radius - half * half, 0.0))
+    track = bearing_deg(start[0], start[1], end[0], end[1])
+    mid = destination(start[0], start[1], track, half / 1000.0)
+    side = 90.0 if turn == "R" else -90.0
+    return destination(mid[0], mid[1], (track + side) % 360.0, height / 1000.0)
+
+
+def build_tagged(
+    tagged: Sequence[tuple[ProcedureLeg, str]],
+    fixes: FixBook,
+    *,
+    elevation_ft: float,
+    mag_var_deg: float = 0.0,
+    origin: Optional[tuple[float, float]] = None,
+    course_deg: Optional[float] = None,
+) -> tuple[list[TrackPoint], list[str]]:
+    """Построить цепочку. ``origin`` — порог, если первый участок сам точки не задаёт."""
+    builder = _Builder(fixes, mag_var_deg, elevation_ft, course_deg)
+    if origin is not None:
+        builder.cursor.lat, builder.cursor.lon = origin
+    builder.build(tagged)
+    if not builder.points and origin is not None:
+        builder._emit(origin[0], origin[1], None, "runway", name="RW")
+    return builder.points, builder.notes
+
+
+def _dedupe(points: Sequence[TrackPoint]) -> list[TrackPoint]:
+    kept: list[TrackPoint] = []
+    for point in points:
+        if (
+            kept
+            and point.role not in ("flare", "threshold")
+            and meters(kept[-1].lat, kept[-1].lon, point.lat, point.lon) < 25.0
+        ):
+            continue
+        kept.append(point)
+    return kept
+
+
+def _on_final(runway: RunwayEnd, lat: float, lon: float) -> Optional[float]:
+    dist = meters(runway.lat, runway.lon, lat, lon)
+    if dist < 500.0 or dist > 90000.0:
+        return None
+    recip = (runway.heading_deg + 180.0) % 360.0
+    bearing = bearing_deg(runway.lat, runway.lon, lat, lon)
+    if angle_diff(bearing, recip) > 12.0:
+        return None
+    return dist
+
+
+def stabilise_final(
+    raw: Sequence[TrackPoint],
+    runway: RunwayEnd,
+    coded_angle: Optional[float] = None,
+) -> tuple[TrackPoint, list[TrackPoint], list[str]]:
+    """Луч 3° от не ближе 8 км и точка выравнивания перед порогом.
+
+    Кодированный угол, если он не 3°, остаётся в примечании: пилот ведёт
+    глиссаду тремя градусами.
+    """
+    notes: list[str] = []
+    if coded_angle is not None and abs(abs(coded_angle) - GLIDESLOPE_DEG) > 0.2:
+        notes.append(f"в схеме угол {coded_angle:.2f}°, финал построен по {GLIDESLOPE_DEG:.0f}°")
+    found = [dist for point in raw if (dist := _on_final(runway, point.lat, point.lon)) is not None]
+    gate_dist = max(found) if found else 0.0
+    gate_dist = max(gate_dist, MIN_FINAL_M)
+    recip = (runway.heading_deg + 180.0) % 360.0
+    gate_lat, gate_lon = destination(runway.lat, runway.lon, recip, gate_dist / 1000.0)
+    gate = TrackPoint(
+        gate_lat, gate_lon, "gs", approach_altitude_ft(gate_dist, runway.elevation_ft),
+        path_term="CF", role="gate", segment="final",
+    )
+    flare_m = (FLARE_AGL_FT / 3.28084) / math.tan(math.radians(GLIDESLOPE_DEG))
+    points: list[TrackPoint] = []
+    dist = gate_dist - _FINAL_STEP_M
+    while dist > flare_m + 500.0:
+        lat, lon = destination(runway.lat, runway.lon, recip, dist / 1000.0)
+        points.append(TrackPoint(
+            lat, lon, "", approach_altitude_ft(dist, runway.elevation_ft),
+            path_term="CF", role="final", segment="final",
+        ))
+        dist -= _FINAL_STEP_M
+    flat, flon = destination(runway.lat, runway.lon, recip, flare_m / 1000.0)
+    points.append(TrackPoint(
+        flat, flon, "flare", runway.elevation_ft + FLARE_AGL_FT,
+        path_term="CF", role="flare", segment="final",
+    ))
+    points.append(TrackPoint(
+        runway.lat, runway.lon, runway.ident or "threshold", runway.elevation_ft,
+        path_term="CF", role="threshold", segment="final",
+    ))
+    return gate, points, notes
+
+
+def _coded_angle(legs: Sequence[ProcedureLeg]) -> Optional[float]:
+    for leg in reversed(legs):
+        if leg.vertical_angle_deg is not None:
+            return leg.vertical_angle_deg
+    return None
+
+
+def _routes(points: Sequence[TrackPoint]) -> tuple[RoutePoint, ...]:
+    return tuple(point.route() for point in _dedupe(points))
+
+
+def assemble_flight(
+    *,
+    departure_airport: str,
+    arrival_airport: str,
+    departure_runway: str,
+    arrival_runway: str,
+    departure_legs: Sequence[ProcedureLeg],
+    arrival_legs: Sequence[ProcedureLeg],
+    fixes: FixBook,
+    runways: dict[tuple[str, str], RunwayEnd],
+    outbound_deg: Optional[float] = None,
+    inbound_deg: Optional[float] = None,
+    mag_var_deg: float = 0.0,
+) -> FlightTrajectory:
+    """SID в набор и крейсер, STAR в снижение, заход — глиссада и уход.
+
+    Направление рейса выбирает переход. Нет схемы — соответствующий
+    список пуст, и вызывающий оставляет прежние точки.
+    """
+    dep = runways.get((departure_airport.upper(), norm_runway(departure_runway)))
+    arr = runways.get((arrival_airport.upper(), norm_runway(arrival_runway)))
+    if dep is None or arr is None:
+        return FlightTrajectory()
+    notes: list[str] = []
+    sid_path = None
+    climb: list[TrackPoint] = []
+    cruise: list[TrackPoint] = []
+    sid_name = ""
+    chosen_sid = select_sid(
+        departure_legs, dep.ident, fixes, outbound_deg, (dep.lat, dep.lon))
+    if chosen_sid is not None:
+        sid_name, parts = chosen_sid
+        tagged = [(leg, role) for role, rows in parts for leg in rows]
+        built, sid_notes = build_tagged(
+            tagged, fixes, elevation_ft=dep.elevation_ft, mag_var_deg=mag_var_deg,
+            origin=(dep.lat, dep.lon), course_deg=dep.heading_deg,
+        )
+        notes.extend(sid_notes)
+        climb = [point for point in built if point.segment in ("runway", "common")]
+        cruise = [point for point in built if point.segment == "enroute"]
+        sid_path = BuiltPath(dep.airport, "sid", sid_name, dep.ident, tuple(built), (), tuple(sid_notes))
+
+    star_path = None
+    star_points: list[TrackPoint] = []
+    star_name = ""
+    chosen_star = select_star(
+        arrival_legs, arr.ident, fixes, inbound_deg, (arr.lat, arr.lon))
+    if chosen_star is not None:
+        star_name, parts = chosen_star
+        tagged = [(leg, role) for role, rows in parts for leg in rows]
+        built, star_notes = build_tagged(
+            tagged, fixes, elevation_ft=arr.elevation_ft, mag_var_deg=mag_var_deg,
+            origin=(arr.lat, arr.lon), course_deg=(arr.heading_deg + 180.0) % 360.0,
+        )
+        notes.extend(star_notes)
+        star_points = built
+        star_path = BuiltPath(arr.airport, "star", star_name, arr.ident, tuple(built), (), tuple(star_notes))
+
+    approach_path = None
+    approach_points: list[TrackPoint] = []
+    missed_points: list[TrackPoint] = []
+    descent_points: list[TrackPoint] = list(star_points)
+    approach_name = ""
+    chosen_app = select_approach(
+        arrival_legs, arr.ident, fixes, inbound_deg, (arr.lat, arr.lon))
+    if chosen_app is not None:
+        approach_name, feeder, body, missed_legs = chosen_app
+        tagged = [(leg, "feeder") for leg in feeder] + [(leg, "final") for leg in body]
+        raw, app_notes = build_tagged(
+            tagged, fixes, elevation_ft=arr.elevation_ft, mag_var_deg=mag_var_deg,
+            course_deg=arr.heading_deg,
+        )
+        notes.extend(app_notes)
+        gate, final_points, glide_notes = stabilise_final(raw, arr, _coded_angle(body))
+        notes.extend(glide_notes)
+        feeder_points = [point for point in raw if point.segment == "feeder"]
+        descent_points.extend(feeder_points)
+        descent_points = [
+            point for point in descent_points
+            if meters(point.lat, point.lon, gate.lat, gate.lon) > 400.0
+        ]
+        descent_points.append(gate)
+        approach_points = final_points
+        missed_built, missed_notes = build_tagged(
+            [(leg, "missed") for leg in missed_legs], fixes,
+            elevation_ft=arr.elevation_ft, mag_var_deg=mag_var_deg,
+            origin=(arr.lat, arr.lon), course_deg=arr.heading_deg,
+        )
+        notes.extend(missed_notes)
+        # Порог уже позади: точка ухода, совпавшая с ним, пилоту не нужна.
+        missed_points = [
+            point for point in missed_built
+            if meters(point.lat, point.lon, arr.lat, arr.lon) > 200.0
+        ]
+        drawn = tuple(_dedupe([*feeder_points, gate, *final_points]))
+        approach_path = BuiltPath(
+            arr.airport, "approach", approach_name, arr.ident, drawn,
+            tuple(missed_points), tuple(app_notes + glide_notes + missed_notes),
+        )
+    elif star_points:
+        # STAR есть, захода нет: снижение кончается последней точкой схемы.
+        pass
+
+    return FlightTrajectory(
+        climb=_routes(climb),
+        cruise=_routes(cruise),
+        descent=_routes(descent_points),
+        approach=_routes(approach_points),
+        missed=_routes(missed_points),
+        sid_name=sid_name,
+        star_name=star_name,
+        approach_name=approach_name,
+        notes=tuple(notes),
+        sid=sid_path,
+        star=star_path,
+        approach_path=approach_path,
+    )
+
+
+def export_procedure(
+    *,
+    airport: str,
+    kind: str,
+    runway: str,
+    legs: Sequence[ProcedureLeg],
+    fixes: FixBook,
+    runways: dict[tuple[str, str], RunwayEnd],
+    direction_deg: Optional[float] = None,
+    mag_var_deg: float = 0.0,
+    procedure: str = "",
+) -> BuiltPath:
+    """Одна схема для выгрузки. ``procedure`` фиксирует имя, иначе выбор по ВПП."""
+    airport = airport.upper()
+    kind = kind.lower()
+    runway_name = norm_runway(runway)
+    end = runways.get((airport, runway_name))
+    if end is None:
+        raise ValueError(f"нет порога {airport} {runway_name}")
+    origin = (end.lat, end.lon)
+    pool = [leg for leg in legs if leg.airport == airport and leg.kind == kind]
+    if procedure:
+        pool = [leg for leg in pool if leg.ident == procedure.upper()]
+        if not pool:
+            raise ValueError(f"схемы {procedure} нет в {airport}")
+    if kind == "sid":
+        chosen = select_sid(pool, runway_name, fixes, direction_deg, origin)
+        if chosen is None:
+            raise ValueError(f"SID для ВПП {runway_name} не найден")
+        ident, parts = chosen
+        tagged = [(leg, role) for role, rows in parts for leg in rows]
+        points, notes = build_tagged(
+            tagged, fixes, elevation_ft=end.elevation_ft, mag_var_deg=mag_var_deg,
+            origin=origin, course_deg=end.heading_deg,
+        )
+        return BuiltPath(airport, kind, ident, runway_name, tuple(points), (), tuple(notes))
+    if kind == "star":
+        chosen_star = select_star(pool, runway_name, fixes, direction_deg, origin)
+        if chosen_star is None:
+            raise ValueError(f"STAR для ВПП {runway_name} не найден")
+        ident, parts = chosen_star
+        tagged = [(leg, role) for role, rows in parts for leg in rows]
+        points, notes = build_tagged(
+            tagged, fixes, elevation_ft=end.elevation_ft, mag_var_deg=mag_var_deg,
+            origin=origin, course_deg=(end.heading_deg + 180.0) % 360.0,
+        )
+        return BuiltPath(airport, kind, ident, runway_name, tuple(points), (), tuple(notes))
+    chosen_app = select_approach(pool, runway_name, fixes, direction_deg, origin)
+    if chosen_app is None:
+        raise ValueError(f"заход на ВПП {runway_name} не найден")
+    ident, feeder, body, missed_legs = chosen_app
+    tagged = [(leg, "feeder") for leg in feeder] + [(leg, "final") for leg in body]
+    raw, notes = build_tagged(
+        tagged, fixes, elevation_ft=end.elevation_ft, mag_var_deg=mag_var_deg,
+        course_deg=end.heading_deg,
+    )
+    gate, final_points, glide_notes = stabilise_final(raw, end, _coded_angle(body))
+    notes.extend(glide_notes)
+    missed, missed_notes = build_tagged(
+        [(leg, "missed") for leg in missed_legs], fixes,
+        elevation_ft=end.elevation_ft, mag_var_deg=mag_var_deg,
+        origin=origin, course_deg=end.heading_deg,
+    )
+    notes.extend(missed_notes)
+    missed = [point for point in missed if meters(point.lat, point.lon, end.lat, end.lon) > 200.0]
+    drawn = _dedupe([point for point in raw if point.segment == "feeder"] + [gate] + final_points)
+    return BuiltPath(airport, "approach", ident, runway_name, tuple(drawn), tuple(missed), tuple(notes))
+
+
+def path_geojson(path: BuiltPath) -> dict:
+    """FeatureCollection: линия пути, точки с ограничениями и линия ухода."""
+    features = []
+    if len(path.points) >= 2:
+        features.append({
+            "type": "Feature",
+            "properties": {
+                "airport": path.airport,
+                "kind": path.kind,
+                "ident": path.ident,
+                "runway": path.runway,
+                "role": "path",
+                "notes": list(path.notes),
+            },
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[round(point.lon, 6), round(point.lat, 6)] for point in path.points],
+            },
+        })
+    for point in path.points:
+        if point.role == "arc" and not point.name:
+            continue
+        features.append(_point_feature(path, point))
+    if len(path.missed) >= 2:
+        features.append({
+            "type": "Feature",
+            "properties": {
+                "airport": path.airport,
+                "kind": path.kind,
+                "ident": path.ident,
+                "runway": path.runway,
+                "role": "missed",
+            },
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[round(point.lon, 6), round(point.lat, 6)] for point in path.missed],
+            },
+        })
+    for point in path.missed:
+        features.append(_point_feature(path, point, missed=True))
+    return {"type": "FeatureCollection", "features": features}
+
+
+def _point_feature(path: BuiltPath, point: TrackPoint, missed: bool = False) -> dict:
+    return {
+        "type": "Feature",
+        "properties": {
+            "airport": path.airport,
+            "kind": path.kind,
+            "ident": path.ident,
+            "runway": path.runway,
+            "name": point.name,
+            "role": "missed" if missed else (point.role or "fix"),
+            "path_term": point.path_term,
+            "simplified": point.simplified,
+            "alt_ft": point.alt_ft,
+            "alt_min_ft": point.alt_min_ft,
+            "alt_max_ft": point.alt_max_ft,
+            "ias_max_kt": point.ias_max_kt,
+            "ias_min_kt": point.ias_min_kt,
+            "segment": point.segment,
+        },
+        "geometry": {
+            "type": "Point",
+            "coordinates": [round(point.lon, 6), round(point.lat, 6)],
+        },
+    }
+
+
+def write_geojson(path: BuiltPath, destination_path: Path) -> None:
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    destination_path.write_text(
+        json.dumps(path_geojson(path), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def index_runway(book: FixBook, runway: RunwayEnd) -> None:
+    """Порог доступен и как ``24C``, и как ``RW24C`` — так пишут участок."""
+    book.add(runway.ident, runway.lat, runway.lon, replace=True)
+    book.add(f"RW{runway.ident}", runway.lat, runway.lon, replace=True)
+
+
+def scan_airport_runways(path: Path, icao: str) -> Optional[tuple[float, list[RunwayEnd]]]:
+    """Высота и концы одного ICAO. Рулёжная сеть не разбирается.
+
+    Ряд 100 режется тем же разбором колонок, что и полный apt.dat:
+    длина КПБ концом полосы не становится.
+    """
+    want = icao.upper()
+    header = ""
+    override = ""
+    elev = 0.0
+    found: list[RunwayEnd] = []
+    active = False
+    result: Optional[tuple[float, list[RunwayEnd]]] = None
+
+    def close() -> None:
+        nonlocal result
+        code = (override or header).upper()
+        if code == want and found:
+            result = (elev, list(found))
+
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if len(line) < 2 or line[0] not in "1":
+                continue
+            if not (line.startswith("1 ") or line.startswith("16 ") or line.startswith("17 ")
+                    or line.startswith("100 ") or line.startswith("1302 ")):
+                continue
+            parts = line.split()
+            if not parts or not parts[0].isdigit():
+                continue
+            code = int(parts[0])
+            if code in (1, 16, 17):
+                if active:
+                    close()
+                header = parts[4].upper() if len(parts) > 4 else ""
+                override = ""
+                try:
+                    elev = float(parts[1])
+                except (ValueError, IndexError):
+                    elev = 0.0
+                found = []
+                active = True
+                continue
+            if not active:
+                continue
+            if code == 1302 and len(parts) >= 3 and parts[1].lower() in ("icao_id", "icao"):
+                override = parts[2].upper()
+                continue
+            if code != 100 or len(parts) < 18:
+                continue
+            ends = _runway_ends(parts[8:])
+            if not ends:
+                continue
+            (id1, lat1, lon1), (id2, lat2, lon2) = ends
+            length_km = haversine_km(lat1, lon1, lat2, lon2)
+            if length_km <= 0.05:
+                continue
+            airport = (override or header).upper()
+            found.append(RunwayEnd(
+                airport, id1, lat1, lon1, bearing_deg(lat1, lon1, lat2, lon2), elev))
+            found.append(RunwayEnd(
+                airport, id2, lat2, lon2, bearing_deg(lat2, lon2, lat1, lon1), elev))
+    if active:
+        close()
+    return result
+
+
+def load_runway_table(path: Path) -> dict[tuple[str, str], RunwayEnd]:
+    """Текстовая таблица порогов: аэропорт, конец, широта, долгота, курс, высота."""
+    runways: dict[tuple[str, str], RunwayEnd] = {}
+    if not path.is_file():
+        return runways
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        airport = parts[0].upper()
+        ident = norm_runway(parts[1])
+        try:
+            lat, lon, heading, elev = map(float, parts[2:6])
+        except ValueError:
+            continue
+        end = RunwayEnd(airport, ident, lat, lon, heading % 360.0, elev)
+        runways[(airport, ident)] = end
+    return runways
+
+
+def wanted_idents(legs: Iterable[ProcedureLeg]) -> set[str]:
+    names: set[str] = set()
+    for leg in legs:
+        for ident in (leg.fix, leg.center_fix, leg.recommended_navaid):
+            if ident:
+                names.add(ident.upper())
+        if leg.runway:
+            names.add(leg.runway.upper())
+            names.add(f"RW{leg.runway.upper()}")
+        named = runway_in_ident(leg.ident)
+        if named:
+            names.add(named)
+            names.add(f"RW{named}")
+    return names
+
+
+def take_fixes(path: Path, book: FixBook, wanted: set[str]) -> None:
+    if not path.is_file() or not wanted:
+        return
+    for fix in parse_fix_file(path):
+        if fix.ident in wanted:
+            book.add(fix.ident, fix.lat, fix.lon, fix.region, replace=True)
+
+
+def take_navaids(path: Path, book: FixBook, wanted: set[str]) -> None:
+    if not path.is_file() or not wanted:
+        return
+    for navaid in parse_nav_file(path):
+        if navaid.ident in wanted:
+            book.add(navaid.ident, navaid.lat, navaid.lon, navaid.region)
+
+
+def bundled_cifp_dir() -> Path:
+    """Учебные схемы рядом с программой: ``data/cifp``."""
+    from ..config import app_root
+    return app_root() / "data" / "cifp"
+
+
+def load_bundled_airport(icao: str):
+    """Синтетический комплект из репозитория. Нет файла — ``None``."""
+    folder = bundled_cifp_dir()
+    path = folder / f"{icao.upper()}.dat"
+    if not path.is_file():
+        return None
+    return load_airport(
+        icao, path,
+        fix_paths=[folder / "fixes.dat"],
+        runway_table=folder / "runways.txt",
+    )
+
+
+def load_xplane_airport(root: Path, icao: str):
+    """Живой CIFP установки X-Plane. Нет файла аэродрома — ``None``.
+
+    Точки и маяки читаются только те, что названы в схеме. Пороги — из
+    ``apt.dat``, пакет выше в ``scenery_packs.ini`` перекрывает нижний.
+    """
+    from .sources import collect_sources
+
+    sources = collect_sources(root)
+    cifp = None
+    code = icao.upper()
+    for folder in sources.cifp_dirs:
+        candidate = folder / f"{code}.dat"
+        if candidate.is_file():
+            cifp = candidate
+            break
+    if cifp is None:
+        return None
+    fix_paths = [item.path for item in sources.files if item.role in ("earth_fix", "user_fix")]
+    nav_paths = [item.path for item in sources.files if item.role in ("earth_nav", "user_nav")]
+    apt_paths = [item.path for item in sources.apt_files]
+    loaded = load_airport(
+        code, cifp, fix_paths=fix_paths, nav_paths=nav_paths, apt_paths=apt_paths)
+    if not loaded[0] or not loaded[2]:
+        return None
+    return loaded
+
+
+def load_airport(
+    icao: str,
+    cifp_path: Path,
+    *,
+    fix_paths: Sequence[Path] = (),
+    nav_paths: Sequence[Path] = (),
+    apt_paths: Sequence[Path] = (),
+    runway_table: Optional[Path] = None,
+) -> tuple[list[ProcedureLeg], FixBook, dict[tuple[str, str], RunwayEnd]]:
+    """Участки одного аэродрома, точки, которые они называют, и пороги."""
+    icao = icao.upper()
+    legs = [leg for leg in parse_cifp_file(cifp_path) if leg.airport == icao]
+    book = FixBook()
+    wanted = wanted_idents(legs)
+    for path in nav_paths:
+        take_navaids(path, book, wanted)
+    for path in fix_paths:
+        take_fixes(path, book, wanted)
+    runways: dict[tuple[str, str], RunwayEnd] = {}
+    if runway_table is not None:
+        for key, end in load_runway_table(runway_table).items():
+            if key[0] == icao:
+                runways[key] = end
+    for path in apt_paths:
+        scanned = scan_airport_runways(path, icao)
+        if not scanned:
+            continue
+        _elev, ends = scanned
+        runways = {(end.airport, end.ident): end for end in ends}
+    for end in runways.values():
+        index_runway(book, end)
+    return legs, book, runways

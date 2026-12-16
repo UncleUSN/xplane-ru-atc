@@ -91,6 +91,7 @@ __all__ = [
     "bank_from_rate_deg",
     "climb_fpm_available",
     "command_with_speed",
+    "constrained_ias",
     "glideslope_vs_fpm",
     "ground_from_air",
     "heading_for_track",
@@ -277,6 +278,32 @@ def command_with_speed(target: SpeedTarget, **kwargs) -> KinematicCommand:
     if target.kind is SpeedKind.GS:
         return KinematicCommand(gs_kt=target.knots, **kwargs)
     return KinematicCommand(ias_kt=target.knots, **kwargs)
+
+
+def constrained_ias(
+    knots: float,
+    point,
+    alt_ft: float,
+    perf: AircraftPerformance,
+) -> float:
+    """Скорость участка с ограничением точки, если оно есть.
+
+    Пустая точка не меняет число: расписание уже порезано. «Не ниже» не
+    пробивает 250 узлов под FL100 и потолок типа. «Не выше» не опускает
+    цель ниже запаса к Vref/V2: иначе борт просят лететь медленнее срыва.
+    """
+    cap = None if point is None else getattr(point, "ias_kt", None)
+    floor = None if point is None else getattr(point, "ias_min_kt", None)
+    if cap is None and floor is None:
+        return knots
+    if floor is not None:
+        knots = max(knots, float(floor))
+    if cap is not None:
+        knots = min(knots, float(cap))
+    if alt_ft < SPEED_LIMIT_ALT_FT:
+        knots = min(knots, SPEED_LIMIT_KT)
+    knots = min(knots, perf.max_ias_kt)
+    return max(knots, min_air_ias_kt(perf))
 
 
 def scheduled_speed(perf: AircraftPerformance, segment: SpeedSegment | str, alt_ft: float) -> SpeedTarget:

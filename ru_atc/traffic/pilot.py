@@ -14,8 +14,9 @@
 Шасси, закрылки и огни в ``pose_fields()`` не входят. Их даёт фаза, кадр
 протокола собирает менеджер. Спойлеры, реверс и плавность — задача #31.
 ``ground_hold`` и ``go_around`` — крючки для #32, дистанции там нет.
-Списки точек набора, крейсера, снижения и захода заменит #30, когда
-появится траектория CIFP.
+Списки точек набора, крейсера, снижения и захода приходят из траектории
+CIFP (#30), если схема нашлась. Ограничение скорости точки режет
+расписание, но не поднимает его выше 250 узлов ниже FL100.
 
 Старт возможен с любой фазы, в том числе уже в воздухе. Начальное
 состояние тогда согласовано с фазой: высота, скорость, вертикаль, земля.
@@ -37,7 +38,9 @@ from .kinematics import (
     SpeedSegment,
     Wind,
     approach_altitude_ft,
+    SpeedTarget,
     command_with_speed,
+    constrained_ias,
     glideslope_vs_fpm,
     scheduled_speed,
 )
@@ -188,7 +191,7 @@ class Runway:
 
 @dataclass(frozen=True, slots=True)
 class PilotPlan:
-    """Геометрия одного рейса. Воздушные списки — вход для #30."""
+    """Геометрия одного рейса. Воздушные списки заполняет траектория CIFP."""
 
     ident: str
     icao_type: str
@@ -212,6 +215,10 @@ class PilotPlan:
     departure_airport: str = ""
     arrival_airport: str = ""
     ready_s: float = 1.0
+    missed: tuple[RoutePoint, ...] = ()
+    sid_name: str = ""
+    star_name: str = ""
+    approach_name: str = ""
 
     def __post_init__(self) -> None:
         if _ID.fullmatch(self.ident) is None:
@@ -234,6 +241,7 @@ class PilotPlan:
         object.__setattr__(self, "cruise", tuple(self.cruise))
         object.__setattr__(self, "descent", tuple(self.descent))
         object.__setattr__(self, "approach", tuple(self.approach))
+        object.__setattr__(self, "missed", tuple(self.missed))
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,19 +536,22 @@ class Pilot:
         self.ground_hold = bool(held)
 
     def go_around(self) -> bool:
-        """Уход с захода или с ещё не приземлённой посадки. Путь — курс ВПП.
+        """Уход с захода или с ещё не приземлённой посадки.
 
-        Процедуру ухода подставит #30. Пока одна точка впереди по курсу ВПП
-        и набор до её высоты: крейсер вылета сюда не подставляется, иначе
-        борт с глиссады уходит на эшелон. Разворота назад к порогу нет.
+        Если в плане есть опубликованный уход, борт идёт по его точкам.
+        Иначе одна точка впереди по курсу ВПП и набор до её высоты:
+        крейсер вылета сюда не подставляется. Разворота назад к порогу нет.
         """
         state = self.state
         if self.phase not in (PilotPhase.APPROACH, PilotPhase.LANDING) or state.on_ground:
             return False
-        runway = self.plan.arrival_runway
-        lat, lon = destination(state.lat, state.lon, runway.heading_deg, 8.0)
-        alt = max(state.alt_ft + 1500.0, runway.elevation_ft + 2000.0)
-        self._missed = (RoutePoint(lat, lon, "missed", alt),)
+        if self.plan.missed:
+            self._missed = tuple(self.plan.missed)
+        else:
+            runway = self.plan.arrival_runway
+            lat, lon = destination(state.lat, state.lon, runway.heading_deg, 8.0)
+            alt = max(state.alt_ft + 1500.0, runway.elevation_ft + 2000.0)
+            self._missed = (RoutePoint(lat, lon, "missed", alt),)
         self._enter(PilotPhase.CLIMB)
         self._emit(PilotEvent.GO_AROUND)
         return True
@@ -905,7 +916,9 @@ class Pilot:
 
     def _fly_towards(self, dt: float, segment: SpeedSegment, alt_ft: float, point: RoutePoint | None) -> None:
         if point is not None:
-            self._fly(dt, self._speed(segment, alt_ft=alt_ft, lat=point.lat, lon=point.lon, airborne=True))
+            self._fly(dt, self._speed(
+                segment, point, alt_ft=alt_ft, lat=point.lat, lon=point.lon, airborne=True,
+            ))
             self._leg_heading = bearing_deg(self.state.lat, self.state.lon, point.lat, point.lon)
         else:
             # Участок кончился, высота ещё нет. Курсом, не точкой позади.
@@ -932,10 +945,13 @@ class Pilot:
         state = self.state
         return abs(state.alt_ft - alt_ft) < ALT_TOL_FT and abs(state.vs_fpm) < VS_LEVEL_FPM
 
-    def _speed(self, segment: SpeedSegment, **kwargs) -> KinematicCommand:
+    def _speed(self, segment: SpeedSegment, point: RoutePoint | None = None, **kwargs) -> KinematicCommand:
         if kwargs.get("alt_ft") is not None and kwargs.get("vs_fpm") is not None:
             raise RuntimeError("высота и вертикальная скорость заданы вместе")
         target = scheduled_speed(self.performance, segment, self.state.alt_ft)
+        knots = constrained_ias(target.knots, point, self.state.alt_ft, self.performance)
+        if knots != target.knots:
+            target = SpeedTarget(knots, target.kind)
         return command_with_speed(target, **kwargs)
 
     def _stop(self, dt: float, heading: float) -> None:
@@ -1120,7 +1136,7 @@ def _approach_start(plan: PilotPlan, performance: AircraftPerformance, wind: Win
 
 def _short_of(point: RoutePoint, heading: float) -> RoutePoint:
     lat, lon = destination(point.lat, point.lon, (heading + 180.0) % 360.0, 3.0)
-    return RoutePoint(lat, lon, point.name, point.alt_ft)
+    return replace(point, lat=lat, lon=lon)
 
 
 def _check_supplied(phase: PilotPhase, state: KinematicState, plan: PilotPlan) -> None:

@@ -1,0 +1,39 @@
+# Synthetic CIFP for tests and the headless pattern.
+# Not an official procedure. Not copied from X-Plane, AIP or Jeppesen.
+# Runway thresholds are the GPL scenery extracts already in this repo.
+S   PDULLIUL S10R  4RW10R 010RW10RUL           IF                                                                                   
+S   PDULLIUL S10R  4RW10R 020     UL           CA                     T106          FL030          200               -              
+S   PDULLIUL S10R  4RW10R 030D10R UL           TF                                   FL040                                           
+S   PDULLIUL S10R  6ENRT  010E10R UL           TF                                 + FL040                                           
+S   PEULLIUL T10R  4ENTR  010N10R UL           TF                                   FL045                                           
+S   PEULLIUL T10R  6RW10R 010F10R UL           TF                                   01798                                           
+S   PFULLIUL I10R  I      010F10R UL           IF                                   01798                                           
+S   PFULLIUL I10R  I      020RW10RUL   G  M    CF                     T106                            -300                          
+S   PFULLIUL I10R  Z      010     UL           VA                     T106        + FL030                                           
+S   PDULLIUL S28L  4RW28L 010RW28LUL           IF                                                                                   
+S   PDULLIUL S28L  4RW28L 020     UL           CA                     T286          FL030          200               -              
+S   PDULLIUL S28L  4RW28L 030D28L UL           TF                                   FL040                                           
+S   PDULLIUL S28L  6ENRT  010E28L UL           TF                                 + FL040                                           
+S   PEULLIUL T28L  4ENTR  010N28L UL           TF                                   FL045                                           
+S   PEULLIUL T28L  6RW28L 010F28L UL           TF                                   01798                                           
+S   PFULLIUL I28L  I      010F28L UL           IF                                   01798                                           
+S   PFULLIUL I28L  I      020RW28LUL   G  M    CF                     T286                            -300                          
+S   PFULLIUL I28L  Z      010     UL           VA                     T286        + FL030                                           
+S   PDULLIUL S10L  4RW10L 010RW10LUL           IF                                                                                   
+S   PDULLIUL S10L  4RW10L 020S10L UL           TF                                   FL030                                           
+S   PDULLIUL S10L  4RW10L 030R10L UL       R   RF       002500                      FL040                 O10L  UL                  
+S   PDULLIUL S10L  6ENRT  010E10L UL           TF                                                                                   
+S   PEULLIUL T10L  4ENTR  010N10L UL           TF                                   FL045                                           
+S   PEULLIUL T10L  6RW10L 010F10L UL           TF                                   01798                                           
+S   PFULLIUL I10L  I      010F10L UL           IF                                   01798                                           
+S   PFULLIUL I10L  I      020RW10LUL   G  M    CF                     T106                            -300                          
+S   PFULLIUL I10L  Z      010     UL           VA                     T106        + FL030                                           
+S   PDULLIUL S28R  4RW28R 010RW28RUL           IF                                                                                   
+S   PDULLIUL S28R  4RW28R 020     UL           CA                     T287          FL030          200               -              
+S   PDULLIUL S28R  4RW28R 030D28R UL           TF                                   FL040                                           
+S   PDULLIUL S28R  6ENRT  010E28R UL           TF                                 + FL040                                           
+S   PEULLIUL T28R  4ENTR  010N28R UL           TF                                   FL045                                           
+S   PEULLIUL T28R  6RW28R 010F28R UL           TF                                   01798                                           
+S   PFULLIUL I28R  I      010F28R UL           IF                                   01798                                           
+S   PFULLIUL I28R  I      020RW28RUL   G  M    CF                     T287                            -300                          
+S   PFULLIUL I28R  Z      010     UL           VA                     T287        + FL030                                           

@@ -425,9 +425,9 @@ class App:
         try:
             from .traffic.kinematics import load_performance
             from .traffic.manager import TrafficManager
-            from .traffic.pattern import describe_pattern, uuee_local_plan
+            from .traffic.pattern import describe_pattern, uuee_pattern_plan
             from .traffic.pilot import Pilot
-            plan = uuee_local_plan()
+            plan = uuee_pattern_plan(self.cfg, use_xplane=True)
             performance = load_performance().get(plan.icao_type)
         except Exception as exc:
             log.exception("Рейс UUEE")

@@ -1,16 +1,22 @@
 """Короткий рейс UUEE→UUEE для headless-прогона фаз.
 
 Геометрия порога 24C, стоянок и предварительного — из того же apt.dat, что
-и сценарий PoC. SID/STAR нет: их построит #30 и подставит списки точек.
-Здесь круг правым над полем, чтобы набор, крейсер, снижение и заход были
-разными участками и борт успевал довернуть стандартным разворотом.
+и сценарий PoC. ``uuee_local_plan`` — круг без схем, запасной путь.
+``uuee_pattern_plan`` подставляет SID, STAR и заход из CIFP, если файл
+аэродрома нашёлся: сначала установка X-Plane, иначе учебный комплект
+``data/cifp``. Круг правым над полем остаётся, когда схемы нет.
 """
 from __future__ import annotations
+
+import logging
+from dataclasses import replace
 
 from ..airspace import bearing_deg, destination
 from .kinematics import approach_altitude_ft
 from .pilot import PilotPlan, Runway, Stand
 from .route import GroundRoute, RoutePoint
+
+log = logging.getLogger(__name__)
 
 # apt.dat шлюза X-Plane, пакет 89298. Те же числа, что в data/traffic/poc_uuee.yaml.
 ELEV_FT = 628.0
@@ -98,7 +104,101 @@ def uuee_local_plan() -> PilotPlan:
 
 def describe_pattern(plan: PilotPlan) -> str:
     """Одна строка для окна и журнала."""
+    procedures = []
+    if plan.sid_name:
+        procedures.append(f"SID {plan.sid_name}")
+    if plan.star_name:
+        procedures.append(f"STAR {plan.star_name}")
+    if plan.approach_name:
+        procedures.append(f"заход {plan.approach_name}")
+    route = ", ".join(procedures)
+    if route:
+        route = f", {route}"
     return (
         f"Рейс {plan.callsign} {plan.departure_airport}→{plan.arrival_airport}: "
-        f"стоянка {plan.stand.name}, ВПП {plan.departure_runway.name}, круг и заход."
+        f"стоянка {plan.stand.name}, ВПП {plan.departure_runway.name}, круг и заход{route}."
     )
+
+
+def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> PilotPlan:
+    """Тот же рейс, но набор, крейсер, снижение и заход — из CIFP.
+
+    ``use_xplane`` ищет живой файл в установке. Его нет или путь не
+    собрался — берётся учебный комплект. Нет и его — геометрический круг.
+    """
+    base = uuee_local_plan()
+    loaded = None
+    source = ""
+    if use_xplane and cfg:
+        loaded, source = _from_xplane(cfg)
+    if loaded is None:
+        from ..navdata.trajectory import load_bundled_airport
+        loaded = load_bundled_airport("UUEE")
+        source = "учебный CIFP" if loaded is not None else ""
+    if loaded is None:
+        log.info("Рейс UUEE: CIFP нет, круг без схем")
+        return base
+    legs, fixes, runways = loaded
+    end = runways.get(("UUEE", "24C"))
+    downwind = fixes.resolve("W24C")
+    outbound = None
+    if end is not None and downwind is not None:
+        outbound = bearing_deg(end.lat, end.lon, downwind[0], downwind[1])
+    from ..navdata.trajectory import assemble_flight
+    try:
+        trajectory = assemble_flight(
+            departure_airport="UUEE",
+            arrival_airport="UUEE",
+            departure_runway="24C",
+            arrival_runway="24C",
+            departure_legs=legs,
+            arrival_legs=legs,
+            fixes=fixes,
+            runways=runways,
+            outbound_deg=outbound,
+            # Примерно 11° восточного для Москвы. Истинный курс в записи (буква T)
+            # склонение не получает. Учебный комплект записан истинными курсами.
+            mag_var_deg=11.0,
+        )
+    except Exception:
+        log.exception("Рейс UUEE: траектория CIFP не собралась")
+        return base
+    if len(trajectory.climb) < 2 or len(trajectory.approach) < 2:
+        log.info("Рейс UUEE: в CIFP нет полного пути 24C, остаётся круг")
+        return base
+    plan = replace(
+        base,
+        climb=trajectory.climb,
+        cruise=trajectory.cruise or base.cruise,
+        descent=trajectory.descent or base.descent,
+        approach=trajectory.approach,
+        missed=trajectory.missed,
+        sid_name=trajectory.sid_name,
+        star_name=trajectory.star_name,
+        approach_name=trajectory.approach_name,
+    )
+    log.info(
+        "Рейс UUEE: %s SID %s, STAR %s, заход %s",
+        source, plan.sid_name or "—", plan.star_name or "—", plan.approach_name or "—",
+    )
+    return plan
+
+
+def _from_xplane(cfg: dict) -> tuple[object, str]:
+    from ..navdata.trajectory import load_xplane_airport
+    from ..xplane_install import resolve_xplane_root
+
+    root, _notes = resolve_xplane_root(
+        str((cfg.get("navdata") or {}).get("xplane_path") or ""),
+        str((cfg.get("flight_plan_import") or {}).get("xplane_path") or ""),
+    )
+    if root is None:
+        return None, ""
+    try:
+        loaded = load_xplane_airport(root, "UUEE")
+    except Exception:
+        log.exception("Рейс UUEE: CIFP %s не прочитан", root)
+        return None, ""
+    if loaded is None:
+        return None, ""
+    return loaded, f"CIFP {root}"

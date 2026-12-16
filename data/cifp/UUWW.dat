@@ -1,0 +1,39 @@
+# Synthetic CIFP for tests and the headless pattern.
+# Not an official procedure. Not copied from X-Plane, AIP or Jeppesen.
+# Runway thresholds are the GPL scenery extracts already in this repo.
+S   PDUUWWUU S01   4RW01  010RW01 UU           IF                                                                                   
+S   PDUUWWUU S01   4RW01  020     UU           CA                     T023          FL030          200               -              
+S   PDUUWWUU S01   4RW01  030D01  UU           TF                                   FL040                                           
+S   PDUUWWUU S01   6ENRT  010E01  UU           TF                                 + FL040                                           
+S   PEUUWWUU T01   4ENTR  010N01  UU           TF                                   FL045                                           
+S   PEUUWWUU T01   6RW01  010F01  UU           TF                                   02404                                           
+S   PFUUWWUU I01   I      010F01  UU           IF                                   02404                                           
+S   PFUUWWUU I01   I      020RW01 UU   G  M    CF                     T023                            -300                          
+S   PFUUWWUU I01   Z      010     UU           VA                     T023        + FL030                                           
+S   PDUUWWUU S19   4RW19  010RW19 UU           IF                                                                                   
+S   PDUUWWUU S19   4RW19  020     UU           CA                     T203          FL030          200               -              
+S   PDUUWWUU S19   4RW19  030D19  UU           TF                                   FL040                                           
+S   PDUUWWUU S19   6ENRT  010E19  UU           TF                                 + FL040                                           
+S   PEUUWWUU T19   4ENTR  010N19  UU           TF                                   FL045                                           
+S   PEUUWWUU T19   6RW19  010F19  UU           TF                                   02404                                           
+S   PFUUWWUU I19   I      010F19  UU           IF                                   02404                                           
+S   PFUUWWUU I19   I      020RW19 UU   G  M    CF                     T203                            -300                          
+S   PFUUWWUU I19   Z      010     UU           VA                     T203        + FL030                                           
+S   PDUUWWUU S06   4RW06  010RW06 UU           IF                                                                                   
+S   PDUUWWUU S06   4RW06  020S06  UU           TF                                   FL030                                           
+S   PDUUWWUU S06   4RW06  030R06  UU       R   RF       002500                      FL040                 O06   UU                  
+S   PDUUWWUU S06   6ENRT  010E06  UU           TF                                                                                   
+S   PEUUWWUU T06   4ENTR  010N06  UU           TF                                   FL045                                           
+S   PEUUWWUU T06   6RW06  010F06  UU           TF                                   02404                                           
+S   PFUUWWUU I06   I      010F06  UU           IF                                   02404                                           
+S   PFUUWWUU I06   I      020RW06 UU   G  M    CF                     T068                            -300                          
+S   PFUUWWUU I06   Z      010     UU           VA                     T068        + FL030                                           
+S   PDUUWWUU S24   4RW24  010RW24 UU           IF                                                                                   
+S   PDUUWWUU S24   4RW24  020     UU           VI                     T248                                                          
+S   PDUUWWUU S24   4RW24  030K24  UU           CF                     T338          FL030                                           
+S   PDUUWWUU S24   6ENRT  010E24  UU           TF                                                                                   
+S   PEUUWWUU T24   4ENTR  010N24  UU           TF                                   FL045                                           
+S   PEUUWWUU T24   6RW24  010F24  UU           TF                                   02404                                           
+S   PFUUWWUU I24   I      010F24  UU           IF                                   02404                                           
+S   PFUUWWUU I24   I      020RW24 UU   G  M    CF                     T248                            -300                          
+S   PFUUWWUU I24   Z      010     UU           VA                     T248        + FL030                                           
