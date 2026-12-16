@@ -12,7 +12,8 @@
 не снимает. Короткий съезд, с которого рулёжка продолжается, снимает: иначе
 на крупном аэродроме, где узлы стоят чаще чем через 100 м, второе пересечение
 уже не построить. Поперёк оси ребро длиннее ``CROSSING_LONG_M`` — уже не
-пересечение, а проезд по полосе.
+пересечение, а проезд по полосе. Вдоль оси (разные рулёжки на концах, как
+Браво 10 и Браво 3 на 10L/28R) ребро берётся только если другой рулёжки нет.
 
 К ВПП назначения маршрут кончается на предварительном старте. Горячая зона 1204
 ищется по точному имени конца и только у его порога. Если зона есть и на рулёжке,
@@ -272,6 +273,7 @@ class TaxiRouter:
             self._centerlines.append((runway.lat, runway.lon, runway.opposite_lat, runway.opposite_lon))
         self._taxi_nodes: Set[int] = set()
         self._runway_nodes: Set[int] = set()
+        self._twy_names: Dict[int, Set[str]] = {}
         for edge in network.edges:
             if edge.kind == "runway":
                 self._runway_nodes.add(edge.start_id)
@@ -279,6 +281,11 @@ class TaxiRouter:
                 continue
             self._taxi_nodes.add(edge.start_id)
             self._taxi_nodes.add(edge.end_id)
+            name = (edge.name or "").strip()
+            if not name:
+                continue
+            for node_id in (edge.start_id, edge.end_id):
+                self._twy_names.setdefault(node_id, set()).add(name)
 
     @classmethod
     def from_airport(cls, airport, **kwargs) -> "TaxiRouter":
@@ -294,16 +301,18 @@ class TaxiRouter:
         goals, block_ids = self._goal_set(ident, width)
         if not goals:
             return None
-        for pool in self._join_pools(place.lat, place.lon):
-            starts, depart = self._departures_for(place, pool)
-            if not starts:
-                continue
-            found = self._search(starts, goals, width, ident, block_dest=True, finish=None,
-                                 block_ids=block_ids)
-            if found is None:
-                continue
-            nodes, links, cost = found
-            return self._assemble(place, ident, nodes, links, cost, depart, direction="out")
+        # Сначала без проезда вдоль осевой. Откат по ВПП — только если рулёжки нет.
+        for allow_along in (False, True):
+            for pool in self._join_pools(place.lat, place.lon):
+                starts, depart = self._departures_for(place, pool)
+                if not starts:
+                    continue
+                found = self._search(starts, goals, width, ident, block_dest=True, finish=None,
+                                     block_ids=block_ids, allow_along=allow_along)
+                if found is None:
+                    continue
+                nodes, links, cost = found
+                return self._assemble(place, ident, nodes, links, cost, depart, direction="out")
         return None
 
     def to_stand(self, start_node: int, stand: Union[AptStand, str], *,
@@ -313,14 +322,16 @@ class TaxiRouter:
         if place is None or start_node not in self.network.nodes:
             return None
         ident = (arrival_runway or "").strip().upper()
-        for pool in self._join_pools(place.lat, place.lon):
-            found = self._search(
-                [(start_node, 0.0, 0.0)], {node.node_id for node in pool}, width, ident,
-                block_dest=False, finish=(place.lat, place.lon), block_ids=set())
-            if found is None:
-                continue
-            nodes, links, cost = found
-            return self._assemble(place, ident, nodes, links, cost, {}, direction="in")
+        for allow_along in (False, True):
+            for pool in self._join_pools(place.lat, place.lon):
+                found = self._search(
+                    [(start_node, 0.0, 0.0)], {node.node_id for node in pool}, width, ident,
+                    block_dest=False, finish=(place.lat, place.lon), block_ids=set(),
+                    allow_along=allow_along)
+                if found is None:
+                    continue
+                nodes, links, cost = found
+                return self._assemble(place, ident, nodes, links, cost, {}, direction="in")
         return None
 
     def _resolve_stand(self, stand: Union[AptStand, str]) -> Optional[AptStand]:
@@ -544,7 +555,8 @@ class TaxiRouter:
 
     def _search(self, starts: Sequence[Tuple[int, float, float]], goals: Set[int], width: str,
                 dest: str, block_dest: bool, finish: Optional[Tuple[float, float]],
-                block_ids: Set[int]) -> Optional[Tuple[List[int], List[TaxiLink], float]]:
+                block_ids: Set[int], allow_along: bool = False
+                ) -> Optional[Tuple[List[int], List[TaxiLink], float]]:
         """``starts`` — (узел, реальная цена подвода, метры до узла).
 
         Метры до узла умножаются на ``JOIN_PRIORITY`` и в длину маршрута не входят:
@@ -608,7 +620,8 @@ class TaxiRouter:
                     heapq.heappush(heap, (nxt_priority, counter, _VIRTUAL, False, nxt_priority))
                     counter += 1
             for link in self.network.outgoing(node_id):
-                if not self._usable(link, width, dest, on_runway, block_dest, block_ids):
+                if not self._usable(link, width, dest, on_runway, block_dest, block_ids,
+                                    allow_along):
                     continue
                 nxt_on = self._still_on_runway(link, on_runway)
                 nxt_state = (link.end_id, nxt_on)
@@ -644,7 +657,7 @@ class TaxiRouter:
         return False
 
     def _usable(self, link: TaxiLink, width: str, dest: str, on_runway: bool,
-                block_dest: bool, block_ids: Set[int]) -> bool:
+                block_dest: bool, block_ids: Set[int], allow_along: bool = False) -> bool:
         if not width_fits(link.width, width):
             return False
         if block_dest and dest:
@@ -655,10 +668,36 @@ class TaxiRouter:
                 return False
         if link.kind != "runway":
             return True
-        # Уже съехали на полосу — второй кусок был бы рулением вдоль, даже короткий.
+        # Вдоль осевой — только если другой рулёжки нет (повторный поиск).
+        if self._is_along_runway(link):
+            return allow_along
+        # Уже на полосе: пересечение не продолжаем вторым ребром runway.
         if on_runway:
             return False
         return self._is_crossing(link)
+
+    def _is_along_runway(self, link: TaxiLink) -> bool:
+        """Ребро runway вдоль оси — проезд между рулёжками, не пересечение в одной точке.
+
+        Короткий кусок одной и той же рулёжки (имя совпало на обоих концах) остаётся
+        пересечением. Браво 10 на узле 77 и Браво 3 на узле 76 — разные рулёжки:
+        94 м между ними едут по 10L/28R.
+        """
+        if link.kind != "runway":
+            return False
+        axis = self._axis_for_link(link)
+        length = self.network.length_m(link)
+        if axis is None:
+            return length > CROSSING_MAX_M
+        start = self.network.nodes[link.start_id]
+        end = self.network.nodes[link.end_id]
+        bearing = bearing_deg(start.lat, start.lon, end.lat, end.lon)
+        aligned = (angle_diff(bearing, axis) <= ALONG_MAX_DEG
+                   or angle_diff(bearing, (axis + 180.0) % 360.0) <= ALONG_MAX_DEG)
+        if not aligned:
+            return False
+        shared = self._twy_names.get(link.start_id, set()) & self._twy_names.get(link.end_id, set())
+        return not (shared and length <= CROSSING_MAX_M)
 
     def _is_dest_pavement(self, link: TaxiLink, ident: str) -> bool:
         if link.kind != "runway" or not ident:
@@ -769,19 +808,21 @@ class TaxiRouter:
             if name and name != emitted:
                 parts.append(("twy", name))
                 emitted = name
-            runways = self._crossing_runways(link)
+            runways = self._crossing_runways(link, dest)
             for ident in runways:
                 if any(_same_runway(ident, opened) for opened in open_runways):
                     continue
+                # Соседний узел того же пересечения второй точкой не становится.
+                if any(item.role == "crossing" and _same_runway(item.runway, ident)
+                       and item.node_id in (link.start_id, link.end_id) for item in holds):
+                    continue
                 node = self.network.nodes[link.start_id]
                 holds.append(HoldShort(node.node_id, node.lat, node.lon, ident, "crossing"))
-                # Свою ВПП в фразе не повторяем: она уже в «к предварительному старту».
-                if not dest or not _same_runway(ident, dest):
-                    parts.append(("hold", ident))
+                parts.append(("hold", ident))
             open_runways = runways
         return holds, parts
 
-    def _crossing_runways(self, link: TaxiLink) -> List[str]:
+    def _crossing_runways(self, link: TaxiLink, dest: str) -> List[str]:
         raw: List[str] = []
         for zone in link.zones:
             raw.extend(zone.runways)
@@ -791,6 +832,9 @@ class TaxiRouter:
         for ident in raw:
             ident = ident.strip().upper()
             if not ident:
+                continue
+            # ВПП назначения (и её встречный конец) — не пересечение.
+            if dest and _same_runway(ident, dest):
                 continue
             # 06C/24C на одном ребре — одна точка ожидания, не два конца.
             if any(_same_runway(ident, prev) for prev in found):

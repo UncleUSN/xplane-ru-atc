@@ -184,8 +184,8 @@ def test_runway_along_is_forbidden_even_when_it_is_shorter():
         "рулите к предварительному старту вэ пэ пэ двадцать четыре центральная по альфа")
 
 
-def test_short_runway_jog_is_a_crossing():
-    """Короткий кусок осевой между рулёжками — пересечение, длинный объезд не нужен."""
+def test_along_runway_is_skipped_when_a_taxiway_exists():
+    """Вдоль оси между разными рулёжками не едем, пока есть объезд. Без объезда — откат."""
     lat, lon = 55.0, 37.0
     n2 = _shift(lat, lon, 90, 300)
     n3 = _shift(n2[0], n2[1], 90, 40)
@@ -195,27 +195,25 @@ def test_short_runway_jog_is_a_crossing():
     nodes = [
         _node(1, lat, lon), _node(2, *n2), _node(3, *n3), _node(4, *n4), _node(5, *end), _node(6, *far),
     ]
-    edges = [
+    runway_edge = _edge(2, 3, "09/27", kind="runway")
+    common = [
         _edge(1, 2, "A"),
-        _edge(2, 3, "09/27", kind="runway"),
+        runway_edge,
         _edge(3, 4, "B"),
-        _edge(1, 6, "Z"), _edge(6, 3, "Z"),
         _edge(4, 5, "HOT", zones=(_zone("departure", "24"),)),
     ]
+    runways = [_runway("09", lat, lon, 90.0), _runway("24", end[0], end[1], 90.0)]
     stand = _stand(*_shift(lat, lon, 180, 20), 0.0)
-    route = _router(
-        nodes, edges, [stand], [_runway("09", lat, lon, 90.0), _runway("24", end[0], end[1], 90.0)],
+    with_taxi = _router(
+        nodes, common + [_edge(1, 6, "Z"), _edge(6, 3, "Z")], [stand], runways,
     ).to_runway(stand, "24")
-    assert route is not None
-    _chain(route)
-    assert [link.kind for link in route.links].count("runway") == 1
-    assert "Z" not in route.taxiways
-    assert route.taxiways == ("A", "B")
-    crossing = [item for item in route.hold_shorts if item.role == "crossing"]
-    assert len(crossing) == 1 and crossing[0].node_id == 2 and crossing[0].runway == "09"
-    assert route.hold_shorts[-1].role == "destination" and route.hold_shorts[-1].node_id == 4
-    assert "перед ВПП 09 ожидать" in route.phrase
-    assert "ноль девять" in route.phrase_speech
+    assert with_taxi is not None
+    assert all(link.kind != "runway" for link in with_taxi.links)
+    assert "Z" in with_taxi.taxiways
+    only_runway = _router(nodes, common, [stand], runways).to_runway(stand, "24")
+    assert only_runway is not None
+    assert [link.kind for link in only_runway.links].count("runway") == 1
+    assert only_runway.taxiways == ("A", "B")
 
 
 def test_two_runway_edges_in_a_row_are_not_a_crossing():
@@ -663,8 +661,9 @@ def test_second_crossing_after_short_taxiway_segments():
     ]
     stand = _stand(*_shift(*a, 270, 25), 90.0)
     route = _router(nodes, edges, [stand], [
-        _runway("09", a[0], a[1], 90.0),
-        _runway("01", e[0], e[1], 90.0),
+        # Оси 09 и 01 смотрят на север, рёбра идут на восток: это пересечение, не проезд вдоль.
+        _runway("09", a[0], a[1], 0.0),
+        _runway("01", e[0], e[1], 0.0),
         _runway("24", end[0], end[1], 90.0),
     ]).to_runway(stand, "24")
     assert route is not None
@@ -915,6 +914,44 @@ def test_stand_does_not_join_a_centerline_node_that_has_a_taxiway_spur():
     assert route.join_node_id == 12
     assert 75 not in route.node_ids and 99 not in route.node_ids
     assert all(link.kind != "runway" for link in route.links)
+
+
+def test_ulli_does_not_taxi_along_10l_between_b10_and_b3():
+    """Стоянка 301 к 10R не занимает осевую 77→76: Браво 10 и Браво 3 — разные рулёжки."""
+    apt = list(parse_apt_file(Path(__file__).resolve().parent / "fixtures" / "gateway" / "ulli_taxi.dat"))[0]
+    router = TaxiRouter.from_airport(apt)
+    along = 0
+    for stand in apt.stands:
+        if not (stand.name.startswith("301") or stand.name.startswith("400")):
+            continue
+        for runway in ("10R", "28L"):
+            route = router.to_runway(stand, runway)
+            assert route is not None
+            assert not any(link.kind == "runway" and {link.start_id, link.end_id} == {76, 77}
+                           for link in route.links)
+            along += 1
+    assert along > 0
+    sample = router.to_runway("301", "10R")
+    assert all(link.kind != "runway" for link in sample.links)
+
+
+def test_ulli_destination_runway_is_not_a_crossing():
+    """К 10L зона 10L/28R — не пересечение и не две точки 62 и 58."""
+    apt = list(parse_apt_file(Path(__file__).resolve().parent / "fixtures" / "gateway" / "ulli_taxi.dat"))[0]
+    router = TaxiRouter.from_airport(apt)
+    names = [str(n) for n in range(400, 406)] + ["411", "412", "413", "415", "417", "419", "420",
+                                                  "421", "422", "423", "424"]
+    seen = 0
+    for name in names:
+        route = router.to_runway(name, "10L")
+        assert route is not None, name
+        crossings = [item for item in route.hold_shorts if item.role == "crossing"]
+        assert not any(item.runway in ("10L", "28R") for item in crossings), (
+            name, [(item.node_id, item.runway) for item in crossings])
+        runways = [item.runway for item in crossings]
+        assert len(runways) == len(set(runways))
+        seen += 1
+    assert seen == len(names)
 
 
 def test_ulli_stands_407_410_join_off_the_10l_centerline():
