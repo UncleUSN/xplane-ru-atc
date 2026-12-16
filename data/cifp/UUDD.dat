@@ -1,0 +1,57 @@
+# Synthetic CIFP for tests and the headless pattern.
+# Not an official procedure. Not copied from X-Plane, AIP or Jeppesen.
+# Runway thresholds are the GPL scenery extracts already in this repo.
+S   PDUUDDUU S14   4RW14  010RW14 UU           IF                                                                                   
+S   PDUUDDUU S14   4RW14  020     UU           CA                     T146          FL030          200               -              
+S   PDUUDDUU S14   4RW14  030D14  UU           TF                                   FL040                                           
+S   PDUUDDUU S14   6ENRT  010E14  UU           TF                                 + FL040                                           
+S   PEUUDDUU T14   4ENTR  010N14  UU           TF                                   FL045                                           
+S   PEUUDDUU T14   6RW14  010F14  UU           TF                                   02312                                           
+S   PFUUDDUU I14   I      010F14  UU           IF                                   02312                                           
+S   PFUUDDUU I14   I      020RW14 UU   G  M    CF                     T146                            -300                          
+S   PFUUDDUU I14   Z      010     UU           VA                     T146        + FL030                                           
+S   PDUUDDUU S32   4RW32  010RW32 UU           IF                                                                                   
+S   PDUUDDUU S32   4RW32  020     UU           CA                     T326          FL030          200               -              
+S   PDUUDDUU S32   4RW32  030D32  UU           TF                                   FL040                                           
+S   PDUUDDUU S32   6ENRT  010E32  UU           TF                                 + FL040                                           
+S   PEUUDDUU T32   4ENTR  010N32  UU           TF                                   FL045                                           
+S   PEUUDDUU T32   6RW32  010F32  UU           TF                                   02312                                           
+S   PFUUDDUU I32   I      010F32  UU           IF                                   02312                                           
+S   PFUUDDUU I32   I      020RW32 UU   G  M    CF                     T326                            -300                          
+S   PFUUDDUU I32   Z      010     UU           VA                     T326        + FL030                                           
+S   PDUUDDUU S14L  4RW14L 010RW14LUU           IF                                                                                   
+S   PDUUDDUU S14L  4RW14L 020S14L UU           TF                                   FL030                                           
+S   PDUUDDUU S14L  4RW14L 030R14L UU       R   RF       002500                      FL040                 O14L  UU                  
+S   PDUUDDUU S14L  6ENRT  010E14L UU           TF                                                                                   
+S   PEUUDDUU T14L  4ENTR  010N14L UU           TF                                   FL045                                           
+S   PEUUDDUU T14L  6RW14L 010F14L UU           TF                                   02312                                           
+S   PFUUDDUU I14L  I      010F14L UU           IF                                   02312                                           
+S   PFUUDDUU I14L  I      020RW14LUU   G  M    CF                     T146                            -300                          
+S   PFUUDDUU I14L  Z      010     UU           VA                     T146        + FL030                                           
+S   PDUUDDUU S32R  4RW32R 010RW32RUU           IF                                                                                   
+S   PDUUDDUU S32R  4RW32R 020     UU           CA                     T326          FL030          200               -              
+S   PDUUDDUU S32R  4RW32R 030D32R UU           TF                                   FL040                                           
+S   PDUUDDUU S32R  6ENRT  010E32R UU           TF                                 + FL040                                           
+S   PEUUDDUU T32R  4ENTR  010N32R UU           TF                                   FL045                                           
+S   PEUUDDUU T32R  6RW32R 010F32R UU           TF                                   02312                                           
+S   PFUUDDUU I32R  I      010F32R UU           IF                                   02312                                           
+S   PFUUDDUU I32R  I      020RW32RUU   G  M    CF                     T326                            -300                          
+S   PFUUDDUU I32R  Z      010     UU           VA                     T326        + FL030                                           
+S   PDUUDDUU S14R  4RW14R 010RW14RUU           IF                                                                                   
+S   PDUUDDUU S14R  4RW14R 020D14R UU           TF                                   02500                                           
+S   PDUUDDUU S14R  4RW14R 030Z14R UU           DF                                 + FL035                                           
+S   PDUUDDUU S14R  6ENRT  010E14R UU           TF                                                                                   
+S   PEUUDDUU T14R  4ENTR  010N14R UU           TF                                   FL045                                           
+S   PEUUDDUU T14R  6RW14R 010F14R UU           TF                                   02312                                           
+S   PFUUDDUU I14R  I      010F14R UU           IF                                   02312                                           
+S   PFUUDDUU I14R  I      020RW14RUU   G  M    CF                     T146                            -300                          
+S   PFUUDDUU I14R  Z      010     UU           VA                     T146        + FL030                                           
+S   PDUUDDUU S32L  4RW32L 010RW32LUU           IF                                                                                   
+S   PDUUDDUU S32L  4RW32L 020     UU           CA                     T326          FL030          200               -              
+S   PDUUDDUU S32L  4RW32L 030D32L UU           TF                                   FL040                                           
+S   PDUUDDUU S32L  6ENRT  010E32L UU           TF                                 + FL040                                           
+S   PEUUDDUU T32L  4ENTR  010N32L UU           TF                                   FL045                                           
+S   PEUUDDUU T32L  6RW32L 010F32L UU           TF                                   02312                                           
+S   PFUUDDUU I32L  I      010F32L UU           IF                                   02312                                           
+S   PFUUDDUU I32L  I      020RW32LUU   G  M    CF                     T326                            -300                          
+S   PFUUDDUU I32L  Z      010     UU           VA                     T326        + FL030                                           

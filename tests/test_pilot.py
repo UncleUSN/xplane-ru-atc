@@ -16,6 +16,7 @@ from ru_atc.traffic.kinematics import (
     KinematicState,
     SpeedSegment,
     Wind,
+    constrained_ias,
     load_performance,
     scheduled_speed,
 )
@@ -28,6 +29,7 @@ from ru_atc.traffic.pattern import (
     STAND_12_HDG,
     describe_pattern,
     uuee_local_plan,
+    uuee_pattern_plan,
 )
 from ru_atc.traffic.pilot import (
     PHASE_ORDER,
@@ -758,6 +760,77 @@ class _Clock:
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+
+def test_procedure_speed_never_breaks_the_250_knot_rule():
+    perf = _perf(uuee_local_plan())
+    cap = RoutePoint(55.0, 37.0, "cap", 4000, ias_kt=150)
+    floor = RoutePoint(55.0, 37.0, "floor", 4000, ias_min_kt=280)
+    assert constrained_ias(175, cap, 4000, perf) == 150
+    assert constrained_ias(175, floor, 4000, perf) == 250
+    assert constrained_ias(175, None, 4000, perf) == 175
+
+    start = RoutePoint(55.97, 37.40, "start", 3000)
+    far_lat, far_lon = destination(55.97, 37.40, 90, 20)
+    limited = replace(
+        uuee_local_plan(),
+        climb=(start, RoutePoint(far_lat, far_lon, "cap", 4000, ias_kt=150)),
+    )
+    pilot = Pilot(limited, perf, phase=PilotPhase.CLIMB)
+    pilot.step(2)
+    assert pilot.last_command.ias_kt == 150
+    assert pilot.last_command.ias_kt <= 250
+    assert pilot.last_command.alt_ft is not None and pilot.last_command.vs_fpm is None
+
+
+def test_cifp_pattern_flies_every_phase_and_uses_the_published_missed():
+    plan = uuee_pattern_plan()
+    local = uuee_local_plan()
+    assert plan.sid_name == "S24C" and plan.approach_name == "I24C"
+    assert plan.sid_name not in describe_pattern(local)
+    assert "SID S24C" in describe_pattern(plan) and "I24C" in describe_pattern(plan)
+    assert any(point.name == "flare" for point in plan.approach)
+    assert plan.missed and plan.missed[-1].alt_ft == pytest.approx(3000)
+    assert meters(plan.climb[-1].lat, plan.climb[-1].lon, local.climb[-1].lat, local.climb[-1].lon) < 5
+    perf = _perf(plan)
+    pilot = Pilot(plan, perf, auto_clear=True)
+    while pilot.phase is not PilotPhase.ARRIVED and pilot.t < 2400:
+        pilot.step(1.0)
+        cmd = pilot.last_command
+        assert not (cmd.alt_ft is not None and cmd.vs_fpm is not None)
+        settled = pilot.t - pilot.phase_started >= 1.0
+        if settled and pilot.phase in (PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT):
+            assert cmd.ias_kt is not None and cmd.ias_kt <= 250
+        if settled and pilot.phase is PilotPhase.APPROACH:
+            assert cmd.vs_fpm is not None and cmd.alt_ft is None
+            assert cmd.ias_kt == perf.vref_kt
+    assert pilot.phases == list(PHASE_ORDER)
+    assert pilot.phase is PilotPhase.ARRIVED
+    assert meters(pilot.state.lat, pilot.state.lon, STAND_12[0], STAND_12[1]) < 40
+    assert pilot.approach_heading_error < 25
+    assert pilot.min_agl >= -1
+    assert pilot.max_alt < plan.cruise_alt_ft + 500
+    assert _duration(pilot, PilotPhase.CRUISE) > 60
+    assert _duration(pilot, PilotPhase.APPROACH) > 60
+
+    missed = Pilot(plan, perf, phase=PilotPhase.APPROACH)
+    formula = max(missed.state.alt_ft + 1500.0, plan.arrival_runway.elevation_ft + 2000.0)
+    assert missed.go_around() is True
+    for _ in range(400):
+        missed.step(1.0)
+    assert missed.phase is PilotPhase.CLIMB
+    assert missed.state.alt_ft == pytest.approx(3000, abs=350)
+    assert abs(missed.state.alt_ft - formula) > 500
+    assert angle_diff(missed.state.heading_deg, plan.arrival_runway.heading_deg) < 20
+
+
+def test_pattern_without_cifp_keeps_the_geometric_circle(monkeypatch):
+    monkeypatch.setattr("ru_atc.navdata.trajectory.load_bundled_airport", lambda _icao: None)
+    plan = uuee_pattern_plan()
+    local = uuee_local_plan()
+    assert plan.sid_name == "" and plan.missed == ()
+    assert plan.climb == local.climb
+    assert plan.approach == local.approach
 
 
 def _handshake(link, fake, clock) -> None:
