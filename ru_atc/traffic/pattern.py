@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import replace
 
-from ..airspace import bearing_deg, destination
+from ..airspace import bearing_deg, destination, haversine_km
 from .kinematics import approach_altitude_ft
 from .pilot import PilotPlan, Runway, Stand
 from .route import GroundRoute, RoutePoint
@@ -33,6 +33,9 @@ RECIP_HDG = (RUNWAY_HDG + 180.0) % 360.0
 RIGHT_HDG = (RUNWAY_HDG + 90.0) % 360.0
 
 CRUISE_FT = 4000.0
+# Дальше этого круг UUEE не уводим: живой SID уходит на 150 км и на FL270,
+# а крейсер сценария — 4000 футов над полем. Учебные точки ближе.
+PATTERN_RADIUS_KM = 28.0
 # Заход длиннее 5.6 км PoC: с 250 узлов до Vref нужно около 6 км.
 FINAL_M = 12000.0
 # Исполнительный чуть в глубине полосы: от предварительного до курса 255
@@ -120,6 +123,20 @@ def describe_pattern(plan: PilotPlan) -> str:
     )
 
 
+def limit_local_route(points, lat: float, lon: float, radius_km: float = PATTERN_RADIUS_KM):
+    """Оставить точки круга, пока они рядом с полем. Дальняя схема обрезается.
+
+    Первая далёкая точка и всё после неё не входят: иначе набор уходит
+    на 150 км, а крейсер разворачивается назад и не успевает на заход.
+    """
+    kept = []
+    for point in points:
+        if haversine_km(lat, lon, point.lat, point.lon) > radius_km:
+            break
+        kept.append(point)
+    return tuple(kept)
+
+
 def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> PilotPlan:
     """Тот же рейс, но набор, крейсер, снижение и заход — из CIFP.
 
@@ -147,9 +164,9 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
     from ..navdata.trajectory import assemble_flight, gradient_from_performance
     from .performance import load_performance
     try:
-        climb = gradient_from_performance(load_performance().get("A320"))
+        climb_gradient = gradient_from_performance(load_performance().get("A320"))
     except (OSError, ValueError, KeyError):
-        climb = None
+        climb_gradient = None
     try:
         trajectory = assemble_flight(
             departure_airport="UUEE",
@@ -164,19 +181,30 @@ def uuee_pattern_plan(cfg: dict | None = None, *, use_xplane: bool = False) -> P
             # Примерно 11° восточного для Москвы. Истинный курс в записи (буква T)
             # склонение не получает. Учебный комплект записан истинными курсами.
             mag_var_deg=11.0,
-            climb_gradient=climb,
+            climb_gradient=climb_gradient,
         )
     except Exception:
         log.exception("Рейс UUEE: траектория CIFP не собралась")
         return base
-    if len(trajectory.climb) < 2 or len(trajectory.approach) < 2:
+    climb = limit_local_route(trajectory.climb, end.lat, end.lon) if end is not None else trajectory.climb
+    cruise = limit_local_route(trajectory.cruise, end.lat, end.lon) if end is not None else trajectory.cruise
+    descent = limit_local_route(
+        trajectory.descent, base.arrival_runway.lat, base.arrival_runway.lon,
+    )
+    if len(climb) < 2:
+        climb = base.climb
+    if len(cruise) < 2:
+        cruise = base.cruise
+    if len(descent) < 2:
+        descent = base.descent
+    if len(climb) < 2 or len(trajectory.approach) < 2:
         log.info("Рейс UUEE: в CIFP нет полного пути 24C, остаётся круг")
         return base
     plan = replace(
         base,
-        climb=trajectory.climb,
-        cruise=trajectory.cruise or base.cruise,
-        descent=trajectory.descent or base.descent,
+        climb=climb,
+        cruise=cruise,
+        descent=descent,
         approach=trajectory.approach,
         missed=trajectory.missed,
         sid_name=trajectory.sid_name,

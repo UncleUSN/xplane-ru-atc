@@ -71,13 +71,8 @@ _SIMPLIFIED = {
     "HM": "HM упрощён: ожидание сведено к точке",
 }
 
-# Тип участка ARINC: какая это часть схемы.
-_SID_RUNWAY = frozenset("14FTR")
-_SID_COMMON = frozenset("25MN")
-_SID_ENROUTE = frozenset("36SVP")
-_STAR_ENROUTE = frozenset("147FR")
-_STAR_COMMON = frozenset("258MN")
-_STAR_RUNWAY = frozenset("369SP")
+# Часть схемы задаёт поле перехода (RWxx, ALL, имя), не цифра типа.
+# В CIFP X-Plane 12 тип 5 бывает и переходом ВПП, и общей частью.
 _APPROACH_RANK = {
     "I": 0, "J": 1, "H": 2, "R": 3, "P": 4, "L": 5, "X": 6, "B": 7,
     "U": 8, "D": 9, "S": 10, "V": 11, "T": 12, "Q": 13, "N": 14, "F": 15, "G": 16,
@@ -297,24 +292,20 @@ def true_course(leg: ProcedureLeg, mag_var_deg: float, fallback: Optional[float]
     return (leg.course_deg + mag_var_deg) % 360.0
 
 
-def _sid_role(route_type: str) -> str:
-    if route_type in _SID_RUNWAY:
-        return "runway"
-    if route_type in _SID_COMMON:
-        return "common"
-    if route_type in _SID_ENROUTE:
-        return "enroute"
-    return ""
+def _segment_role(transition: str) -> str:
+    """Часть схемы по полю перехода, не по цифре типа.
 
-
-def _star_role(route_type: str) -> str:
-    if route_type in _STAR_ENROUTE:
-        return "enroute"
-    if route_type in _STAR_COMMON:
-        return "common"
-    if route_type in _STAR_RUNWAY:
+    В CIFP X-Plane 12 и SID, и STAR часто имеют тип 5. Тип 5 при переходе
+    ``RWxx`` — это переход ВПП, при ``ALL`` — общая часть на все концы.
+    Одна запись попадает только в одну корзину, иначе путь рисуется дважды.
+    Именованный переход (не ВПП и не ALL) — переход в район полёта.
+    """
+    raw = (transition or "").strip().upper()
+    if _names_runway(raw):
         return "runway"
-    return ""
+    if raw in ("", "ALL"):
+        return "common"
+    return "enroute"
 
 
 def _transition_body(transition: str) -> str:
@@ -437,6 +428,14 @@ def _pick_by_bearing(
     return best
 
 
+def _split_parts(parts: Sequence[tuple[str, str, list[ProcedureLeg]]]) -> dict[str, list]:
+    """Каждая запись — в одной корзине. Поле перехода важнее цифры типа."""
+    buckets: dict[str, list] = {"runway": [], "common": [], "enroute": []}
+    for route_type, transition, rows in parts:
+        buckets[_segment_role(transition)].append((route_type, transition, rows))
+    return buckets
+
+
 def select_sid(
     legs: Sequence[ProcedureLeg],
     runway: str,
@@ -446,32 +445,44 @@ def select_sid(
 ) -> Optional[tuple[str, list[tuple[str, list[ProcedureLeg]]]]]:
     """SID этой ВПП: переход ВПП, общая часть, переход в район полёта.
 
-    Из нескольких схем берётся та, чей конец ближе к направлению рейса.
-    При равном угле раньше идёт RNAV, затем имя по алфавиту.
+    Тип 5 с ``RWxx`` — переход ВПП, как в CIFP X-Plane 12. ``ALL`` — общая
+    часть и не повторяет переход ВПП. Нет перехода в район — схему выбирает
+    пеленг с аэродрома на последнюю точку, а не алфавит.
     """
     runway = norm_runway(runway)
     best = None
     best_key = None
     for ident, parts in _groups(legs, "sid").items():
+        buckets = _split_parts(parts)
         runway_parts = []
-        for route_type, transition, rows in parts:
-            if _sid_role(route_type) != "runway":
-                continue
+        for route_type, transition, rows in buckets["runway"]:
             rank = _transition_rank(transition, runway)
             if rank is None:
                 continue
             runway_parts.append((rank, route_type, transition, rows))
-        if not runway_parts:
-            continue
-        runway_parts.sort(key=lambda item: (item[0], item[1], item[2]))
-        chosen_runway = runway_parts[0]
-        common = [item for item in parts if _sid_role(item[0]) == "common"]
-        enroutes = [item for item in parts if _sid_role(item[0]) == "enroute"]
+        common = list(buckets["common"])
+        enroutes = list(buckets["enroute"])
         common_part = _pick_by_bearing(common, fixes, origin, None, at_start=False)
         enroute = _pick_by_bearing(enroutes, fixes, origin, direction_deg, at_start=False)
+        if not runway_parts:
+            # Нет своего конца: общая часть (ALL) одна на все ВПП, без второго прохода.
+            if common_part is None:
+                continue
+            chosen_runway = (2, common_part[0], common_part[1], common_part[2])
+            common_part = None
+        else:
+            runway_parts.sort(key=lambda item: (item[0], item[1], item[2]))
+            chosen_runway = runway_parts[0]
         error = 0.0
-        if direction_deg is not None and origin is not None and enroute is not None:
-            point = _last_fixed(enroute[2], fixes)
+        if direction_deg is not None and origin is not None:
+            if enroute is not None:
+                point = _last_fixed(enroute[2], fixes)
+            else:
+                point = _last_fixed(chosen_runway[3], fixes)
+                if common_part is not None:
+                    later = _last_fixed(common_part[2], fixes)
+                    if later is not None:
+                        point = later
             error = 180.0 if point is None else angle_diff(
                 bearing_deg(origin[0], origin[1], point[0], point[1]), direction_deg)
         rnav = 0 if chosen_runway[1] in "456" else 1
@@ -495,33 +506,45 @@ def select_star(
     inbound_deg: Optional[float] = None,
     origin: Optional[tuple[float, float]] = None,
 ) -> Optional[tuple[str, list[tuple[str, list[ProcedureLeg]]]]]:
-    """STAR: переход со стороны рейса, общая часть, переход к ВПП."""
+    """STAR: переход со стороны рейса, общая часть, переход к ВПП.
+
+    Тип 5 с ``RWxx`` или ``RWxxB`` — переход ВПП. ``ALL`` — общая часть
+    на каждый конец и в путь попадает один раз.
+    """
     runway = norm_runway(runway)
     best = None
     best_key = None
     for ident, parts in _groups(legs, "star").items():
+        buckets = _split_parts(parts)
         runway_parts = []
-        for route_type, transition, rows in parts:
-            if _star_role(route_type) != "runway":
-                continue
+        for route_type, transition, rows in buckets["runway"]:
             rank = _transition_rank(transition, runway)
             if rank is None:
                 continue
             runway_parts.append((rank, route_type, rows))
-        if not runway_parts:
-            continue
-        runway_parts.sort(key=lambda item: item[0])
-        enroutes = [item for item in parts if _star_role(item[0]) == "enroute"]
-        common = [item for item in parts if _star_role(item[0]) == "common"]
+        enroutes = list(buckets["enroute"])
+        common = list(buckets["common"])
         enroute = _pick_by_bearing(enroutes, fixes, origin, inbound_deg, at_start=True)
         common_part = _pick_by_bearing(common, fixes, origin, None, at_start=True)
+        if not runway_parts:
+            if common_part is None:
+                continue
+            runway_rows = common_part[2]
+            runway_type = common_part[0]
+            common_part = None
+            runway_rank = 2
+        else:
+            runway_parts.sort(key=lambda item: item[0])
+            runway_rank = runway_parts[0][0]
+            runway_type = runway_parts[0][1]
+            runway_rows = runway_parts[0][2]
         error = 0.0
         if inbound_deg is not None and origin is not None and enroute is not None:
             point = _first_fixed(enroute[2], fixes)
             error = 180.0 if point is None else angle_diff(
                 bearing_deg(origin[0], origin[1], point[0], point[1]), inbound_deg)
-        rnav = 0 if runway_parts[0][1] in "456" else 1
-        key = (error, runway_parts[0][0], rnav, ident)
+        rnav = 0 if runway_type in "456" else 1
+        key = (error, runway_rank, rnav, ident)
         if best_key is None or key < best_key:
             best_key = key
             ordered = []
@@ -529,7 +552,7 @@ def select_star(
                 ordered.append(("enroute", enroute[2]))
             if common_part is not None:
                 ordered.append(("common", common_part[2]))
-            ordered.append(("runway", runway_parts[0][2]))
+            ordered.append(("runway", runway_rows))
             best = (ident, ordered)
     return best
 
@@ -733,6 +756,9 @@ class _Builder:
         if course is None:
             self._straight(leg, segment, simplified)
             return
+        if segment == "missed" and self._have_start():
+            self._missed_cf(leg, place, course, segment, simplified)
+            return
         if self._have_start():
             back = (course + 180.0) % 360.0
             dist = haversine_km(place[0], place[1], self.cursor.lat, self.cursor.lon)
@@ -744,6 +770,28 @@ class _Builder:
             if meters(lead[0], lead[1], self.cursor.lat, self.cursor.lon) > 40.0:
                 self._emit(lead[0], lead[1], leg, segment, name="", simplified=simplified, role="intercept", course=course)
         self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
+
+    def _missed_cf(self, leg, place, course, segment, simplified) -> None:
+        """Уход начинается на пороге и идёт вперёд по курсу ВПП.
+
+        Точка CF у порога или сзади не тянет борт назад и вбок: короткий
+        набор по курсу полосы, затем выход на курс CF вперёд.
+        """
+        start = (self.cursor.lat, self.cursor.lon)
+        heading = self.cursor.course if self.cursor.course is not None else course
+        dist_m = meters(start[0], start[1], place[0], place[1])
+        to_fix = bearing_deg(start[0], start[1], place[0], place[1])
+        ahead = dist_m > 1200.0 and angle_diff(to_fix, heading) < 50.0
+        if ahead:
+            self._emit(place[0], place[1], leg, segment, name=leg.fix, simplified=simplified, course=course)
+            return
+        climb = destination(start[0], start[1], heading, 2.0 * NM_KM)
+        self._emit(climb[0], climb[1], leg, segment, name="", simplified=simplified, role="climb", course=heading)
+        join = destination(climb[0], climb[1], course, 3.0 * NM_KM)
+        if _along_m(start, heading, join) < _along_m(start, heading, climb) - 50.0:
+            join = destination(climb[0], climb[1], heading, 3.0 * NM_KM)
+            course = heading
+        self._emit(join[0], join[1], leg, segment, name=leg.fix or "CF", simplified=simplified, course=course)
 
     def _leg_ca(self, leg, _nxt, segment, simplified) -> None:
         self._until_altitude(leg, segment, simplified)
@@ -1024,6 +1072,15 @@ class _Builder:
             self.note(f"{leg.path_term}: нет точки ожидания")
             return
         self._emit(place[0], place[1], leg, segment, name=leg.fix or leg.path_term, simplified=True)
+
+
+def _along_m(origin: tuple[float, float], heading: float, point: tuple[float, float]) -> float:
+    """Метры вперёд по курсу. Сзади — отрицательное число."""
+    dist = haversine_km(origin[0], origin[1], point[0], point[1]) * 1000.0
+    if dist < 1.0:
+        return 0.0
+    seen = bearing_deg(origin[0], origin[1], point[0], point[1])
+    return dist * math.cos(math.radians((seen - heading + 540.0) % 360.0 - 180.0))
 
 
 def _center_from_radius(start, end, radius_m: float, turn: str) -> Optional[tuple[float, float]]:
@@ -1638,11 +1695,14 @@ def gradient_from_performance(perf) -> Callable[[float], float]:
 def variation_from_runways(records: Sequence[CifpRunway]) -> Optional[float]:
     """Восточное склонение: истинный курс пары порогов минус магнитный из ``RWY:``.
 
-    Плюс — восток. Нет пары или курс уже истинный — ``None``.
+    Плюс — восток. Курс ``0000`` и пустой курс в живом CIFP ничего не значат
+    и не становятся склонением. Нет пары или курс уже истинный — ``None``.
     """
     located = {
         rec.ident: rec for rec in records
-        if rec.lat is not None and rec.lon is not None and rec.bearing_deg is not None and not rec.bearing_true
+        if rec.lat is not None and rec.lon is not None
+        and rec.bearing_deg is not None and abs(rec.bearing_deg) >= 0.5
+        and not rec.bearing_true
     }
     samples: list[float] = []
     for ident, rec in located.items():
@@ -1656,6 +1716,98 @@ def variation_from_runways(records: Sequence[CifpRunway]) -> Optional[float]:
     if not samples:
         return None
     return sum(samples) / len(samples)
+
+
+def _nav_variation(code: int, raw: float) -> Optional[float]:
+    """Склонение из колонки ``earth_nav.dat``. Восток — плюс.
+
+    У VOR (код 3) это градусы. У ILS магнитный курс локатора умножен на 360
+    и прибавлен к истинному: из пары достаётся склонение. Ноль и ``0000``
+    порога сюда не подставляются.
+    """
+    if code == 3:
+        if 0.5 <= abs(raw) <= 40.0:
+            return raw
+        return None
+    if code not in (4, 5) or raw < 360.0:
+        return None
+    true = raw % 360.0
+    magnetic = (raw - true) / 360.0
+    var = (true - magnetic + 180.0) % 360.0 - 180.0
+    if 0.5 <= abs(var) <= 40.0:
+        return var
+    return None
+
+
+def variation_from_nav(paths: Sequence[Path], lat: Optional[float], lon: Optional[float]) -> Optional[float]:
+    """Склонение ближайшего VOR или ILS. Дальше 120 км маяк не берём."""
+    if lat is None or lon is None:
+        return None
+    best: Optional[float] = None
+    best_km = 120.0
+    for path in paths:
+        if path is None or not Path(path).is_file():
+            continue
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) < 7 or not parts[0].isdigit():
+                    continue
+                try:
+                    code = int(parts[0])
+                except ValueError:
+                    continue
+                if code not in (3, 4, 5):
+                    continue
+                try:
+                    nlat, nlon, raw = float(parts[1]), float(parts[2]), float(parts[6])
+                except ValueError:
+                    continue
+                var = _nav_variation(code, raw)
+                if var is None:
+                    continue
+                dist = haversine_km(lat, lon, nlat, nlon)
+                if dist < best_km:
+                    best_km = dist
+                    best = var
+    return best
+
+
+def regional_variation(lat: Optional[float], lon: Optional[float], icao: str = "") -> float:
+    """Запас, когда в ``RWY:`` курс 0000 и рядом нет маяка.
+
+    Москва и Санкт-Петербург — около +11° на восток. Иначе грубая оценка
+    по долготе, не ноль: ноль здесь значил бы «склонения нет», а не запад.
+    """
+    prefix = (icao or "").strip().upper()[:2]
+    if prefix in ("UU", "UL", "UW", "UM"):
+        return 11.0
+    if lat is not None and lon is not None and 54.0 <= lat <= 62.0 and 27.0 <= lon <= 42.0:
+        return 11.0
+    if lat is None or lon is None:
+        return 11.0
+    estimate = (lon - 5.0) * 0.25
+    if abs(estimate) < 0.5:
+        estimate = 0.5 if lon >= 0.0 else -0.5
+    return max(-30.0, min(30.0, estimate))
+
+
+def resolve_variation(
+    records: Sequence[CifpRunway],
+    *,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    icao: str = "",
+    nav_paths: Sequence[Path] = (),
+) -> float:
+    """Склонение: пара порогов, затем маяк, затем район. Ноль из ``RWY:0000`` не возвращается."""
+    runway = variation_from_runways(records)
+    if runway is not None and abs(runway) >= 0.5:
+        return runway
+    radio = variation_from_nav(nav_paths, lat, lon)
+    if radio is not None and abs(radio) >= 0.5:
+        return radio
+    return regional_variation(lat, lon, icao)
 
 
 def runway_ends_from_records(

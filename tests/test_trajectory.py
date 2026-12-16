@@ -7,8 +7,10 @@ import pytest
 from ru_atc.airspace import bearing_deg, destination
 from ru_atc.navdata.export_geojson import main as export_main
 from ru_atc.navdata.parse_cifp import (
+    CifpRunway,
     format_cifp_line,
     parse_cifp_line,
+    parse_cifp_records,
     parse_cifp_text,
     parse_rwy_line,
 )
@@ -24,9 +26,13 @@ from ru_atc.navdata.trajectory import (
     load_airport,
     norm_runway,
     runway_ends_from_records,
+    _along_m,
+    resolve_variation,
     select_approach,
     select_sid,
+    select_star,
     speed_limits,
+    variation_from_nav,
     variation_from_runways,
 )
 from ru_atc.navdata.sources import collect_sources
@@ -34,6 +40,7 @@ from ru_atc.traffic.pilot import Chase
 from ru_atc.traffic.route import RoutePoint
 from ru_atc.navdata.parse_cifp import ProcedureLeg
 from ru_atc.traffic.kinematics import GLIDESLOPE_DEG, approach_altitude_ft
+from ru_atc.traffic.pattern import limit_local_route
 from ru_atc.traffic.route import meters
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -701,3 +708,128 @@ def test_single_dat_and_both_cifp_folders(tmp_path):
         "--airport", "UUEE", "--runway", "24C", "--kind", "sid",
         "--xplane", str(root), "--fixes", str(fixes), "--out", str(via_root),
     ]) == 0
+
+
+def test_type5_star_with_runway_or_all_is_selected_once():
+    """Живой STAR: тип 5, переход RW24C или ALL. Раньше тип 5 не был переходом ВПП."""
+    text = (
+        "STAR:010,5,BEMA2E,ALL,ENTRY,UU,,,,,,TF;\n"
+        "STAR:020,5,BEMA2E,RW24C,FAF24,UU,,,,,,TF;\n"
+        "STAR:010,5,OTHR2A,RW06L,OTHER,UU,,,,,,TF;\n"
+    )
+    legs, _records = parse_cifp_records(text, "UUEE")
+    book = _book(ENTRY=(56.2, 37.4), FAF24=(55.99, 37.50), OTHER=(55.9, 37.2))
+    chosen = select_star(legs, "24C", book, None, (55.97, 37.41))
+    assert chosen is not None and chosen[0] == "BEMA2E"
+    roles = [role for role, _rows in chosen[1]]
+    fixes = [leg.fix for _role, rows in chosen[1] for leg in rows]
+    assert roles == ["common", "runway"]
+    assert fixes == ["ENTRY", "FAF24"]
+    assert fixes.count("FAF24") == 1
+    only_all, _ = parse_cifp_records("STAR:010,5,ALL1A,ALL,ENTRY,UU,,,,,,TF;\n", "UUEE")
+    picked = select_star(only_all, "06C", book, None, (55.97, 37.41))
+    assert picked is not None and picked[0] == "ALL1A"
+    assert [leg.fix for _role, rows in picked[1] for leg in rows] == ["ENTRY"]
+
+
+def test_type5_sid_runway_transition_is_not_built_twice():
+    """UUWW: ``SID:010,5,RILP3A,RW01``. Тип 5 — переход ВПП и не общая часть."""
+    text = (
+        "SID:010,5,RILP3A,RW01,RW01,UU,,,,,,IF;\n"
+        "SID:020,5,RILP3A,RW01,LIKNI,UU,,,,,,TF;\n"
+        "SID:030,5,RILP3A,RW01,RILPO,UU,,,,,,TF;\n"
+    )
+    legs, _records = parse_cifp_records(text, "UUWW")
+    book = _book(
+        RW01=(55.5866, 37.2576),
+        LIKNI=(55.70, 37.30),
+        RILPO=(55.85, 37.40),
+    )
+    chosen = select_sid(legs, "01", book, 20, (55.5866, 37.2576))
+    assert chosen is not None and chosen[0] == "RILP3A"
+    assert [role for role, _rows in chosen[1]] == ["runway"]
+    names = [leg.fix for _role, rows in chosen[1] for leg in rows]
+    assert names.count("LIKNI") == 1 and names.count("RILPO") == 1
+    end = RunwayEnd("UUWW", "01", 55.5866, 37.2576, 20.0, 685.0)
+    path = export_procedure(
+        airport="UUWW", kind="sid", runway="01", legs=legs, fixes=book,
+        runways={("UUWW", "01"): end}, direction_deg=20,
+    )
+    drawn = [point.name for point in path.points if point.name]
+    assert drawn.count("LIKNI") == 1 and drawn.count("RILPO") == 1
+
+
+def test_sid_without_enroute_follows_the_direction_not_the_alphabet():
+    """UUEE 24C и UUDD 14C: нет перехода в район, раньше всегда побеждало первое имя."""
+    text = (
+        "SID:010,5,AMGA3H,RW14C,SOUTH,UU,,,,,,TF;\n"
+        "SID:010,5,ZULU1A,RW14C,NORTH,UU,,,,,,TF;\n"
+    )
+    legs, _records = parse_cifp_records(text, "UUDD")
+    origin = (55.41, 37.91)
+    book = _book(SOUTH=(55.00, 37.91), NORTH=(55.90, 37.91))
+    north = select_sid(legs, "14C", book, 0, origin)
+    south = select_sid(legs, "14C", book, 180, origin)
+    assert north is not None and north[0] == "ZULU1A"
+    assert south is not None and south[0] == "AMGA3H"
+
+
+def test_zero_runway_bearing_is_not_variation_and_vor_or_region_is():
+    """``RWY`` с курсом 0000 не даёт −34°. Берём VOR, иначе +11 для Москвы."""
+    zero = CifpRunway("14", 55.4246, 37.9118, 0.0, False, 50.0)
+    other = CifpRunway("32", 55.3964, 37.9458, 0.0, False, 50.0)
+    assert variation_from_runways((zero, other)) is None
+    nav = Path(__file__).parent / "_uudd_vor.dat"
+    try:
+        nav.write_text(
+            "3  55.41000000  37.90000000  600  11370  130  11.000  SVO ENRT UU SHEREMETYEVO\n",
+            encoding="utf-8",
+        )
+        assert variation_from_nav([nav], 55.41, 37.90) == pytest.approx(11.0)
+        assert resolve_variation(
+            (zero, other), lat=55.41, lon=37.90, icao="UUDD", nav_paths=[nav],
+        ) == pytest.approx(11.0)
+    finally:
+        nav.unlink(missing_ok=True)
+    assert resolve_variation((zero, other), lat=55.97, lon=37.41, icao="UUEE") == pytest.approx(11.0)
+    assert resolve_variation((), lat=59.80, lon=30.26, icao="ULLI") == pytest.approx(11.0)
+    # Курс локатора: магнитный 255 × 360 + истинный 266 → склонение +11.
+    ils = Path(__file__).parent / "_uuee_ils.dat"
+    try:
+        ils.write_text(
+            "4  55.97000000  37.41000000  620  11030  25  92066.000 ISVO UUEE UU 24C ILS\n",
+            encoding="utf-8",
+        )
+        assert variation_from_nav([ils], 55.97, 37.41) == pytest.approx(11.0, abs=0.05)
+    finally:
+        ils.unlink(missing_ok=True)
+
+
+def test_missed_cf_near_the_threshold_does_not_go_backwards():
+    """WNK в 284 м сбоку от порога 01 не ставит точку ухода позади ВПП."""
+    heading = 10.0
+    thr = (55.60, 37.26)
+    fix = destination(thr[0], thr[1], heading + 90.0, 0.284)
+    book = _book(WNK=fix)
+    points, _notes = build_tagged(
+        [(_leg(fix="WNK", path_term="CF", course_deg=40, course_true=True), "missed")],
+        book, elevation_ft=685, origin=thr, course_deg=heading,
+    )
+    assert points
+    for point in points:
+        assert _along_m(thr, heading, (point.lat, point.lon)) >= -50.0
+    assert _along_m(thr, heading, (points[0].lat, points[0].lon)) > 1000.0
+    track = bearing_deg(thr[0], thr[1], points[0].lat, points[0].lon)
+    assert angle_diff_ok(track, heading)
+
+
+def angle_diff_ok(left: float, right: float) -> bool:
+    return abs((left - right + 180) % 360 - 180) < 25.0
+
+
+def test_pattern_cuts_a_sid_that_leaves_the_field():
+    near = RoutePoint(55.972, 37.415, "near", 2500)
+    far_lat, far_lon = destination(55.972, 37.415, 180, 168)
+    far = RoutePoint(far_lat, far_lon, "EMGAS", 27000)
+    kept = limit_local_route((near, far), 55.972, 37.415)
+    assert [point.name for point in kept] == ["near"]

@@ -18,8 +18,9 @@
 
     python -m ru_atc.navdata.export_geojson --airport UUEE --runway 24C --kind sid --cifp "D:\\X-Plane 12\\Custom Data\\CIFP\\UUEE.dat" --out uuee_24c_sid.geojson
 
-Без ``--mag-var`` склонение берётся из пары порогов ``RWY:`` (истинный курс
-минус магнитный, восток — плюс). Для Москвы это около +11. Файл открывается
+Без ``--mag-var`` склонение берётся из пары порогов ``RWY:``, если магнитный
+курс не ``0000``. Иначе — из ближайшего VOR или ILS в ``earth_nav.dat``.
+Иначе для Москвы и Санкт-Петербурга около +11 на восток. Файл открывается
 на https://geojson.io. Линия ``path`` — схема, ``flare`` — выравнивание,
 ``rollout`` — точка за порогом, линия ``missed`` — уход.
 """
@@ -36,7 +37,7 @@ from .trajectory import (
     export_procedure,
     load_airport,
     load_xplane_airport,
-    variation_from_runways,
+    resolve_variation,
     write_geojson,
 )
 
@@ -56,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--xplane", help="корень X-Plane 12 или папка с CIFP")
     parser.add_argument(
         "--mag-var", type=float, default=None,
-        help="склонение, градусы на восток; без флага — из пары порогов RWY:",
+        help="склонение, градусы на восток; без флага — пороги, маяк или +11 для Москвы",
     )
     args = parser.parse_args(argv)
     airport = args.airport.upper()
@@ -64,8 +65,6 @@ def main(argv: list[str] | None = None) -> int:
         mag = args.mag_var
         if mag is None:
             mag = _variation(args, airport)
-        if mag is None:
-            mag = 0.0
         legs, fixes, runways = _load(args, airport, mag)
         path = export_procedure(
             airport=airport,
@@ -114,12 +113,26 @@ def _cifp_file(args, airport: str) -> Path | None:
     return bundled if bundled.is_file() else None
 
 
-def _variation(args, airport: str) -> float | None:
+def _variation(args, airport: str) -> float:
     path = _cifp_file(args, airport)
-    if path is None:
-        return None
-    _legs, records = parse_cifp_records(path.read_text(encoding="utf-8-sig", errors="replace"), airport)
-    return variation_from_runways(records)
+    records = []
+    lat = lon = None
+    if path is not None:
+        _legs, records = parse_cifp_records(path.read_text(encoding="utf-8-sig", errors="replace"), airport)
+        for rec in records:
+            if rec.lat is not None and rec.lon is not None:
+                lat, lon = rec.lat, rec.lon
+                break
+    nav_paths: list[Path] = []
+    if args.nav:
+        nav_paths.append(Path(args.nav))
+    if args.xplane:
+        root = Path(args.xplane)
+        if (root / "Resources").is_dir() or (root / "Custom Data").is_dir() or (root / "X-Plane.exe").is_file():
+            nav_paths.extend(
+                item.path for item in collect_sources(root).files if item.role in ("earth_nav", "user_nav")
+            )
+    return resolve_variation(records, lat=lat, lon=lon, icao=airport, nav_paths=nav_paths)
 
 
 def _load(args, airport: str, mag_var: float):
