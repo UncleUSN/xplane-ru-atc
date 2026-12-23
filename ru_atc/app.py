@@ -18,6 +18,7 @@ from .config import load_config, prepare_runtime_caches, resolve_path
 from .controller import Controller
 from .events import Hint, PilotMessage, Transmission
 from .phases import PHASE_RU
+from .radio_bus import ROLE_AI, RadioBus, RadioTransmission
 
 log = logging.getLogger("ru_atc")
 
@@ -66,6 +67,7 @@ class App:
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
+        self.radio = RadioBus(on_air=self._on_radio_air)
         self.ui_q: "queue.Queue" = queue.Queue()
         self.lock = threading.Lock()
         self.voice_on = cfg["voice"].get("enabled", True) and not no_voice
@@ -147,6 +149,7 @@ class App:
         self.ui_q.put(("info", "Голос готов"))
 
     def _ptt_down(self):
+        self.radio.set_ptt(True)
         self.ui_q.put(("ptt", True))
         log.info("Тангента нажата")
         if self.recorder is None:
@@ -159,6 +162,7 @@ class App:
             self.ui_q.put(("hint_text", f"Микрофон недоступен: {e}"))
 
     def _ptt_up(self):
+        self.radio.set_ptt(False)
         self.ui_q.put(("ptt", False))
         if self.recorder is None:
             return
@@ -243,12 +247,27 @@ class App:
                 log.info("HINT: %s", e.text)
                 self.ui_q.put(("hint", e))
 
+    def _on_radio_air(self, tx: RadioTransmission) -> None:
+        """Слышимая передача AI — в журнал эфира. Цикл игрок–диспетчер сюда не заходит."""
+        if tx.role != ROLE_AI or not tx.heard:
+            return
+        log.info("AI [%s %.3f]: %s", tx.callsign, tx.mhz, tx.text)
+        self.ui_q.put(("ai", tx))
+
+    def _tick_radio(self, s) -> None:
+        """Обновить COM игрока и продвинуть очередь эфира. Ответы диспетчера игроку не задерживает."""
+        self.radio.set_player_from_sim(s)
+        if self.ptt is not None:
+            self.radio.set_ptt(bool(self.ptt.down))
+        self.radio.tick()
+
     def loop(self, stop: threading.Event):
         while not stop.is_set():
             with self.lock:
                 s = self.source.snapshot()
                 evs = self.ctl.update(s)
             self._dispatch(evs)
+            self._tick_radio(s)
             self._apply_tune()
             if self.pilot_bot is not None and not (self.speaker and self.speaker.busy):
                 for txt in self.pilot_bot.step(s):
@@ -595,6 +614,8 @@ def run_console(app: App):
                 print(f"\n>>> [{payload.unit.callsign} {payload.unit.freq:.3f}] {payload.display}")
             elif kind == "pilot":
                 print(f"<<< ПИЛОТ: {payload.text}   [{payload.intent}]")
+            elif kind == "ai":
+                print(f">>> [{payload.callsign} {payload.mhz:.3f}] {payload.text}")
             elif kind == "hint":
                 print(f"  * {payload.text}")
             elif kind == "nav_progress":

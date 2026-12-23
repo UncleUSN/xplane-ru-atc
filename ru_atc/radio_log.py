@@ -24,7 +24,12 @@ class RadioHistory:
     def add(self, role: str, speaker: str, text: str) -> None:
         speaker = " ".join(str(speaker or "").split())
         if not speaker:
-            speaker = "ПИЛОТ" if role == "pilot" else "ДИСП"
+            if role == "pilot":
+                speaker = "ПИЛОТ"
+            elif role == "ai":
+                speaker = "БОРТ"
+            else:
+                speaker = "ДИСП"
         text = " ".join(str(text or "").split())
         self._items.append(RadioEntry(role, speaker, text))
         extra = len(self._items) - self.limit
@@ -36,6 +41,9 @@ class RadioHistory:
 
     def add_pilot(self, text: str) -> None:
         self.add("pilot", "ПИЛОТ", text)
+
+    def add_ai(self, callsign: str, text: str) -> None:
+        self.add("ai", callsign, text)
 
     def _clip(self, line: str) -> str:
         if self.max_len <= 0 or len(line) <= self.max_len:
@@ -50,6 +58,8 @@ class RadioHistory:
         for e in self._items:
             if e.role == "pilot":
                 prefix = "◀ ПИЛОТ: "
+            elif e.role == "ai":
+                prefix = f"▶ {e.speaker}: "
             else:
                 prefix = f"▶ {e.speaker}: "
             out.append((e.role, self._clip(prefix + e.text)))
