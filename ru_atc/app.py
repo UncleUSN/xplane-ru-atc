@@ -258,7 +258,7 @@ class App:
             if pattern is not None:
                 from .traffic.kinematics import Wind
                 pattern.set_wind(Wind.from_sim(s))
-            pattern.set_player(s)
+                pattern.set_player(s)
             self._note_csl()
             self._note_tcas()
             self._note_version()

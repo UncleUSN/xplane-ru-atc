@@ -22,6 +22,7 @@ from .separation import (
     Separation,
     SeparationConfig,
     TrafficContact,
+    _player_present,
     player_from_sim,
     separation_from_traffic,
 )
@@ -79,6 +80,8 @@ class TrafficManager:
     def set_player_contact(self, contact: TrafficContact | None) -> None:
         """Готовый снимок игрока для headless-теста."""
         with self._lock:
+            if contact is not None and not _player_present(contact):
+                contact = None
             self._player = contact
 
     def set_taxi_network(self, taxi_network) -> None:

@@ -104,6 +104,13 @@ def test_final_separation_defaults_and_rejects_invalid_values(tmp_path):
     assert normalize_final_separation_km(0) == DEFAULT_FINAL_SEPARATION_KM
     assert normalize_final_separation_km(-3) == DEFAULT_FINAL_SEPARATION_KM
     assert normalize_final_separation_km(40) == DEFAULT_FINAL_SEPARATION_KM
+    assert normalize_final_separation_km(0.5) == pytest.approx(0.5)
+    assert normalize_final_separation_km(30) == pytest.approx(30.0)
+    assert normalize_final_separation_km(0.49) == DEFAULT_FINAL_SEPARATION_KM
+    assert normalize_final_separation_km(30.01) == DEFAULT_FINAL_SEPARATION_KM
+    assert normalize_final_separation_km(float("nan")) == DEFAULT_FINAL_SEPARATION_KM
+    assert normalize_final_separation_km(float("inf")) == DEFAULT_FINAL_SEPARATION_KM
+    assert normalize_final_separation_km(True) == DEFAULT_FINAL_SEPARATION_KM
     assert normalize_final_separation_km(7.5) == pytest.approx(7.5)
     cfg = load_config("/nonexistent/config.yaml")
     assert cfg["traffic"]["final_separation_km"] == pytest.approx(5.0)
@@ -114,6 +121,10 @@ def test_final_separation_defaults_and_rejects_invalid_values(tmp_path):
     assert load_config(str(path))["traffic"]["final_separation_km"] == pytest.approx(8.0)
     path.write_text("traffic:\n  final_separation_km: 0\n", encoding="utf-8")
     assert load_config(str(path))["traffic"]["final_separation_km"] == pytest.approx(5.0)
+    path.write_text("traffic:\n  final_separation_km: 0.5\n", encoding="utf-8")
+    assert load_config(str(path))["traffic"]["final_separation_km"] == pytest.approx(0.5)
+    path.write_text("traffic:\n  final_separation_km: 30\n", encoding="utf-8")
+    assert load_config(str(path))["traffic"]["final_separation_km"] == pytest.approx(30.0)
     wiki = (ROOT / "docs" / "wiki" / "Настройка.md").read_text(encoding="utf-8")
     assert "final_separation_km" in wiki
 
@@ -255,6 +266,15 @@ def test_intersection_priority_and_head_on_deadlock_clears():
     moved_a = meters(start_a[0], start_a[1], a.state.lat, a.state.lon)
     moved_b = meters(start_b[0], start_b[1], b.state.lat, b.state.lon)
     assert moved_a > 15 or moved_b > 15
+    assert min_head >= 35.0
+    # После ухода одного встречного второй снова едет.
+    head.remove("left" if a.separation_hold else "right")
+    remain = b if a.plan.ident not in {pilot.plan.ident for pilot in head.pilots()} else a
+    frozen = (remain.state.lat, remain.state.lon)
+    for _ in range(25):
+        head.tick(1.0)
+    assert remain.separation_hold is False
+    assert meters(frozen[0], frozen[1], remain.state.lat, remain.state.lon) > 20
 
 
 def test_ten_headless_aircraft_keep_separation_and_do_not_deadlock():
@@ -311,7 +331,7 @@ def test_ten_headless_aircraft_keep_separation_and_do_not_deadlock():
         if pilot.plan.ident not in reached and pilot.t - last_move[pilot.plan.ident] > 240
     ]
     assert not stalled, stalled
-    assert len(reached) >= 8
+    assert len(reached) == 10
 
 
 def test_go_around_when_runway_occupied_by_ai_and_by_player():
@@ -482,8 +502,23 @@ def test_player_on_taxi_and_from_sim_snapshot():
     )
     contact = player_from_sim(snap)
     assert contact is not None and contact.ident == "player" and contact.on_ground
+    from ru_atc.navdata.trajectory import regional_variation
+    assert contact.heading_deg == pytest.approx((heading + regional_variation(snap.lat, snap.lon)) % 360.0)
     snap.connected = False
     assert player_from_sim(snap) is None
+    snap.connected = True
+    snap.lat = float("nan")
+    assert player_from_sim(snap) is None
+    manager.set_player(None)
+    manager.tick(1.0)
+    manager.set_player(SimState(connected=False, lat=plan.stand.lat, lon=plan.stand.lon))
+    manager.tick(1.0)
+    manager.set_player_contact(TrafficContact(
+        ident="player", lat=float("nan"), lon=plan.stand.lon, heading_deg=heading,
+        gs_kt=0.0, on_ground=True, is_player=True,
+    ))
+    manager.tick(1.0)
+    assert pilot.phase is PilotPhase.TAXI_OUT
 
 
 def test_player_holding_on_runway_blocks_lineup():
@@ -527,3 +562,94 @@ def test_player_holding_on_runway_blocks_lineup():
             break
     assert entered is False
     assert pilot.phase is PilotPhase.TAXI_OUT
+
+
+def test_app_loop_survives_without_traffic_pattern():
+    import threading
+    import time
+    from ru_atc.app import App
+
+    cfg = load_config("/nonexistent/config.yaml")
+    app = App(cfg, demo=True, no_voice=True)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def run():
+        try:
+            app.loop(stop)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(1.2)
+    stop.set()
+    thread.join(timeout=2.0)
+    app.source.stop()
+    assert errors == []
+    assert app.pattern is None
+
+
+def test_taxi_phase_off_ground_does_not_crash_manager():
+    heading = 90.0
+    start = (56.4050, 38.2060)
+    plan = _straight_plan("airtaxi", "AFL901", start, heading, 400.0, mode_s=1400901)
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.TAXI_OUT, auto_clear=True)
+    pilot.kinematics.state.on_ground = False
+    manager = TrafficManager()
+    manager.add(pilot)
+    manager.tick(1.0)
+    assert pilot.separation_hold is False
+
+
+def test_through_node_is_not_an_intersection_when_graph_is_present():
+    from ru_atc.traffic.separation import Separation, _contact_from_pilot, NODE_OCCUPY_M
+
+    apt, router = _uuee_router()
+    sep = Separation(taxi_network=router.network)
+    pilot = _departure_pilot(apt, router, "1", "t00", "AFL400", 1400400)
+    me = _contact_from_pilot(pilot)
+    through = None
+    junction = None
+    for point in pilot.plan.taxi_out.points:
+        node_id = sep._nearest_node(point.lat, point.lon, NODE_OCCUPY_M)
+        if node_id is None:
+            continue
+        degree = sep._degree.get(node_id, 0)
+        if degree < 3 and through is None:
+            through = point
+        if degree >= 3 and junction is None:
+            junction = point
+        if through is not None and junction is not None:
+            break
+    assert through is not None and junction is not None
+    assert sep._junction_ahead(me, through) is None
+    ahead = sep._junction_ahead(me, junction)
+    assert ahead is not None
+    assert meters(ahead[0], ahead[1], junction.lat, junction.lon) < 5.0
+
+
+def test_ten_aircraft_starting_together_do_not_collide():
+    apt, router = _uuee_router()
+    runway = next(item for item in apt.runways if item.ident == "24C")
+    from ru_atc.traffic.separation import RunwayStrip
+    manager = TrafficManager(
+        taxi_network=router.network,
+        runways=(RunwayStrip(
+            "24C", runway.lat, runway.lon, runway.heading_true, runway.length_m,
+            runway.opposite_lat, runway.opposite_lon,
+        ),),
+    )
+    pilots = [
+        _departure_pilot(apt, router, stand, f"s{index:02d}", f"AFL{500 + index}", 1_400_500 + index)
+        for index, stand in enumerate(STANDS_10)
+    ]
+    for pilot in pilots:
+        manager.add(pilot)
+    min_gap = 1e9
+    for _ in range(180):
+        manager.tick(1.0)
+        gap = _min_ground_gap(pilots)
+        min_gap = min(min_gap, gap)
+        assert gap >= COLLISION_M
+    assert min_gap >= COLLISION_M
