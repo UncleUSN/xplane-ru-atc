@@ -44,6 +44,8 @@ CORE = [
     DatarefSpec("com2_stby_raw", "sim/cockpit2/radios/actuators/com2_standby_frequency_hz_833", optional=True),
     DatarefSpec("audio_com1", "sim/cockpit2/radios/actuators/audio_selection_com1", optional=True),
     DatarefSpec("audio_com2", "sim/cockpit2/radios/actuators/audio_selection_com2", optional=True),
+    # 6 = COM1, 7 = COM2: какой канал передаёт по тангенте.
+    DatarefSpec("audio_com_selection", "sim/cockpit2/radios/actuators/audio_com_selection", optional=True),
     DatarefSpec("beacon", "sim/cockpit2/switches/beacon_on"),
     DatarefSpec("strobe", "sim/cockpit2/switches/strobe_lights_on"),
     DatarefSpec("landing_lights", "sim/cockpit2/switches/landing_lights_on"),

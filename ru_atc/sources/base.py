@@ -51,6 +51,12 @@ def apply_raw(state: SimState, raw: Dict[str, float]) -> SimState:
         state.listen_com1 = bool(round(float(_reported_number(raw["audio_com1"]))))
     if "audio_com2" in raw:
         state.listen_com2 = bool(round(float(_reported_number(raw["audio_com2"]))))
+    if "audio_com_selection" in raw:
+        selected = int(round(float(_reported_number(raw["audio_com_selection"]))))
+        if selected == 7:
+            state.tx_com = 2
+        elif selected == 6:
+            state.tx_com = 1
     for k in ("beacon", "strobe", "landing_lights", "taxi_light", "nav_lights"):
         if k in raw:
             setattr(state, k, bool(round(float(raw[k]))))

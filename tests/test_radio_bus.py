@@ -11,6 +11,7 @@ from ru_atc.radio_bus import (
     ROLE_PLAYER,
     PlayerRadio,
     RadioBus,
+    RadioTransmission,
     in_vhf_range,
     normalize_freq_khz,
     player_hears,
@@ -316,6 +317,10 @@ def test_player_radio_from_sim_reads_com2_and_listen_flags():
     raw = apply_raw(SimState(), {"com2_raw": 121800, "audio_com1": 1, "audio_com2": 0})
     assert raw.com2_khz == 121800
     assert raw.listen_com1 is True and raw.listen_com2 is False
+    raw = apply_raw(SimState(), {"audio_com_selection": 7, "com2_raw": [121800]})
+    assert raw.tx_com == 2 and raw.com2_khz == 121800
+    raw = apply_raw(raw, {"audio_com_selection": 6})
+    assert raw.tx_com == 1
 
 
 def test_app_publishes_heard_ai_and_keeps_dispatcher_cycle(cfg):
@@ -337,3 +342,144 @@ def test_app_publishes_heard_ai_and_keeps_dispatcher_cycle(cfg):
     kind, payload = app.ui_q.get_nowait()
     assert kind == "atc" and "слушаю" in payload.display
     assert app.radio.pending() == []
+
+
+def test_833_mhz_and_raw_units_match_dispatcher_channels():
+    assert same_channel(128.595, 128.600)
+    assert same_channel("128,595", 128600)
+    assert same_channel(128595000, 128.600)
+    assert same_channel(12087, 120.875)
+    assert not same_channel(128.600, 128.605)
+    assert not same_channel(118.025, 118.030)
+    assert normalize_freq_khz(118.025) == 118025
+    assert normalize_freq_khz(118.030) == 118030
+
+
+def test_zero_coordinates_do_not_silence_nearby_traffic():
+    far_lat, far_lon = destination(UUEE[0], UUEE[1], 10, 200.0)
+    assert in_vhf_range(0.0, 0.0, 0.0, UUEE[0], UUEE[1], 0.0)
+    assert in_vhf_range(None, None, None, UUEE[0], UUEE[1], 0.0)
+    connected = PlayerRadio.from_sim(SimState(
+        connected=True, lat=0.0, lon=0.0, agl_ft=0.0, com1_khz=118700,
+    ))
+    assert connected.lat is None and connected.lon is None
+    tx = RadioTransmission(
+        freq_khz=118700, role=ROLE_AI, callsign="АФЛ", text="рядом",
+        lat=UUEE[0], lon=UUEE[1], alt_ft=0.0,
+    )
+    assert player_hears(tx, connected)
+    missing_alt = RadioTransmission(
+        freq_khz=118700, role=ROLE_AI, callsign="АФЛ", text="без высоты",
+        lat=UUEE[0], lon=UUEE[1], alt_ft=None,
+    )
+    assert player_hears(missing_alt, _player())
+    assert not in_vhf_range(UUEE[0], UUEE[1], None, far_lat, far_lon, None)
+
+
+def test_bus_near_km_limits_airport_ground_link():
+    lat2, lon2 = destination(UUEE[0], UUEE[1], 90, 8.0)
+    bus = RadioBus(near_km=40.0)
+    bus.set_player(_player())
+    close = bus.enqueue(
+        118700, ROLE_AI, "БЛИЖНИЙ", "на поле",
+        duration_s=1.0, lat=lat2, lon=lon2, alt_ft=0.0, now=0.0,
+    )
+    bus.tick(0.0)
+    assert close.heard is True
+    # Пол горизонта ~32 км: без расширенного near_km 40 км на земле уже не слышно.
+    far_lat, far_lon = destination(UUEE[0], UUEE[1], 90, 40.0)
+    assert not in_vhf_range(UUEE[0], UUEE[1], 0.0, far_lat, far_lon, 0.0)
+    assert in_vhf_range(UUEE[0], UUEE[1], 0.0, far_lat, far_lon, 0.0, near_km=40.0)
+    bus = RadioBus(near_km=40.0)
+    bus.set_player(_player())
+    widened = bus.enqueue(
+        118700, ROLE_AI, "ПОЛЕ", "свой район",
+        duration_s=1.0, lat=far_lat, lon=far_lon, alt_ft=0.0, now=0.0,
+    )
+    bus.tick(0.0)
+    assert widened.heard is True
+
+
+def test_ptt_follows_tx_selector_and_frequency_switch():
+    bus = _bus(_player(com1_khz=118700, com2_khz=121800, listen_com2=False, tx_com=2))
+    com1 = _near(bus, 118700, "COM1", "не канал передачи", duration=1.0, now=0.0)
+    com2 = _near(bus, 121800, "COM2", "канал передачи", duration=1.0, now=0.0)
+    bus.set_ptt(True)
+    started = bus.tick(0.0)
+    assert [tx.callsign for tx in started] == ["COM1"]
+    assert com2.start_t is None and com1.start_t == 0.0
+    # Смена COM1 при зажатой тангенте на COM2 старую частоту передачи не держит.
+    bus.set_player(_player(com1_khz=124000, com2_khz=121800, listen_com2=False, tx_com=2))
+    bus.tick(0.2)
+    assert com2.start_t is None
+    bus.set_player(_player(com1_khz=124000, com2_khz=125000, listen_com2=False, tx_com=2))
+    started = bus.tick(0.3)
+    assert [tx.callsign for tx in started] == ["COM2"]
+    assert com2.start_t == 0.3
+
+
+def test_stuck_ptt_holds_only_tx_channel_without_freezing_the_bus():
+    bus = _bus(_player(com1_khz=118700, com2_khz=121800, listen_com2=True))
+    held = _near(bus, 118700, "ЖДУ", "тангента", duration=1.0, now=0.0)
+    other = _near(bus, 121800, "COM2", "другой канал", duration=1.0, now=0.0)
+    bus.set_ptt(True)
+    started = bus.tick(0.0)
+    assert [tx.callsign for tx in started] == ["COM2"]
+    assert held.start_t is None and other.start_t == 0.0
+    assert bus.tick(3.0) == []
+    assert held.start_t is None
+    assert [tx.callsign for tx in bus.pending()] == ["ЖДУ"]
+    bus.set_ptt(False)
+    started = bus.tick(3.0)
+    assert started[0] is held
+
+
+def test_retune_frees_headset_for_the_new_channel():
+    history = RadioHistory(limit=5, max_len=80)
+    bus = _bus(_player(com1_khz=118700, com2_khz=121800, listen_com2=True), history=history)
+    old = _near(bus, 118700, "СТАРЫЙ", "ещё звучит", duration=3.0, now=0.0)
+    new = _near(bus, 121800, "НОВЫЙ", "уже на COM2", duration=1.0, now=0.0)
+    assert bus.tick(0.0)[0] is old
+    assert old.heard is True and new.start_t is None
+    bus.set_player(_player(com1_khz=121800, com2_khz=0, listen_com1=True))
+    started = bus.tick(0.5)
+    assert started[0] is new
+    assert new.heard is True
+    texts = " ".join(text for _, text in history.lines())
+    assert "СТАРЫЙ" in texts and "НОВЫЙ" in texts
+    bus.tick(0.6)
+    assert len(history.lines()) == 2
+
+
+def test_history_logs_ai_once_when_it_becomes_audible():
+    history = RadioHistory(limit=5, max_len=80)
+    bus = _bus(_player(com1_khz=118700, listen_com1=False), history=history)
+    tx = _near(bus, 118700, "АФЛ101", "сначала без звука", duration=2.0, now=0.0)
+    bus.tick(0.0)
+    assert tx.heard is False
+    assert history.lines() == []
+    bus.set_player(_player(com1_khz=118700, listen_com1=True))
+    assert bus.tick(0.4) == []
+    lines = history.lines()
+    assert len(lines) == 1
+    assert lines[0][1] == "▶ АФЛ101: сначала без звука"
+    bus.tick(0.5)
+    assert len(history.lines()) == 1
+
+
+def test_queue_drains_after_priority_without_hanging():
+    bus = _bus(_player(listen_com1=False))
+    for i in range(3):
+        _near(bus, 118700, f"AI{i}", "низкий", duration=0.5, now=0.0)
+    _near(bus, 118700, "ATC", "выше", role=ROLE_ATC, duration=0.5, now=0.0)
+    order = []
+    t = 0.0
+    for _ in range(6):
+        started = bus.tick(t)
+        if not started:
+            break
+        order.append(started[0].callsign)
+        t = started[0].end_t
+    assert order == ["ATC", "AI0", "AI1", "AI2"]
+    assert bus.pending() == []
+    assert bus.active() == []

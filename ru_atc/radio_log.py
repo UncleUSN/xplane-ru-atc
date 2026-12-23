@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -20,6 +21,7 @@ class RadioHistory:
         self.limit = max(1, int(limit))
         self.max_len = int(max_len)
         self._items: List[RadioEntry] = []
+        self._lock = threading.Lock()
 
     def add(self, role: str, speaker: str, text: str) -> None:
         speaker = " ".join(str(speaker or "").split())
@@ -31,10 +33,11 @@ class RadioHistory:
             else:
                 speaker = "ДИСП"
         text = " ".join(str(text or "").split())
-        self._items.append(RadioEntry(role, speaker, text))
-        extra = len(self._items) - self.limit
-        if extra > 0:
-            del self._items[:extra]
+        with self._lock:
+            self._items.append(RadioEntry(role, speaker, text))
+            extra = len(self._items) - self.limit
+            if extra > 0:
+                del self._items[:extra]
 
     def add_atc(self, callsign: str, text: str) -> None:
         self.add("atc", callsign, text)
@@ -55,7 +58,9 @@ class RadioHistory:
     def lines(self) -> List[Tuple[str, str]]:
         """(роль, строка) от старых к новым: последняя — самая свежая."""
         out: List[Tuple[str, str]] = []
-        for e in self._items:
+        with self._lock:
+            items = list(self._items)
+        for e in items:
             if e.role == "pilot":
                 prefix = "◀ ПИЛОТ: "
             elif e.role == "ai":

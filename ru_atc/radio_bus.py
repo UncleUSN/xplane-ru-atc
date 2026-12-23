@@ -97,10 +97,29 @@ def vhf_horizon_km(alt_a_ft: float, alt_b_ft: float) -> float:
     return nm * _NM_TO_KM
 
 
-def _horizon_height_ft(alt_ft: float) -> float:
+def _as_float(value) -> Optional[float]:
+    if value is None or value == "":
+        return None
     try:
-        height = float(alt_ft or 0.0)
+        number = float(value)
     except (TypeError, ValueError):
+        return None
+    if number != number:  # NaN
+        return None
+    return number
+
+
+def _missing_position(lat, lon) -> bool:
+    """Нет точки: пустые координаты или нули «данных ещё нет»."""
+    lat_f, lon_f = _as_float(lat), _as_float(lon)
+    if lat_f is None or lon_f is None:
+        return True
+    return lat_f == 0.0 and lon_f == 0.0
+
+
+def _horizon_height_ft(alt_ft: float) -> float:
+    height = _as_float(alt_ft)
+    if height is None:
         height = 0.0
     if height < _HORIZON_FLOOR_FT:
         return _HORIZON_FLOOR_FT
@@ -108,12 +127,10 @@ def _horizon_height_ft(alt_ft: float) -> float:
 
 
 def _near_ground(alt_ft: Optional[float]) -> bool:
-    if alt_ft is None:
+    height = _as_float(alt_ft)
+    if height is None:
         return False
-    try:
-        return float(alt_ft) <= NEAR_GROUND_FT
-    except (TypeError, ValueError):
-        return False
+    return height <= NEAR_GROUND_FT
 
 
 def in_vhf_range(
@@ -130,17 +147,24 @@ def in_vhf_range(
 
     На аэродроме, когда обе высоты почти нулевые, ближняя дистанция
     (по умолчанию 15 км, как своё поле у диспетчера) слышна всегда.
+    Нулевые координаты считаются отсутствующей точкой: иначе после связи
+    с lat=lon=0 ближний борт оказывался бы за горизонтом.
     """
-    if lat1 is None or lon1 is None or lat2 is None or lon2 is None:
+    if _missing_position(lat1, lon1) or _missing_position(lat2, lon2):
         return True
     try:
         dist = haversine_km(float(lat1), float(lon1), float(lat2), float(lon2))
     except (TypeError, ValueError):
         return True
-    if _near_ground(alt1_ft) and _near_ground(alt2_ft) and dist <= float(near_km):
+    if dist != dist:
         return True
-    h1 = 0.0 if alt1_ft is None else float(alt1_ft)
-    h2 = 0.0 if alt2_ft is None else float(alt2_ft)
+    near = _as_float(near_km)
+    if near is None:
+        near = FIELD_RADIUS_KM
+    if _near_ground(alt1_ft) and _near_ground(alt2_ft) and dist <= float(near):
+        return True
+    h1 = 0.0 if _as_float(alt1_ft) is None else float(alt1_ft)
+    h2 = 0.0 if _as_float(alt2_ft) is None else float(alt2_ft)
     return dist <= vhf_horizon_km(h1, h2)
 
 
@@ -162,6 +186,7 @@ class RadioTransmission:
     start_t: Optional[float] = None
     end_t: Optional[float] = None
     heard: bool = False
+    logged_heard: bool = False
 
     def __post_init__(self) -> None:
         self.freq_khz = normalize_freq_khz(self.freq_khz)
@@ -210,9 +235,10 @@ class PlayerRadio:
             alt = getattr(state, "alt_msl_ft", None)
         lat = getattr(state, "lat", None)
         lon = getattr(state, "lon", None)
-        # Нулевые координаты без связи — «позиции нет», дальность не режем.
-        if not getattr(state, "connected", False) and not lat and not lon:
+        # Нулевые координаты — «позиции нет», даже если связь уже есть.
+        if _missing_position(lat, lon):
             lat = lon = None
+        alt_ft = _as_float(alt)
         return cls(
             com1_khz=int(getattr(state, "com1_khz", 0) or 0),
             com2_khz=int(getattr(state, "com2_khz", 0) or 0),
@@ -221,7 +247,7 @@ class PlayerRadio:
             tx_com=int(getattr(state, "tx_com", 1) or 1),
             lat=None if lat is None else float(lat),
             lon=None if lon is None else float(lon),
-            alt_ft=None if alt is None else float(alt),
+            alt_ft=alt_ft,
         )
 
     def listened_channels(self) -> Tuple[int, ...]:
@@ -242,11 +268,13 @@ class PlayerRadio:
         return bool(channel) and channel in self.listened_channels()
 
 
-def player_hears(tx: RadioTransmission, player: PlayerRadio) -> bool:
+def player_hears(tx: RadioTransmission, player: PlayerRadio, *, near_km: float = FIELD_RADIUS_KM) -> bool:
     """Игрок слышит передачу: свой COM и радиовидимость."""
     if not player.tuned_to(tx.freq_khz):
         return False
-    return in_vhf_range(tx.lat, tx.lon, tx.alt_ft, player.lat, player.lon, player.alt_ft)
+    return in_vhf_range(
+        tx.lat, tx.lon, tx.alt_ft, player.lat, player.lon, player.alt_ft, near_km=near_km,
+    )
 
 
 @dataclass
@@ -335,8 +363,9 @@ class RadioBus:
         callbacks: List[RadioTransmission] = []
         with self._lock:
             self._finish_locked(t)
+            became_heard = self._refresh_heard_locked()
             started = self._start_ready_locked(t)
-            callbacks = list(started)
+            callbacks = list(became_heard) + list(started)
         for tx in callbacks:
             self._publish(tx)
         return started
@@ -369,7 +398,10 @@ class RadioBus:
 
     def hears(self, tx: RadioTransmission) -> bool:
         with self._lock:
-            return player_hears(tx, self._player)
+            return self._live_hears_locked(tx)
+
+    def _live_hears_locked(self, tx: RadioTransmission) -> bool:
+        return player_hears(tx, self._player, near_km=self.near_km)
 
     def _finish_locked(self, now: float) -> None:
         still: List[RadioTransmission] = []
@@ -379,11 +411,23 @@ class RadioBus:
             still.append(tx)
         self._active = still
 
+    def _refresh_heard_locked(self) -> List[RadioTransmission]:
+        """Если после смены COM передача стала слышна — отметить и отдать в журнал один раз."""
+        became: List[RadioTransmission] = []
+        for tx in self._active:
+            if tx.heard or not self._live_hears_locked(tx):
+                continue
+            tx.heard = True
+            became.append(tx)
+        return became
+
     def _busy_channels_locked(self) -> set:
         return {tx.freq_khz for tx in self._active if tx.freq_khz}
 
     def _player_audio_busy_locked(self) -> bool:
-        return any(tx.heard for tx in self._active)
+        # Гарнитура занята тем, что слышно сейчас, а не флагом на момент старта:
+        # после ухода с частоты старая передача больше не держит эфир игрока.
+        return any(self._live_hears_locked(tx) for tx in self._active)
 
     def _blocked_by_ptt_locked(self, tx: RadioTransmission) -> bool:
         if not self._ptt:
@@ -400,7 +444,7 @@ class RadioBus:
             self._pending.remove(nxt)
             nxt.start_t = now
             nxt.end_t = now + nxt.duration_s
-            nxt.heard = player_hears(nxt, self._player)
+            nxt.heard = self._live_hears_locked(nxt)
             self._active.append(nxt)
             self._journal.append(nxt)
             if nxt.role == ROLE_AI:
@@ -417,7 +461,7 @@ class RadioBus:
                 continue
             if self._blocked_by_ptt_locked(tx):
                 continue
-            heard = player_hears(tx, self._player)
+            heard = self._live_hears_locked(tx)
             if heard and audio_busy:
                 continue
             ready.append(tx)
@@ -428,8 +472,11 @@ class RadioBus:
 
     def _publish(self, tx: RadioTransmission) -> None:
         history = self.history
-        if history is not None and tx.role == ROLE_AI and tx.heard:
+        if history is not None and tx.role == ROLE_AI and tx.heard and not tx.logged_heard:
             history.add_ai(tx.callsign, tx.text)
+            tx.logged_heard = True
+        elif tx.heard:
+            tx.logged_heard = True
         callback = self.on_air
         if callback is not None:
             callback(tx)
