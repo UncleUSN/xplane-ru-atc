@@ -629,17 +629,54 @@ def test_through_node_is_not_an_intersection_when_graph_is_present():
     assert meters(ahead[0], ahead[1], junction.lat, junction.lon) < 5.0
 
 
-def test_ten_aircraft_starting_together_do_not_collide():
-    apt, router = _uuee_router()
+def _runway_manager(apt, router):
     runway = next(item for item in apt.runways if item.ident == "24C")
     from ru_atc.traffic.separation import RunwayStrip
-    manager = TrafficManager(
+    return TrafficManager(
         taxi_network=router.network,
         runways=(RunwayStrip(
             "24C", runway.lat, runway.lon, runway.heading_true, runway.length_m,
             runway.opposite_lat, runway.opposite_lon,
         ),),
     )
+
+
+def _runway_exits(router):
+    found = set()
+    for edge in router.network.edges:
+        if edge.kind != "runway":
+            continue
+        for node_id in (edge.start_id, edge.end_id):
+            for link in router.network.outgoing(node_id):
+                if link.kind != "runway":
+                    found.add(link.end_id)
+    return sorted(found)
+
+
+def _arrival_pilot(apt, router, stand_name: str, start_node: int, ident: str, callsign: str, mode_s: int) -> Pilot:
+    stand = apt.stands[[item.name for item in apt.stands].index(stand_name)]
+    route = router.to_stand(start_node, stand, arrival_runway="24C")
+    assert route is not None, (stand_name, start_node)
+    base = uuee_local_plan()
+    plan = replace(
+        base,
+        ident=ident,
+        callsign=callsign,
+        mode_s=mode_s,
+        arrival_stand=Stand(stand.lat, stand.lon, stand.heading, stand.name),
+        pushback=GroundRoute(()),
+    )
+    plan = with_taxi_routes(plan, arrival=route)
+    return Pilot(plan, _perf(plan), phase=PilotPhase.TAXI_IN, auto_clear=True)
+
+
+def _departure_reached(pilot: Pilot) -> bool:
+    return pilot.phase is not PilotPhase.TAXI_OUT or PilotEvent.HOLDING_SHORT in pilot.events
+
+
+def test_ten_simultaneous_departures_reach_hold_without_deadlock():
+    apt, router = _uuee_router()
+    manager = _runway_manager(apt, router)
     pilots = [
         _departure_pilot(apt, router, stand, f"s{index:02d}", f"AFL{500 + index}", 1_400_500 + index)
         for index, stand in enumerate(STANDS_10)
@@ -647,9 +684,92 @@ def test_ten_aircraft_starting_together_do_not_collide():
     for pilot in pilots:
         manager.add(pilot)
     min_gap = 1e9
-    for _ in range(180):
+    reached = set()
+    last_move = {pilot.plan.ident: 0 for pilot in pilots}
+    last_pos = {pilot.plan.ident: (pilot.state.lat, pilot.state.lon) for pilot in pilots}
+    for step in range(1800):
         manager.tick(1.0)
         gap = _min_ground_gap(pilots)
         min_gap = min(min_gap, gap)
-        assert gap >= COLLISION_M
+        assert gap >= COLLISION_M, (step, gap)
+        for pilot in pilots:
+            ident = pilot.plan.ident
+            here = (pilot.state.lat, pilot.state.lon)
+            if meters(last_pos[ident][0], last_pos[ident][1], here[0], here[1]) > 3.0:
+                last_move[ident] = step
+                last_pos[ident] = here
+            if _departure_reached(pilot):
+                reached.add(ident)
+        if len(reached) == 10:
+            break
+    stalled = [
+        pilot.plan.ident for pilot in pilots
+        if pilot.plan.ident not in reached and step - last_move[pilot.plan.ident] > 240
+    ]
+    assert not stalled, stalled
+    assert len(reached) == 10
+    assert min_gap >= COLLISION_M
+
+
+def test_departures_and_arrivals_share_taxiways_without_deadlock():
+    apt, router = _uuee_router()
+    manager = _runway_manager(apt, router)
+    dep_stands = ("1", "7", "10", "14", "21A", "30")
+    arr_stands = ("40", "44", "12", "24")
+    pilots = [
+        _departure_pilot(apt, router, stand, f"d{index}", f"DEP{index + 1:02d}", 1_401_000 + index)
+        for index, stand in enumerate(dep_stands)
+    ]
+    used = set()
+    for index, stand in enumerate(arr_stands):
+        start = None
+        for node_id in _runway_exits(router):
+            if node_id in used:
+                continue
+            if router.to_stand(node_id, stand, arrival_runway="24C") is None:
+                continue
+            node = router.network.nodes[node_id]
+            if any(
+                meters(node.lat, node.lon, router.network.nodes[other].lat, router.network.nodes[other].lon) < 80.0
+                for other in used
+            ):
+                continue
+            start = node_id
+            break
+        assert start is not None, stand
+        used.add(start)
+        pilots.append(_arrival_pilot(
+            apt, router, stand, start, f"a{index}", f"ARR{index + 1:02d}", 1_402_000 + index,
+        ))
+    for left, right in ((pilots[i], pilots[j]) for i in range(len(pilots)) for j in range(i + 1, len(pilots))):
+        assert meters(left.state.lat, left.state.lon, right.state.lat, right.state.lon) >= COLLISION_M
+    for pilot in pilots:
+        manager.add(pilot)
+    min_gap = 1e9
+    done = set()
+    last_move = {pilot.plan.ident: 0 for pilot in pilots}
+    last_pos = {pilot.plan.ident: (pilot.state.lat, pilot.state.lon) for pilot in pilots}
+    for step in range(2200):
+        manager.tick(1.0)
+        gap = _min_ground_gap(pilots)
+        min_gap = min(min_gap, gap)
+        assert gap >= COLLISION_M, (step, gap)
+        for pilot in pilots:
+            ident = pilot.plan.ident
+            here = (pilot.state.lat, pilot.state.lon)
+            if meters(last_pos[ident][0], last_pos[ident][1], here[0], here[1]) > 3.0:
+                last_move[ident] = step
+                last_pos[ident] = here
+            if ident.startswith("d") and _departure_reached(pilot):
+                done.add(ident)
+            if ident.startswith("a") and pilot.phase is PilotPhase.ARRIVED:
+                done.add(ident)
+        if len(done) == len(pilots):
+            break
+    stalled = [
+        pilot.plan.ident for pilot in pilots
+        if pilot.plan.ident not in done and step - last_move[pilot.plan.ident] > 240
+    ]
+    assert not stalled, stalled
+    assert len(done) == len(pilots)
     assert min_gap >= COLLISION_M
