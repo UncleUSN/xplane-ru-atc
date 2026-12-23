@@ -2,6 +2,7 @@
 #include "protocol_emit.h"
 #include "protocol_parse.h"
 #include "protocol_queue.h"
+#include "protocol_limits.h"
 #include "protocol_session.h"
 #include "udp_server.h"
 
@@ -893,6 +894,66 @@ void TestSpeedsDoNotClimb() {
     Expect(!pose.on_ground, "airborne flag follows the update");
 }
 
+void TestSurfaceSlew() {
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    session.NoteSchemaRx(kSession, t0);
+    session.Ingest(Hello(1), 100, ruatc::TcasState::Owned);
+    ruatc::Command spawn = SpawnCmd("sbi213", 55.97, 37.41, 630, 263);
+    spawn.on_ground = true;
+    spawn.gear = 1;
+    spawn.flaps = 0.4;
+    spawn.spoilers = 0;
+    spawn.reverse = 0;
+    spawn.t_s = 100;
+    Expect(!session.Ingest(One("spawn", 2, spawn), 100, ruatc::TcasState::Owned).send_error,
+           "surface spawn");
+    ruatc::RenderPose pose;
+    Expect(session.SamplePose("sbi213", 100, false, pose), "sample spawn surfaces");
+    Expect(std::abs(pose.gear - 1) < 1e-9, "spawn snaps gear");
+    Expect(std::abs(pose.flaps - 0.4) < 1e-9, "spawn snaps flaps");
+
+    ruatc::Command update = spawn;
+    update.kind = ruatc::Command::Kind::Update;
+    update.gear = 0;
+    update.flaps = 0;
+    update.spoilers = 1;
+    update.reverse = 1;
+    update.lights.strobe = true;
+    update.lights.landing = true;
+    update.t_s = 101;
+    Expect(!session.Ingest(One("update", 3, update), 101, ruatc::TcasState::Owned).send_error,
+           "surface update");
+    Expect(session.Aircraft().back().gear == 0, "commanded gear is the target");
+    Expect(session.SamplePose("sbi213", 101, false, pose), "sample one second");
+    Expect(std::abs(pose.gear - (1.0 - ruatc::kGearRate)) < 1e-9, "gear slews, does not jump");
+    Expect(std::abs(pose.flaps - (0.4 - ruatc::kFlapRate)) < 1e-9, "flaps slew");
+    Expect(std::abs(pose.spoilers - ruatc::kSpoilerRate) < 1e-9, "spoilers slew");
+    Expect(std::abs(pose.reverse - ruatc::kReverseRate) < 1e-9, "reverse slews");
+    Expect(pose.light_strobe && pose.light_landing, "lights jump to the target");
+
+    const double held_gear = pose.gear;
+    Expect(session.SamplePose("sbi213", 101, true, pose), "pause sample");
+    Expect(std::abs(pose.gear - held_gear) < 1e-9, "pause holds surfaces");
+    Expect(session.SamplePose("sbi213", 102, true, pose), "pause later");
+    Expect(std::abs(pose.gear - held_gear) < 1e-9, "pause does not keep slewing");
+
+    Expect(session.SamplePose("sbi213", 110, false, pose), "catch up");
+    Expect(std::abs(pose.gear - 0) < 1e-9, "gear reaches the target");
+    Expect(std::abs(pose.flaps - 0) < 1e-9, "flaps reach the target");
+    Expect(std::abs(pose.spoilers - 1) < 1e-9, "spoilers reach the target");
+    Expect(std::abs(pose.reverse - 1) < 1e-9, "reverse reaches the target");
+
+    ruatc::Command again = spawn;
+    again.gear = 1;
+    again.flaps = 0.4;
+    Expect(!session.Ingest(One("spawn", 4, again), 111, ruatc::TcasState::Owned).send_error,
+           "respawn snaps");
+    Expect(session.SamplePose("sbi213", 111, false, pose), "sample respawn");
+    Expect(std::abs(pose.gear - 1) < 1e-9 && std::abs(pose.flaps - 0.4) < 1e-9,
+           "respawn does not slew from the old pose");
+}
+
 }  // namespace
 
 int main() {
@@ -905,6 +966,7 @@ int main() {
         TestTimeoutAndPose();
         TestGroundSpawnStays();
         TestSpeedsDoNotClimb();
+        TestSurfaceSlew();
         TestLimits();
         TestStockAtcField();
         TestEmitAndPort();

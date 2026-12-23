@@ -76,7 +76,8 @@ def test_headless_uuee_visits_every_phase_and_is_deterministic():
         agl = state.alt_ft - state.ground_ft
         assert not (cmd.alt_ft is not None and cmd.vs_fpm is not None)
         assert surf.lights.beacon and surf.lights.nav
-        assert surf.spoilers == 0 and surf.reverse == 0
+        assert 0 <= surf.spoilers <= 1 and 0 <= surf.reverse <= 1
+        assert 0 <= surf.speedbrakes <= 1 and 0 <= surf.slats <= 1
         if pilot.phase is PilotPhase.TAKEOFF and state.on_ground:
             assert surf.gear == 1
             assert surf.flaps == pytest.approx(FLAPS)
@@ -84,6 +85,8 @@ def test_headless_uuee_visits_every_phase_and_is_deterministic():
             if pilot.t - pilot.phase_started >= 1.0:
                 assert cmd.ias_kt == perf.v2_kt
                 assert cmd.vs_fpm is None and cmd.alt_ft is not None
+        if pilot.phase is PilotPhase.TAKEOFF and not state.on_ground and state.vs_fpm >= 100:
+            assert surf.gear == 0
         if pilot.phase is PilotPhase.CLIMB and agl < 900:
             assert surf.flaps == pytest.approx(FLAPS)
             saw_takeoff_flaps = True
@@ -110,6 +113,14 @@ def test_headless_uuee_visits_every_phase_and_is_deterministic():
                                         PilotPhase.LINEUP, PilotPhase.LANDING, PilotPhase.TAXI_IN):
             assert cmd.alt_ft is None and cmd.vs_fpm is None
             assert cmd.airborne is False
+        if pilot.phase is PilotPhase.LANDING and state.on_ground:
+            assert surf.gear == 1 and surf.spoilers == 1
+            if state.gs_kt > 30:
+                assert surf.reverse == 1
+            else:
+                assert surf.reverse == 0
+        if pilot.phase is PilotPhase.DESCENT and state.vs_fpm <= -1000:
+            assert surf.speedbrakes > 0 and surf.gear == 0
 
     assert pilot.phases == list(PHASE_ORDER)
     assert pilot.events == [
@@ -679,6 +690,8 @@ def test_pattern_menu_and_packets_on_the_fake_plugin():
     update = parked.protocol_fields(spawn=False)
     assert "t_s" not in spawn and "t_s" not in update
     assert spawn["gear"] == 1 and spawn["flaps"] == 0
+    assert spawn["spoilers"] == 0 and spawn["reverse"] == 0
+    assert spawn["speedbrakes"] == 0 and spawn["slats"] == 0
     assert set(spawn["lights"]) == {"taxi", "landing", "beacon", "strobe", "nav"}
     for op, fields in (("spawn", spawn), ("update", update)):
         body = {"v": 1, "op": op, "seq": 1, "session": SESSION, **fields}
@@ -725,6 +738,7 @@ def test_pattern_menu_and_packets_on_the_fake_plugin():
         assert ground["icao_type"] == "A320"
         assert ground["on_ground"] is True
         assert ground["gear"] == 1
+        assert ground["spoilers"] == 0 and ground["reverse"] == 0
         assert ground["lights"]["beacon"] is True
         assert "t_s" not in ground
         air_ac = fake.aircraft["pattern-cruise"]

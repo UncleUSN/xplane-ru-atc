@@ -161,6 +161,18 @@ struct AircraftModel {
     // рисует предыдущую точку, хотя update уже принят.
     std::uint32_t pose_generation = 0;
     std::uint32_t shown_generation = 0;
+    // Показанная механизация догоняет цель кадра с ограничением скорости.
+    // spawn ставит её сразу: борт не должен выезжать с убранным шасси.
+    double shown_gear = 0;
+    double shown_flaps = 0;
+    double shown_spoilers = 0;
+    double shown_speedbrakes = 0;
+    double shown_slats = 0;
+    double shown_thrust = 0;
+    double shown_reverse = 0;
+    double shown_nose_wheel_deg = 0;
+    double shown_surfaces_t = 0;
+    bool shown_surfaces_valid = false;
 };
 
 struct RenderPose {

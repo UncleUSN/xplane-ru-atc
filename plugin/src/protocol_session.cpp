@@ -96,6 +96,60 @@ double ChooseTime(const AircraftModel& aircraft, const Command& command, double 
     return sim_now;
 }
 
+void SnapSurfaces(AircraftModel& aircraft, double sim_now) {
+    aircraft.shown_gear = aircraft.gear;
+    aircraft.shown_flaps = aircraft.flaps;
+    aircraft.shown_spoilers = aircraft.spoilers;
+    aircraft.shown_speedbrakes = aircraft.speedbrakes;
+    aircraft.shown_slats = aircraft.slats;
+    aircraft.shown_thrust = aircraft.thrust;
+    aircraft.shown_reverse = aircraft.reverse;
+    aircraft.shown_nose_wheel_deg = aircraft.nose_wheel_deg;
+    aircraft.shown_surfaces_t = sim_now;
+    aircraft.shown_surfaces_valid = true;
+}
+
+double StepToward(double shown, double target, double rate, double dt) {
+    if (dt <= 0.0 || rate <= 0.0) {
+        return shown;
+    }
+    const double delta = target - shown;
+    const double step = rate * dt;
+    if (delta > step) {
+        return shown + step;
+    }
+    if (delta < -step) {
+        return shown - step;
+    }
+    return target;
+}
+
+void StepSurfaces(AircraftModel& aircraft, double sim_now, bool paused) {
+    if (!aircraft.shown_surfaces_valid) {
+        SnapSurfaces(aircraft, sim_now);
+        return;
+    }
+    if (paused) {
+        aircraft.shown_surfaces_t = sim_now;
+        return;
+    }
+    double dt = sim_now - aircraft.shown_surfaces_t;
+    if (dt < 0.0) {
+        dt = 0.0;
+    }
+    aircraft.shown_gear = StepToward(aircraft.shown_gear, aircraft.gear, kGearRate, dt);
+    aircraft.shown_flaps = StepToward(aircraft.shown_flaps, aircraft.flaps, kFlapRate, dt);
+    aircraft.shown_spoilers = StepToward(aircraft.shown_spoilers, aircraft.spoilers, kSpoilerRate, dt);
+    aircraft.shown_speedbrakes =
+        StepToward(aircraft.shown_speedbrakes, aircraft.speedbrakes, kSpeedbrakeRate, dt);
+    aircraft.shown_slats = StepToward(aircraft.shown_slats, aircraft.slats, kSlatRate, dt);
+    aircraft.shown_thrust = StepToward(aircraft.shown_thrust, aircraft.thrust, kThrustRate, dt);
+    aircraft.shown_reverse = StepToward(aircraft.shown_reverse, aircraft.reverse, kReverseRate, dt);
+    aircraft.shown_nose_wheel_deg =
+        StepToward(aircraft.shown_nose_wheel_deg, aircraft.nose_wheel_deg, kNoseWheelRateDeg, dt);
+    aircraft.shown_surfaces_t = sim_now;
+}
+
 void PushKeyframe(AircraftModel& aircraft, AircraftModel::Kf next) {
     if (aircraft.has_pose) {
         aircraft.prev = aircraft.curr;
@@ -312,7 +366,9 @@ bool Session::ApplyOne(std::vector<AircraftModel>& draft, const Command& command
         created.has_shown = false;
         created.shown_valid = false;
         created.has_commanded_t = false;
+        created.shown_surfaces_valid = false;
         PushKeyframe(created, kf);
+        SnapSurfaces(created, sim_now);
         if (existing != nullptr) {
             *existing = std::move(created);
         } else {
@@ -613,14 +669,15 @@ bool Session::SamplePose(const std::string& id, double sim_now, bool paused, Ren
         out.roll = shown.roll;
     }
     out.on_ground = aircraft->on_ground;
-    out.gear = aircraft->gear;
-    out.flaps = aircraft->flaps;
-    out.spoilers = aircraft->spoilers;
-    out.speedbrakes = aircraft->speedbrakes;
-    out.slats = aircraft->slats;
-    out.thrust = aircraft->thrust;
-    out.reverse = aircraft->reverse;
-    out.nose_wheel_deg = aircraft->nose_wheel_deg;
+    StepSurfaces(*aircraft, sim_now, paused);
+    out.gear = aircraft->shown_gear;
+    out.flaps = aircraft->shown_flaps;
+    out.spoilers = aircraft->shown_spoilers;
+    out.speedbrakes = aircraft->shown_speedbrakes;
+    out.slats = aircraft->shown_slats;
+    out.thrust = aircraft->shown_thrust;
+    out.reverse = aircraft->shown_reverse;
+    out.nose_wheel_deg = aircraft->shown_nose_wheel_deg;
     out.light_taxi = aircraft->light_taxi;
     out.light_landing = aircraft->light_landing;
     out.light_beacon = aircraft->light_beacon;

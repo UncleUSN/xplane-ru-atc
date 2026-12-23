@@ -198,6 +198,8 @@ void StaticDraw::Apply(Plane& plane) {
     draw.pitch = static_cast<float>(plane.pose.pitch);
     draw.heading = static_cast<float>(plane.pose.heading);
     draw.roll = static_cast<float>(plane.pose.roll);
+    // Шасси, закрылки, спойлеры, реверс и огни сюда не входят: у статичной
+    // модели нет dataref, и запасной режим их просто не рисует.
     // Нет dataref — объект не анимируется. Указатель всё равно ненулевой:
     // до X-Plane 11.50 пустой список dataref не принимал NULL.
     const float unused = 0.f;

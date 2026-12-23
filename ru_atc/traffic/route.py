@@ -22,7 +22,7 @@ def meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Lights:
-    """Пять ламп протокола v1. Плагин не сглаживает их сам: кадр несёт цель."""
+    """Пять ламп протокола v1. Кадр несёт цель: огни переключаются сразу."""
 
     taxi: bool = False
     landing: bool = False
