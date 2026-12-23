@@ -31,7 +31,9 @@ from typing import List, Optional
 
 from .parse_nav import cycle_of, header_lines
 
-SCHEMA = "1"
+# 2 — к прежним таблицам добавлены сеть рулёжек и стоянки. ensure_cache сравнивает
+# эту строку с meta.schema и собирает файл заново, если она другая.
+SCHEMA = "2"
 
 
 @dataclass
@@ -145,6 +147,37 @@ def _same_cycle(files: List[DataFile]) -> bool:
     return len(cycles) <= 1
 
 
+def _enabled_ini_pack(line: str) -> Optional[str]:
+    """Путь включённого пакета из строки ``scenery_packs.ini`` или ``None``.
+
+    Выключена только строка ``SCENERY_PACK_DISABLED``. Слово disabled в имени
+    каталога пакет не выключает.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    upper = stripped.upper()
+    if upper.startswith("SCENERY_PACK_DISABLED") or not upper.startswith("SCENERY_PACK"):
+        return None
+    parts = stripped.split(None, 1)
+    if len(parts) < 2:
+        return None
+    return parts[1].strip()
+
+
+def _ini_pack_path(root: Path, raw: str) -> Path:
+    """Каталог пакета из ini.
+
+    X-Plane на Windows пишет и ``/``, и ``\\``. Обратный слэш здесь разделитель,
+    иначе каталог ``Custom Scenery\\Имя`` не находится.
+    """
+    text = raw.strip().strip('"').replace("\\", "/")
+    path = Path(text)
+    if path.is_absolute():
+        return path
+    return root / text
+
+
 def scenery_apt_files(root: Path) -> tuple[List[tuple[str, Path]], List[str]]:
     """Файлы apt.dat от низкого приоритета к высокому и замечания."""
     notes: List[str] = []
@@ -161,16 +194,10 @@ def scenery_apt_files(root: Path) -> tuple[List[tuple[str, Path]], List[str]]:
         # В ini верх файла — самый высокий приоритет. Идём снизу вверх.
         packs = []
         for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.upper().startswith("SCENERY_PACK_DISABLED"):
+            raw = _enabled_ini_pack(line)
+            if raw is None:
                 continue
-            if not stripped.upper().startswith("SCENERY_PACK") or len(stripped.split(None, 1)) < 2:
-                continue
-            raw = stripped.split(None, 1)[1].strip().strip('"')
-            path = Path(raw)
-            if not path.is_absolute():
-                path = root / raw
-            packs.append(path)
+            packs.append(_ini_pack_path(root, raw))
         for pack in reversed(packs):
             apt = pack / "Earth nav data" / "apt.dat"
             try:
@@ -208,12 +235,10 @@ def scenery_atc_files(root: Path) -> List[Path]:
     if ini.is_file():
         rows = []
         for line in ini.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if (stripped.upper().startswith("SCENERY_PACK") and "DISABLED" not in stripped.upper()
-                    and len(stripped.split(None, 1)) >= 2):
-                raw = stripped.split(None, 1)[1].strip().strip('"')
-                path = Path(raw)
-                rows.append(path if path.is_absolute() else root / raw)
+            raw = _enabled_ini_pack(line)
+            if raw is None:
+                continue
+            rows.append(_ini_pack_path(root, raw))
         packs = list(reversed(rows))
     else:
         custom = root / "Custom Scenery"

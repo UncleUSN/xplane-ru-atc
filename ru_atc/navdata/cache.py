@@ -14,7 +14,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from ..airspace import Sector, bearing_deg, destination, haversine_km, pick_sector, point_in_polygon
 from ..airspace import _ring_area, com_channel_khz, mhz_to_khz
 from .names import control_callsign
-from .parse_apt import parse_apt_file
+from .parse_apt import (
+    AptStand, AptTaxiEdge, AptTaxiNode, AptTaxiZone, TaxiNetwork, parse_apt_file,
+)
 from .parse_atc import parse_atc_file, parse_openair_file
 from .parse_cifp import parse_cifp_file
 from .parse_nav import parse_awy_file, parse_fix_file, parse_nav_file
@@ -55,6 +57,21 @@ CREATE TABLE runways (
 );
 CREATE TABLE frequencies (
   airport TEXT, kind TEXT, mhz REAL, name TEXT, source TEXT
+);
+CREATE TABLE taxi_nodes (
+  airport TEXT, node_id INTEGER, lat REAL, lon REAL, usage TEXT, name TEXT
+);
+CREATE TABLE taxi_edges (
+  airport TEXT, edge_id INTEGER, start_id INTEGER, end_id INTEGER,
+  oneway INTEGER, kind TEXT, width TEXT, name TEXT
+);
+CREATE TABLE taxi_zones (
+  airport TEXT, edge_id INTEGER, kind TEXT, runways TEXT
+);
+CREATE TABLE ramp_starts (
+  airport TEXT, seq INTEGER, lat REAL, lon REAL, heading REAL,
+  ramp_type TEXT, equipment TEXT, name TEXT, width TEXT,
+  operations TEXT, airlines TEXT
 );
 CREATE TABLE controllers (
   facility_id TEXT, name TEXT, spoken TEXT, role TEXT, icao TEXT,
@@ -335,7 +352,8 @@ class NavCache:
 
     def counts(self) -> Dict[str, int]:
         out = {}
-        for table in ("navaids", "fixes", "airways", "procedures", "airports", "frequencies", "controllers"):
+        for table in ("navaids", "fixes", "airways", "procedures", "airports", "frequencies",
+                      "controllers", "taxi_nodes", "taxi_edges", "ramp_starts"):
             out[table] = self.db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
         out["centers"] = sum(1 for s in self.sectors() if s.priority == 0)
         out["toplevel"] = sum(1 for s in self.sectors() if s.priority == 3)
@@ -428,6 +446,55 @@ class NavCache:
 
     def runways(self, icao: str) -> List[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM runways WHERE airport=?", (icao.upper(),)))
+
+    def taxi_network(self, icao: str) -> Optional[TaxiNetwork]:
+        """Граф руления и стоянки из кэша. Нет аэродрома — ``None``.
+
+        Пустая сеть (в apt.dat не было 1201/1300) — объект с пустыми списками,
+        не ``None``: аэродром в кэше есть, рулить по нему не по чему.
+        """
+        code = (icao or "").upper()
+        if not code:
+            return None
+        airport = self.airport(code)
+        nodes: List[AptTaxiNode] = []
+        for row in self.db.execute(
+                "SELECT node_id, lat, lon, usage, name FROM taxi_nodes WHERE airport=? ORDER BY rowid",
+                (code,)):
+            nodes.append(AptTaxiNode(
+                int(row["node_id"]), float(row["lat"]), float(row["lon"]),
+                row["usage"] or "", row["name"] or ""))
+        zones: Dict[int, List[AptTaxiZone]] = {}
+        for row in self.db.execute(
+                "SELECT edge_id, kind, runways FROM taxi_zones WHERE airport=? ORDER BY rowid",
+                (code,)):
+            runways = tuple(
+                part.strip().upper() for part in (row["runways"] or "").split(",") if part.strip())
+            zones.setdefault(int(row["edge_id"]), []).append(AptTaxiZone(row["kind"] or "", runways))
+        edges: List[AptTaxiEdge] = []
+        for row in self.db.execute(
+                """SELECT edge_id, start_id, end_id, oneway, kind, width, name
+                   FROM taxi_edges WHERE airport=? ORDER BY edge_id""",
+                (code,)):
+            edge_id = int(row["edge_id"])
+            edges.append(AptTaxiEdge(
+                int(row["start_id"]), int(row["end_id"]), bool(row["oneway"]),
+                row["kind"] or "", row["width"] or "", row["name"] or "",
+                zones=list(zones.get(edge_id, ()))))
+        stands: List[AptStand] = []
+        for row in self.db.execute(
+                """SELECT lat, lon, heading, ramp_type, equipment, name, width, operations, airlines
+                   FROM ramp_starts WHERE airport=? ORDER BY seq""",
+                (code,)):
+            equipment = tuple(part for part in (row["equipment"] or "").split("|") if part)
+            airlines = tuple(part for part in (row["airlines"] or "").split() if part)
+            stands.append(AptStand(
+                float(row["lat"]), float(row["lon"]), float(row["heading"] or 0),
+                row["ramp_type"] or "", equipment, row["name"] or "",
+                row["width"] or "", row["operations"] or "", airlines))
+        if airport is None and not nodes and not edges and not stands:
+            return None
+        return TaxiNetwork(code, nodes, edges, stands)
 
     def corridor(self, points: Sequence[Point], radius_km: float, icaos: Sequence[str],
                  step_km: float = 25.0) -> Corridor:
@@ -593,6 +660,58 @@ def _executemany(db: sqlite3.Connection, sql: str, rows: Iterable[tuple], chunk:
     return total
 
 
+def _store_airport(db: sqlite3.Connection, apt) -> None:
+    """Запись аэродрома целиком. Повторный ICAO стирает прежние ВПП, частоты, граф и стоянки.
+
+    Так пакет выше в scenery_packs.ini перекрывает Global Airports: не поле за полем,
+    а всю запись, включая сеть руления. Пустой граф в верхнем пакете тоже заменяет нижний.
+    """
+    icao = apt.icao
+    for table in ("runways", "frequencies", "taxi_nodes", "taxi_edges", "taxi_zones", "ramp_starts"):
+        db.execute(f"DELETE FROM {table} WHERE airport=?", (icao,))
+    db.execute(
+        """INSERT OR REPLACE INTO airports (icao, name, lat, lon, elev_ft, transition_alt_ft, source)
+           VALUES (?,?,?,?,?,?,?)""",
+        (icao, apt.name, apt.lat, apt.lon, apt.elev_ft, apt.transition_alt_ft, apt.source))
+    db.executemany(
+        """INSERT INTO runways (airport, ident, lat, lon, heading_true, length_m, opposite)
+           VALUES (?,?,?,?,?,?,?)""",
+        [(icao, rwy.ident, rwy.lat, rwy.lon, rwy.heading_true, rwy.length_m, rwy.opposite)
+         for rwy in apt.runways])
+    db.executemany(
+        "INSERT INTO frequencies (airport, kind, mhz, name, source) VALUES (?,?,?,?,?)",
+        [(icao, comm.kind, comm.mhz, comm.name, apt.source) for comm in apt.comms])
+    if apt.taxi_nodes:
+        db.executemany(
+            "INSERT INTO taxi_nodes (airport, node_id, lat, lon, usage, name) VALUES (?,?,?,?,?,?)",
+            [(icao, node.node_id, node.lat, node.lon, node.usage, node.name) for node in apt.taxi_nodes])
+    edge_rows = []
+    zone_rows = []
+    for edge_id, edge in enumerate(apt.taxi_edges):
+        edge_rows.append((
+            icao, edge_id, edge.start_id, edge.end_id, 1 if edge.oneway else 0,
+            edge.kind, edge.width, edge.name))
+        for zone in edge.zones:
+            zone_rows.append((icao, edge_id, zone.kind, ",".join(zone.runways)))
+    if edge_rows:
+        db.executemany(
+            """INSERT INTO taxi_edges (airport, edge_id, start_id, end_id, oneway, kind, width, name)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            edge_rows)
+    if zone_rows:
+        db.executemany(
+            "INSERT INTO taxi_zones (airport, edge_id, kind, runways) VALUES (?,?,?,?)",
+            zone_rows)
+    if apt.stands:
+        db.executemany(
+            """INSERT INTO ramp_starts (airport, seq, lat, lon, heading, ramp_type, equipment,
+               name, width, operations, airlines) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            [(icao, seq, stand.lat, stand.lon, stand.heading, stand.ramp_type,
+              "|".join(stand.equipment), stand.name, stand.width, stand.operations,
+              " ".join(stand.airlines))
+             for seq, stand in enumerate(apt.stands)])
+
+
 def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress = _noop) -> None:
     db.executescript(SCHEMA_SQL)
     coords: Dict[Tuple[str, str], Point] = {}
@@ -687,20 +806,7 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
     apt_total = max(1, len(sources.apt_files))
     for index, item in enumerate(sources.apt_files, 1):
         for apt in parse_apt_file(item.path, source=item.role):
-            db.execute("DELETE FROM runways WHERE airport=?", (apt.icao,))
-            db.execute("DELETE FROM frequencies WHERE airport=?", (apt.icao,))
-            db.execute(
-                """INSERT OR REPLACE INTO airports (icao, name, lat, lon, elev_ft, transition_alt_ft, source)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (apt.icao, apt.name, apt.lat, apt.lon, apt.elev_ft, apt.transition_alt_ft, apt.source))
-            db.executemany(
-                """INSERT INTO runways (airport, ident, lat, lon, heading_true, length_m, opposite)
-                   VALUES (?,?,?,?,?,?,?)""",
-                [(apt.icao, rwy.ident, rwy.lat, rwy.lon, rwy.heading_true, rwy.length_m, rwy.opposite)
-                 for rwy in apt.runways])
-            db.executemany(
-                "INSERT INTO frequencies (airport, kind, mhz, name, source) VALUES (?,?,?,?,?)",
-                [(apt.icao, comm.kind, comm.mhz, comm.name, apt.source) for comm in apt.comms])
+            _store_airport(db, apt)
         progress(f"apt.dat {index}/{apt_total}", 0.8 + 0.1 * index / apt_total)
     progress("Читаю atc.dat", 0.92)
     _load_controllers(db, sources)
@@ -724,6 +830,10 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
         CREATE INDEX ix_proc ON procedures(airport);
         CREATE INDEX ix_freq ON frequencies(airport);
         CREATE INDEX ix_rwy ON runways(airport);
+        CREATE INDEX ix_taxi_node ON taxi_nodes(airport);
+        CREATE INDEX ix_taxi_edge ON taxi_edges(airport);
+        CREATE INDEX ix_taxi_zone ON taxi_zones(airport, edge_id);
+        CREATE INDEX ix_ramp ON ramp_starts(airport);
     """)
     db.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (SCHEMA,))
     db.commit()
