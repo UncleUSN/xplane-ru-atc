@@ -773,3 +773,61 @@ def test_departures_and_arrivals_share_taxiways_without_deadlock():
     assert not stalled, stalled
     assert len(done) == len(pilots)
     assert min_gap >= COLLISION_M
+
+
+def _apron_departure(apt, router, stand_name: str, ident: str, callsign: str, mode_s: int) -> Pilot:
+    stand = apt.stands[[item.name for item in apt.stands].index(stand_name)]
+    route = router.to_runway(stand, "24C")
+    assert route is not None, stand_name
+    plan = replace(
+        uuee_local_plan(),
+        ident=ident,
+        callsign=callsign,
+        mode_s=mode_s,
+        stand=Stand(stand.lat, stand.lon, stand.heading, stand.name),
+    )
+    plan = with_taxi_routes(plan, departure=route)
+    return Pilot(plan, _perf(plan), phase=PilotPhase.PARKED, auto_clear=True)
+
+
+def test_apron_pushback_departures_keep_thirty_metres_and_all_reach_hold():
+    """Соседние стоянки с выталкиванием: ни одного сближения ниже 30 м и все доезжают."""
+    apt, router = _uuee_router()
+    runway = next(item for item in apt.runways if item.ident == "24C")
+    from ru_atc.traffic.separation import RunwayStrip
+    manager = TrafficManager(
+        taxi_network=router.network,
+        taxi_router=router,
+        runways=(RunwayStrip(
+            "24C", runway.lat, runway.lon, runway.heading_true, runway.length_m,
+            runway.opposite_lat, runway.opposite_lon,
+        ),),
+    )
+    pilots = [
+        _apron_departure(apt, router, stand, f"d{index}", f"AFL{500 + index}", 1_400_500 + index)
+        for index, stand in enumerate(STANDS_10)
+    ]
+    for pilot in pilots:
+        manager.add(pilot)
+    min_gap = 1e9
+    close = 0
+    reached = set()
+    for _step in range(4800):
+        manager.tick(0.25)
+        gap = _min_ground_gap(pilots)
+        min_gap = min(min_gap, gap)
+        if gap < 30.0:
+            close += 1
+        for pilot in pilots:
+            if pilot.phase is PilotPhase.TAXI_IN:
+                assert PilotEvent.LANDED in pilot.events, pilot.plan.ident
+            if (
+                pilot.phase not in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT)
+                or PilotEvent.HOLDING_SHORT in pilot.events
+            ):
+                reached.add(pilot.plan.ident)
+        if len(reached) == 10:
+            break
+    assert close == 0
+    assert min_gap >= 30.0
+    assert len(reached) == 10

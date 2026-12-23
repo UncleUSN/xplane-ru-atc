@@ -578,6 +578,15 @@ class Pilot:
         else:
             self.follow_gs_kt = max(0.0, float(follow_gs_kt))
 
+    def replace_taxi_route(self, route: GroundRoute, *, arrival: bool) -> None:
+        """Перестроить оставшийся путь руления в обход занятых узлов."""
+        if arrival:
+            self.plan = replace(self.plan, taxi_in=route)
+        else:
+            self.plan = replace(self.plan, taxi_out=route)
+        if self.phase in (PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN, PilotPhase.PUSHBACK):
+            self._arm_phase(self.phase)
+
     def taxi_target(self):
         """Текущая точка руления или ``None``, если участок кончился."""
         if self.phase not in (
@@ -844,7 +853,9 @@ class Pilot:
         point = self.plan.lineup
         dist = meters(state.lat, state.lon, point.lat, point.lon)
         error = angle_diff(state.heading_deg, runway.heading_deg)
-        if dist > 70.0 and self.t - self.phase_started < LINEUP_FORCE_S:
+        # Удержание на исполнительном может длиться дольше LINEUP_FORCE_S.
+        # Пока точка далеко, продолжаем руление, а не замираем с выровненным курсом.
+        if dist > 70.0:
             self._fly(dt, self._speed(SpeedSegment.TAXI_SLOW, lat=point.lat, lon=point.lon, airborne=False))
         else:
             if self.t - self.phase_started >= LINEUP_FORCE_S and error > LINEUP_ALIGN_DEG:

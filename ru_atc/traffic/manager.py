@@ -49,6 +49,7 @@ class TrafficManager:
         separation: SeparationConfig | None = None,
         taxi_network=None,
         runways=None,
+        taxi_router=None,
     ) -> None:
         self.link = link
         self.wind = wind if wind is not None else Wind.calm()
@@ -58,7 +59,9 @@ class TrafficManager:
         if not 1.0 <= self.hz <= 30.0:
             raise ValueError("частота тика вне 1..30 Гц")
         config = separation if separation is not None else separation_from_traffic(traffic)
-        self.separation = Separation(config, taxi_network=taxi_network, runways=runways or ())
+        self.separation = Separation(
+            config, taxi_network=taxi_network, runways=runways or (), taxi_router=taxi_router,
+        )
         self._player: TrafficContact | None = None
         self._pilots: dict[str, Pilot] = {}
         self._spawned: set[str] = set()
