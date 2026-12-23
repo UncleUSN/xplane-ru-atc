@@ -16,6 +16,7 @@ from ru_atc.traffic.pilot import (
     SPEEDBRAKE_DESCENT,
     Pilot,
     PilotPhase,
+    SPEEDBRAKE_DESCENT_FPM,
     presentation,
 )
 from ru_atc.traffic.plugin_link import load_schema
@@ -126,6 +127,122 @@ def test_lights_match_phase_and_altitude():
     assert rollout.lights.strobe and rollout.lights.landing
     slow = presentation(PilotPhase.LANDING, _ground(20))
     assert slow.lights.taxi and slow.lights.strobe is False
+
+
+def test_ground_phases_hold_and_go_around_keep_matching_surfaces():
+    parked = presentation(PilotPhase.PARKED, _ground())
+    arrived = presentation(PilotPhase.ARRIVED, _ground())
+    for surf in (parked, arrived):
+        assert surf.gear == 1 and surf.flaps == 0
+        assert surf.spoilers == 0 and surf.reverse == 0
+        assert surf.lights.beacon and surf.lights.nav
+        assert surf.lights.taxi is False and surf.lights.strobe is False
+        assert surf.lights.landing is False
+
+    push = presentation(PilotPhase.PUSHBACK, _ground(3))
+    taxi_in = presentation(PilotPhase.TAXI_IN, _ground(15))
+    for surf in (push, taxi_in):
+        assert surf.gear == 1
+        assert surf.lights.taxi and surf.lights.beacon and surf.lights.nav
+        assert surf.lights.strobe is False and surf.lights.landing is False
+
+    plan = uuee_local_plan()
+    perf = load_performance().get(plan.icao_type)
+    taxi = Pilot(plan, perf, phase=PilotPhase.TAXI_OUT, auto_clear=False)
+    taxi.step(2)
+    held_lights = taxi.surfaces.lights
+    taxi.set_ground_hold(True)
+    taxi.step(3)
+    assert taxi.phase is PilotPhase.TAXI_OUT
+    assert taxi.surfaces.gear == 1
+    assert taxi.surfaces.lights == held_lights
+    assert taxi.surfaces.lights.taxi and taxi.surfaces.lights.strobe is False
+
+    lineup = Pilot(plan, perf, phase=PilotPhase.LINEUP, auto_clear=False)
+    lineup.set_ground_hold(True)
+    lineup.step(2)
+    assert lineup.phase is PilotPhase.LINEUP
+    assert lineup.surfaces.gear == 1
+    assert lineup.surfaces.lights.strobe and lineup.surfaces.lights.landing
+    assert lineup.surfaces.lights.taxi is False
+
+    approach = Pilot(plan, perf, phase=PilotPhase.APPROACH)
+    assert approach.surfaces.gear == 1 and approach.surfaces.flaps == FLAPS_LANDING
+    assert approach.go_around() is True
+    gone = approach.surfaces
+    assert approach.phase is PilotPhase.CLIMB
+    assert gone.gear == 0
+    assert gone.spoilers == 0 and gone.reverse == 0
+    assert gone.lights.strobe and gone.lights.landing
+    approach.step(1)
+    assert approach.surfaces.gear == 0
+    assert approach.state.on_ground is False
+
+
+def test_light_and_surface_thresholds_are_strict():
+    below = presentation(PilotPhase.CRUISE, _air(alt_ft=LANDING_LIGHTS_FT - 0.1, vs_fpm=0))
+    at = presentation(PilotPhase.CRUISE, _air(alt_ft=LANDING_LIGHTS_FT, vs_fpm=0))
+    above = presentation(PilotPhase.CRUISE, _air(alt_ft=LANDING_LIGHTS_FT + 0.1, vs_fpm=0))
+    assert below.lights.landing is True
+    assert at.lights.landing is False and above.lights.landing is False
+    assert at.lights.strobe and above.lights.strobe
+
+    gentle = presentation(PilotPhase.DESCENT, _air(alt_ft=7000, vs_fpm=SPEEDBRAKE_DESCENT_FPM + 0.1))
+    steep = presentation(PilotPhase.DESCENT, _air(alt_ft=7000, vs_fpm=SPEEDBRAKE_DESCENT_FPM))
+    assert gentle.speedbrakes == 0
+    assert steep.speedbrakes == pytest.approx(SPEEDBRAKE_DESCENT)
+    assert steep.spoilers == 0 and steep.gear == 0
+
+    at_taxi = presentation(PilotPhase.LANDING, _ground(REVERSE_UNTIL_KT))
+    above_taxi = presentation(PilotPhase.LANDING, _ground(REVERSE_UNTIL_KT + 0.1))
+    below_taxi = presentation(PilotPhase.LANDING, _ground(REVERSE_UNTIL_KT - 0.1))
+    assert at_taxi.reverse == 0 and above_taxi.reverse == 1
+    assert below_taxi.reverse == 0
+    assert below_taxi.lights.taxi and below_taxi.lights.strobe is False
+    assert at_taxi.spoilers == 1 and above_taxi.spoilers == 1
+
+    airborne_landing = presentation(
+        PilotPhase.LANDING, _air(alt_ft=ELEV_FT + 10, ias_kt=130, vs_fpm=-200),
+    )
+    assert airborne_landing.gear == 1
+    assert airborne_landing.flaps == pytest.approx(FLAPS_LANDING)
+    assert airborne_landing.spoilers == 0 and airborne_landing.reverse == 0
+    assert airborne_landing.lights.strobe and airborne_landing.lights.landing
+
+
+def test_protocol_frames_of_every_phase_stay_in_schema_range():
+    plan = uuee_local_plan()
+    perf = load_performance().get(plan.icao_type)
+    validator = Draft202012Validator(load_schema())
+    for phase in PilotPhase:
+        pilot = Pilot(plan, perf, phase=phase)
+        for spawn in (True, False):
+            body = pilot.protocol_fields(spawn=spawn)
+            for key in ("gear", "flaps", "spoilers", "speedbrakes", "slats", "reverse"):
+                assert 0.0 <= body[key] <= 1.0
+            packet = {"v": 1, "op": "spawn" if spawn else "update", "seq": 1, "session": SESSION, **body}
+            if not spawn:
+                for key in ("icao_type", "callsign", "airline", "mode_s"):
+                    packet.pop(key, None)
+            assert list(validator.iter_errors(packet)) == []
+
+
+def test_schema_rejects_out_of_range_ratios_and_accepts_omitted_surfaces():
+    validator = Draft202012Validator(load_schema())
+    update = {
+        "v": 1, "op": "update", "seq": 5, "session": SESSION, "id": "sbi213",
+        "lat": 55.99, "lon": 37.45, "alt_ft": 4000, "heading": 265,
+    }
+    assert list(validator.iter_errors(update)) == []
+    for extra in ({"gear": 1.5}, {"gear": -0.1}, {"flaps": 2}, {"spoilers": 1.01}, {"reverse": True}):
+        assert list(validator.iter_errors({**update, **extra}))
+    spawn = {
+        "v": 1, "op": "spawn", "seq": 2, "session": SESSION, "id": "sbi213",
+        "icao_type": "B738", "callsign": "SBI213",
+        "lat": 55.97, "lon": 37.41, "alt_ft": 630, "heading": 263,
+    }
+    assert list(validator.iter_errors(spawn)) == []
+    assert list(validator.iter_errors({**spawn, "gear": 1.5}))
 
 
 def test_protocol_frame_carries_surface_targets():

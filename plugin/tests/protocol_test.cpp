@@ -954,6 +954,104 @@ void TestSurfaceSlew() {
            "respawn does not slew from the old pose");
 }
 
+void TestSurfaceSlewEdges() {
+    const auto constants = LoadJson("constants.json");
+    Expect(std::abs(constants["gear_rate"].get<double>() - ruatc::kGearRate) < 1e-12, "gear_rate matches");
+    Expect(std::abs(constants["flap_rate"].get<double>() - ruatc::kFlapRate) < 1e-12, "flap_rate matches");
+    Expect(std::abs(constants["slat_rate"].get<double>() - ruatc::kSlatRate) < 1e-12, "slat_rate matches");
+    Expect(std::abs(constants["spoiler_rate"].get<double>() - ruatc::kSpoilerRate) < 1e-12, "spoiler_rate matches");
+    Expect(std::abs(constants["speedbrake_rate"].get<double>() - ruatc::kSpeedbrakeRate) < 1e-12,
+           "speedbrake_rate matches");
+    Expect(std::abs(constants["thrust_rate"].get<double>() - ruatc::kThrustRate) < 1e-12, "thrust_rate matches");
+    Expect(std::abs(constants["reverse_rate"].get<double>() - ruatc::kReverseRate) < 1e-12, "reverse_rate matches");
+    Expect(std::abs(constants["nose_wheel_rate_deg"].get<double>() - ruatc::kNoseWheelRateDeg) < 1e-12,
+           "nose_wheel_rate_deg matches");
+
+    auto omitted = ParseText(
+        "{\"v\":1,\"op\":\"spawn\",\"seq\":2,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+        "\"icao_type\":\"B738\",\"callsign\":\"SBI213\",\"lat\":55.97,\"lon\":37.41,\"alt_ft\":630,"
+        "\"heading\":263,\"on_ground\":true}");
+    Expect(omitted.ok, "spawn without surface fields parses");
+    Expect(!omitted.datagram.commands.empty() && !omitted.datagram.commands[0].gear.has_value(),
+           "omitted gear stays empty");
+
+    auto high = ParseText(
+        "{\"v\":1,\"op\":\"update\",\"seq\":5,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+        "\"lat\":55.99,\"lon\":37.45,\"alt_ft\":4000,\"heading\":265,\"gear\":1.5}");
+    Expect(!high.ok && high.code == "schema" && high.detail == "gear", "gear above 1 rejected");
+    auto low = ParseText(
+        "{\"v\":1,\"op\":\"update\",\"seq\":5,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+        "\"lat\":55.99,\"lon\":37.45,\"alt_ft\":4000,\"heading\":265,\"flaps\":-0.1}");
+    Expect(!low.ok && low.code == "schema" && low.detail == "flaps", "flaps below 0 rejected");
+    auto reverse_bool = ParseText(
+        "{\"v\":1,\"op\":\"update\",\"seq\":5,\"session\":\"a1b2c3d4e5f60718\",\"id\":\"sbi213\","
+        "\"lat\":55.99,\"lon\":37.45,\"alt_ft\":4000,\"heading\":265,\"reverse\":true}");
+    Expect(!reverse_bool.ok && reverse_bool.code == "schema" && reverse_bool.detail == "reverse",
+           "reverse as bool rejected");
+
+    ruatc::Session session(kPlugin);
+    const auto t0 = std::chrono::steady_clock::now();
+    session.NoteSchemaRx(kSession, t0);
+    session.Ingest(Hello(1), 50, ruatc::TcasState::Owned);
+    ruatc::Command spawn = SpawnCmd("sbi213", 55.97, 37.41, 630, 263);
+    spawn.on_ground = true;
+    spawn.gear = 1;
+    spawn.flaps = 0.4;
+    spawn.slats = 0.4;
+    spawn.speedbrakes = 0;
+    spawn.thrust = 0.2;
+    spawn.nose_wheel_deg = 10;
+    spawn.t_s = 50;
+    Expect(!session.Ingest(One("spawn", 2, spawn), 50, ruatc::TcasState::Owned).send_error,
+           "edge spawn");
+    ruatc::RenderPose pose;
+    Expect(session.SamplePose("sbi213", 50, false, pose), "sample spawn");
+    Expect(std::abs(pose.gear - 1) < 1e-9 && std::abs(pose.slats - 0.4) < 1e-9, "spawn snaps slats");
+    Expect(std::abs(pose.thrust - 0.2) < 1e-9 && std::abs(pose.nose_wheel_deg - 10) < 1e-9,
+           "spawn snaps thrust and nose wheel");
+
+    Expect(session.SamplePose("sbi213", 50, false, pose), "same sim_now");
+    Expect(std::abs(pose.gear - 1) < 1e-9, "zero dt does not slew");
+
+    ruatc::Command update = spawn;
+    update.kind = ruatc::Command::Kind::Update;
+    update.gear = 0;
+    update.flaps.reset();
+    update.slats = 0;
+    update.speedbrakes = 1;
+    update.thrust = 0.8;
+    update.nose_wheel_deg = -50;
+    update.t_s = 51;
+    Expect(!session.Ingest(One("update", 3, update), 51, ruatc::TcasState::Owned).send_error,
+           "partial surface update");
+    Expect(session.Aircraft().back().flaps == 0.4, "omitted flaps keep the previous target");
+    Expect(session.SamplePose("sbi213", 51, false, pose), "sample after partial update");
+    Expect(std::abs(pose.gear - (1.0 - ruatc::kGearRate)) < 1e-9, "gear still slews");
+    Expect(std::abs(pose.flaps - 0.4) < 1e-9, "held flaps do not jump");
+    Expect(std::abs(pose.slats - (0.4 - ruatc::kSlatRate)) < 1e-9, "slats slew");
+    Expect(std::abs(pose.speedbrakes - ruatc::kSpeedbrakeRate) < 1e-9, "speedbrakes slew");
+    Expect(std::abs(pose.thrust - (0.2 + ruatc::kThrustRate)) < 1e-9, "thrust slews");
+    Expect(std::abs(pose.nose_wheel_deg - (10.0 - ruatc::kNoseWheelRateDeg)) < 1e-9, "nose wheel slews");
+    Expect(std::abs(pose.nose_wheel_deg - (-50)) > 1e-6, "nose wheel does not jump to the target");
+
+    const double held = pose.gear;
+    Expect(session.SamplePose("sbi213", 50.5, false, pose), "sim_now went backwards");
+    Expect(std::abs(pose.gear - held) < 1e-9, "negative dt does not slew backward");
+
+    ruatc::Command wild = spawn;
+    wild.gear = 1.7;
+    wild.flaps = -0.4;
+    wild.reverse = 2.0;
+    wild.nose_wheel_deg = 140;
+    Expect(!session.Ingest(One("spawn", 4, wild), 60, ruatc::TcasState::Owned).send_error,
+           "unparsed out-of-range spawn");
+    Expect(session.SamplePose("sbi213", 60, false, pose), "sample clamped spawn");
+    Expect(std::abs(pose.gear - 1) < 1e-9 && std::abs(pose.flaps - 0) < 1e-9, "spawn clamps ratios");
+    Expect(std::abs(pose.reverse - 1) < 1e-9, "spawn clamps reverse");
+    Expect(std::abs(pose.nose_wheel_deg - 90) < 1e-9, "spawn clamps nose wheel");
+    Expect(pose.gear >= 0 && pose.gear <= 1 && pose.flaps >= 0 && pose.flaps <= 1, "shown ratios stay in range");
+}
+
 }  // namespace
 
 int main() {
@@ -967,6 +1065,7 @@ int main() {
         TestGroundSpawnStays();
         TestSpeedsDoNotClimb();
         TestSurfaceSlew();
+        TestSurfaceSlewEdges();
         TestLimits();
         TestStockAtcField();
         TestEmitAndPort();

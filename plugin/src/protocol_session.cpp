@@ -96,15 +96,32 @@ double ChooseTime(const AircraftModel& aircraft, const Command& command, double 
     return sim_now;
 }
 
+double ClampFinite(double value, double lo, double hi) {
+    if (!std::isfinite(value)) {
+        return 0.0;
+    }
+    if (value < lo) {
+        return lo;
+    }
+    if (value > hi) {
+        return hi;
+    }
+    return value;
+}
+
+double ClampRatio(double value) {
+    return ClampFinite(value, 0.0, 1.0);
+}
+
 void SnapSurfaces(AircraftModel& aircraft, double sim_now) {
-    aircraft.shown_gear = aircraft.gear;
-    aircraft.shown_flaps = aircraft.flaps;
-    aircraft.shown_spoilers = aircraft.spoilers;
-    aircraft.shown_speedbrakes = aircraft.speedbrakes;
-    aircraft.shown_slats = aircraft.slats;
-    aircraft.shown_thrust = aircraft.thrust;
-    aircraft.shown_reverse = aircraft.reverse;
-    aircraft.shown_nose_wheel_deg = aircraft.nose_wheel_deg;
+    aircraft.shown_gear = ClampRatio(aircraft.gear);
+    aircraft.shown_flaps = ClampRatio(aircraft.flaps);
+    aircraft.shown_spoilers = ClampRatio(aircraft.spoilers);
+    aircraft.shown_speedbrakes = ClampRatio(aircraft.speedbrakes);
+    aircraft.shown_slats = ClampRatio(aircraft.slats);
+    aircraft.shown_thrust = ClampRatio(aircraft.thrust);
+    aircraft.shown_reverse = ClampRatio(aircraft.reverse);
+    aircraft.shown_nose_wheel_deg = ClampFinite(aircraft.nose_wheel_deg, -90.0, 90.0);
     aircraft.shown_surfaces_t = sim_now;
     aircraft.shown_surfaces_valid = true;
 }
@@ -137,16 +154,20 @@ void StepSurfaces(AircraftModel& aircraft, double sim_now, bool paused) {
     if (dt < 0.0) {
         dt = 0.0;
     }
-    aircraft.shown_gear = StepToward(aircraft.shown_gear, aircraft.gear, kGearRate, dt);
-    aircraft.shown_flaps = StepToward(aircraft.shown_flaps, aircraft.flaps, kFlapRate, dt);
-    aircraft.shown_spoilers = StepToward(aircraft.shown_spoilers, aircraft.spoilers, kSpoilerRate, dt);
-    aircraft.shown_speedbrakes =
-        StepToward(aircraft.shown_speedbrakes, aircraft.speedbrakes, kSpeedbrakeRate, dt);
-    aircraft.shown_slats = StepToward(aircraft.shown_slats, aircraft.slats, kSlatRate, dt);
-    aircraft.shown_thrust = StepToward(aircraft.shown_thrust, aircraft.thrust, kThrustRate, dt);
-    aircraft.shown_reverse = StepToward(aircraft.shown_reverse, aircraft.reverse, kReverseRate, dt);
-    aircraft.shown_nose_wheel_deg =
-        StepToward(aircraft.shown_nose_wheel_deg, aircraft.nose_wheel_deg, kNoseWheelRateDeg, dt);
+    aircraft.shown_gear = ClampRatio(StepToward(aircraft.shown_gear, ClampRatio(aircraft.gear), kGearRate, dt));
+    aircraft.shown_flaps = ClampRatio(StepToward(aircraft.shown_flaps, ClampRatio(aircraft.flaps), kFlapRate, dt));
+    aircraft.shown_spoilers =
+        ClampRatio(StepToward(aircraft.shown_spoilers, ClampRatio(aircraft.spoilers), kSpoilerRate, dt));
+    aircraft.shown_speedbrakes = ClampRatio(
+        StepToward(aircraft.shown_speedbrakes, ClampRatio(aircraft.speedbrakes), kSpeedbrakeRate, dt));
+    aircraft.shown_slats = ClampRatio(StepToward(aircraft.shown_slats, ClampRatio(aircraft.slats), kSlatRate, dt));
+    aircraft.shown_thrust = ClampRatio(StepToward(aircraft.shown_thrust, ClampRatio(aircraft.thrust), kThrustRate, dt));
+    aircraft.shown_reverse =
+        ClampRatio(StepToward(aircraft.shown_reverse, ClampRatio(aircraft.reverse), kReverseRate, dt));
+    aircraft.shown_nose_wheel_deg = ClampFinite(
+        StepToward(aircraft.shown_nose_wheel_deg, ClampFinite(aircraft.nose_wheel_deg, -90.0, 90.0),
+                   kNoseWheelRateDeg, dt),
+        -90.0, 90.0);
     aircraft.shown_surfaces_t = sim_now;
 }
 
