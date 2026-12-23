@@ -1,4 +1,4 @@
-"""Версия 0.4.0-beta, каталог моделей и страницы мастера установщика."""
+"""Версия 0.4.1-beta, каталог моделей и страницы мастера установщика."""
 import io
 import re
 import subprocess
@@ -25,16 +25,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_is_single_source():
-    assert __version__ == "0.4.0-beta"
-    assert "0.4.0-beta" in window_title()
+    assert __version__ == "0.4.1-beta"
+    assert "0.4.1-beta" in window_title()
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "version =" not in text
     script = ROOT / "installer" / "print_version.py"
     assert "__init__.py" in script.read_text(encoding="utf-8")
     printed = subprocess.check_output([sys.executable, str(script)], text=True).strip()
     quad = subprocess.check_output([sys.executable, str(script), "--quad"], text=True).strip()
-    assert printed == "0.4.0-beta"
-    assert quad == "0.4.0.0"
+    assert printed == "0.4.1-beta"
+    assert quad == "0.4.1.0"
 
 
 _BETA_VERSION = re.compile(r"\d+\.\d+\.\d+-beta")
@@ -47,6 +47,7 @@ _HISTORICAL_BETA = frozenset({
     "0.3.1-beta",
     "0.3.2-beta",
     "0.3.3-beta",
+    "0.4.0-beta",
     "9.9.9-beta",
 })
 _NO_EMBEDDED_VERSION = (
