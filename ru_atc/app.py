@@ -258,6 +258,7 @@ class App:
             if pattern is not None:
                 from .traffic.kinematics import Wind
                 pattern.set_wind(Wind.from_sim(s))
+                pattern.set_player(s)
             self._note_csl()
             self._note_tcas()
             self._note_version()
@@ -433,7 +434,7 @@ class App:
             log.exception("Рейс UUEE")
             self.ui_q.put(("hint_text", f"Рейс UUEE не собран: {exc}"))
             return
-        manager = TrafficManager(self.plugin_link)
+        manager = TrafficManager(self.plugin_link, traffic=self.cfg.get("traffic"))
         manager.add(Pilot(plan, performance, auto_clear=True))
         manager.start()
         self.pattern = manager

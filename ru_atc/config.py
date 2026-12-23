@@ -193,4 +193,11 @@ def load_config(path: str | None = None) -> Dict[str, Any]:
     if cfg_path.exists():
         with open(cfg_path, encoding="utf-8-sig") as f:
             user = yaml.safe_load(f) or {}
-    return deep_merge(DEFAULTS, normalize_user(user))
+    cfg = deep_merge(DEFAULTS, normalize_user(user))
+    traffic = cfg.get("traffic")
+    if isinstance(traffic, dict):
+        from .traffic.separation import normalize_final_separation_km
+        traffic["final_separation_km"] = normalize_final_separation_km(
+            traffic.get("final_separation_km"),
+        )
+    return cfg

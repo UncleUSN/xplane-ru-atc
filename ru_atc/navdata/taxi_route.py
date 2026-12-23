@@ -44,7 +44,7 @@
 Фраза собирается тем же ``Renderer``, что и остальной эфир. ВПП звучит как
 «24 центральная», рулёжка — фонетическим алфавитом: «по Альфа, Браво».
 
-Фазы полёта (#29) и дистанция до чужого борта (#32) сюда не входят.
+Фазы полёта (#29) сюда не входят. Дистанцию до чужого борта держит ``traffic.separation``.
 """
 from __future__ import annotations
 
@@ -311,7 +311,7 @@ class TaxiRouter:
         return cls(TaxiNetwork.from_airport(airport), airport.runways, **kwargs)
 
     def to_runway(self, stand: Union[AptStand, str], runway: str, *,
-                  width: str = "") -> Optional[TaxiRoute]:
+                  width: str = "", avoid_nodes=()) -> Optional[TaxiRoute]:
         """Стоянка → предварительный старт ``runway``. Нет пути — ``None``."""
         place = self._resolve_stand(stand)
         ident = (runway or "").strip().upper()
@@ -327,15 +327,39 @@ class TaxiRouter:
                 if not starts:
                     continue
                 found = self._search(starts, goals, width, ident, block_dest=True, finish=None,
-                                     block_ids=block_ids, allow_along=allow_along)
+                                     block_ids=block_ids, allow_along=allow_along,
+                                     avoid_nodes=avoid_nodes)
                 if found is None:
                     continue
                 nodes, links, cost = found
                 return self._assemble(place, ident, nodes, links, cost, depart, direction="out")
         return None
 
+    def to_runway_from(self, start_node: int, runway: str, *,
+                       width: str = "", avoid_nodes=()) -> Optional[TaxiRoute]:
+        """Текущий узел → предварительный. Для объезда занятого коридора на рулении."""
+        if start_node not in self.network.nodes:
+            return None
+        ident = (runway or "").strip().upper()
+        if not ident:
+            return None
+        goals, block_ids = self._goal_set(ident, width)
+        if not goals:
+            return None
+        node = self.network.nodes[start_node]
+        place = AptStand(node.lat, node.lon, 0.0, "apron", (), "")
+        for allow_along in (False, True):
+            found = self._search(
+                [(start_node, 0.0, 0.0)], goals, width, ident, block_dest=True, finish=None,
+                block_ids=block_ids, allow_along=allow_along, avoid_nodes=avoid_nodes)
+            if found is None:
+                continue
+            nodes, links, cost = found
+            return self._assemble(place, ident, nodes, links, cost, {}, direction="out")
+        return None
+
     def to_stand(self, start_node: int, stand: Union[AptStand, str], *,
-                 width: str = "", arrival_runway: str = "") -> Optional[TaxiRoute]:
+                 width: str = "", arrival_runway: str = "", avoid_nodes=()) -> Optional[TaxiRoute]:
         """Узел сети (сход с ВПП) → стоянка. Вдоль полосы прибытия не едем, пересечь её можно."""
         place = self._resolve_stand(stand)
         if place is None or start_node not in self.network.nodes:
@@ -346,7 +370,7 @@ class TaxiRouter:
                 found = self._search(
                     [(start_node, 0.0, 0.0)], {node.node_id for node in pool}, width, ident,
                     block_dest=False, finish=(place.lat, place.lon), block_ids=set(),
-                    allow_along=allow_along)
+                    allow_along=allow_along, avoid_nodes=avoid_nodes)
                 if found is None:
                     continue
                 nodes, links, cost = found
@@ -614,7 +638,8 @@ class TaxiRouter:
 
     def _search(self, starts: Sequence[Tuple[int, float, float]], goals: Set[int], width: str,
                 dest: str, block_dest: bool, finish: Optional[Tuple[float, float]],
-                block_ids: Set[int], allow_along: bool = False
+                block_ids: Set[int], allow_along: bool = False,
+                avoid_nodes=(),
                 ) -> Optional[Tuple[List[int], List[TaxiLink], float]]:
         """``starts`` — (узел, реальная цена подвода, метры до узла).
 
@@ -622,6 +647,7 @@ class TaxiRouter:
         из нескольких достижимых узлов берётся ближайший к стоянке. На заруливании
         та же добавка висит на последнем прямом участке до стоянки.
         """
+        blocked = {int(node_id) for node_id in (avoid_nodes or ())}
         if not starts or not goals:
             return None
         goal_pos = [
@@ -679,6 +705,8 @@ class TaxiRouter:
                     heapq.heappush(heap, (nxt_priority, counter, _VIRTUAL, False, nxt_priority))
                     counter += 1
             for link in self.network.outgoing(node_id):
+                if link.end_id in blocked and link.end_id not in goals:
+                    continue
                 if not self._usable(link, width, dest, on_runway, block_dest, block_ids,
                                     allow_along):
                     continue

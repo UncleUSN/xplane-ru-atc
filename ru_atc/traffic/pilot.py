@@ -14,7 +14,9 @@
 Шасси, закрылки, спойлеры, реверс и огни в ``pose_fields()`` не входят.
 Их даёт фаза и высота, кадр протокола собирает менеджер. Плавный ход
 створок делает плагин: мозг шлёт цель 0…1.
-``ground_hold`` и ``go_around`` — крючки для #32, дистанции там нет.
+``ground_hold`` и ``go_around`` — крючки диспетчера. Дистанцию, занятый
+узел и уход по занятости полосы ставит ``separation`` через
+``set_separation`` и ``go_around``.
 Списки точек набора, крейсера, снижения и захода приходят из траектории
 CIFP (#30), если схема нашлась. Ограничение скорости точки режет
 расписание, но не поднимает его выше 250 узлов ниже FL100.
@@ -515,6 +517,8 @@ class Pilot:
         self.record_commands = False
         self.commands: list[tuple[PilotPhase, KinematicCommand]] = []
         self.ground_hold = False
+        self.separation_hold = False
+        self.follow_gs_kt: float | None = None
         self.lineup_forced = False
         self.liftoff_m: float | None = None
         self.approach_heading_error = 0.0
@@ -563,8 +567,36 @@ class Pilot:
             self.waiting_for = None
 
     def set_ground_hold(self, held: bool) -> None:
-        """#32 останавливает борт на рулении. Фаза и курсор не двигаются."""
+        """Диспетчер останавливает борт на рулении. Фаза и курсор не двигаются."""
         self.ground_hold = bool(held)
+
+    def set_separation(self, *, hold: bool, follow_gs_kt: float | None = None) -> None:
+        """Эшелонирование: полная остановка или потолок путевой на рулении."""
+        self.separation_hold = bool(hold)
+        if follow_gs_kt is None:
+            self.follow_gs_kt = None
+        else:
+            self.follow_gs_kt = max(0.0, float(follow_gs_kt))
+
+    def replace_taxi_route(self, route: GroundRoute, *, arrival: bool) -> None:
+        """Перестроить оставшийся путь руления в обход занятых узлов."""
+        if arrival:
+            self.plan = replace(self.plan, taxi_in=route)
+        else:
+            self.plan = replace(self.plan, taxi_out=route)
+        if self.phase in (PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN, PilotPhase.PUSHBACK):
+            self._arm_phase(self.phase)
+
+    def taxi_target(self):
+        """Текущая точка руления или ``None``, если участок кончился."""
+        if self.phase not in (
+            PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN, PilotPhase.LINEUP,
+        ):
+            return None
+        return self._chase.current()
+
+    def held_on_ground(self) -> bool:
+        return self.ground_hold or self.separation_hold
 
     def go_around(self) -> bool:
         """Уход с захода или с ещё не приземлённой посадки.
@@ -693,7 +725,7 @@ class Pilot:
         if self._push_done and Clearance.TAXI in self._granted:
             self._enter(PilotPhase.TAXI_OUT)
             return
-        if self.ground_hold:
+        if self.held_on_ground():
             self._stop(dt, self.state.heading_deg)
             return
         if not self._push_aimed:
@@ -747,7 +779,7 @@ class Pilot:
             return
 
     def _taxi(self, dt: float, *, to_lineup: bool) -> None:
-        if self.ground_hold:
+        if self.held_on_ground():
             self._stop(dt, self.state.heading_deg)
             return
         if self._chase.holding:
@@ -769,7 +801,8 @@ class Pilot:
             self._stop(dt, self.state.heading_deg)
             return
         segment = self._taxi_segment(point)
-        self._fly(dt, self._speed(segment, lat=point.lat, lon=point.lon, airborne=False))
+        command = self._speed(segment, lat=point.lat, lon=point.lon, airborne=False)
+        self._fly(dt, self._capped_taxi(command))
         self._chase.observe(self.state.lat, self.state.lon, self.state.gs_kt, self.state.track_deg)
 
     def _taxi_segment(self, point: RoutePoint) -> SpeedSegment:
@@ -812,7 +845,7 @@ class Pilot:
         if self._lined and Clearance.TAKEOFF in self._granted:
             self._enter(PilotPhase.TAKEOFF)
             return
-        if self.ground_hold:
+        if self.held_on_ground():
             self._stop(dt, self.state.heading_deg)
             return
         state = self.state
@@ -820,7 +853,9 @@ class Pilot:
         point = self.plan.lineup
         dist = meters(state.lat, state.lon, point.lat, point.lon)
         error = angle_diff(state.heading_deg, runway.heading_deg)
-        if dist > 70.0 and self.t - self.phase_started < LINEUP_FORCE_S:
+        # Удержание на исполнительном может длиться дольше LINEUP_FORCE_S.
+        # Пока точка далеко, продолжаем руление, а не замираем с выровненным курсом.
+        if dist > 70.0:
             self._fly(dt, self._speed(SpeedSegment.TAXI_SLOW, lat=point.lat, lon=point.lon, airborne=False))
         else:
             if self.t - self.phase_started >= LINEUP_FORCE_S and error > LINEUP_ALIGN_DEG:
@@ -986,6 +1021,12 @@ class Pilot:
         if knots != target.knots:
             target = SpeedTarget(knots, target.kind)
         return command_with_speed(target, **kwargs)
+
+    def _capped_taxi(self, command: KinematicCommand) -> KinematicCommand:
+        cap = self.follow_gs_kt
+        if cap is None or command.gs_kt is None or command.gs_kt <= cap:
+            return command
+        return replace(command, gs_kt=cap)
 
     def _stop(self, dt: float, heading: float) -> None:
         self._fly(dt, KinematicCommand(gs_kt=0.0, heading_deg=heading, airborne=False))

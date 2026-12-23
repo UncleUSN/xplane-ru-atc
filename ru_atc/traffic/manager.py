@@ -4,6 +4,9 @@
 пользователя в Web API. Без сокета ``tick`` только двигает борта —
 headless-прогон. С ``PluginLink`` первый тик шлёт ``spawn``, дальше
 ``update``, ``remove`` снимает борт. ``t_s`` в кадр не кладётся.
+
+Перед шагом ``Separation`` смотрит все борта и самолёт игрока: на земле
+держит дистанцию и узлы, на финале уводит на второй круг.
 """
 from __future__ import annotations
 
@@ -15,6 +18,14 @@ from typing import Callable
 from .kinematics import Wind, load_performance
 from .pilot import Pilot, PilotPhase, PilotPlan
 from .plugin_link import PluginLink, load_constants
+from .separation import (
+    Separation,
+    SeparationConfig,
+    TrafficContact,
+    _player_present,
+    player_from_sim,
+    separation_from_traffic,
+)
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +45,11 @@ class TrafficManager:
         wind: Wind | None = None,
         clock: Callable[[], float] | None = None,
         hz: float | None = None,
+        traffic: dict | None = None,
+        separation: SeparationConfig | None = None,
+        taxi_network=None,
+        runways=None,
+        taxi_router=None,
     ) -> None:
         self.link = link
         self.wind = wind if wind is not None else Wind.calm()
@@ -42,6 +58,11 @@ class TrafficManager:
         self.hz = default_hz if hz is None else float(hz)
         if not 1.0 <= self.hz <= 30.0:
             raise ValueError("частота тика вне 1..30 Гц")
+        config = separation if separation is not None else separation_from_traffic(traffic)
+        self.separation = Separation(
+            config, taxi_network=taxi_network, runways=runways or (), taxi_router=taxi_router,
+        )
+        self._player: TrafficContact | None = None
         self._pilots: dict[str, Pilot] = {}
         self._spawned: set[str] = set()
         self._lock = threading.Lock()
@@ -53,6 +74,22 @@ class TrafficManager:
         """Один вектор на все борта. Направление FROM, скорость в узлах."""
         with self._lock:
             self.wind = wind
+
+    def set_player(self, state) -> None:
+        """Снимок самолёта игрока. ``None`` снимает участника."""
+        with self._lock:
+            self._player = None if state is None else player_from_sim(state)
+
+    def set_player_contact(self, contact: TrafficContact | None) -> None:
+        """Готовый снимок игрока для headless-теста."""
+        with self._lock:
+            if contact is not None and not _player_present(contact):
+                contact = None
+            self._player = contact
+
+    def set_taxi_network(self, taxi_network) -> None:
+        with self._lock:
+            self.separation.set_taxi_network(taxi_network)
 
     def add(self, pilot: Pilot) -> None:
         with self._lock:
@@ -77,11 +114,22 @@ class TrafficManager:
                 return
             wind = self.wind
             pilots = list(self._pilots.values())
-            for pilot in pilots:
-                pilot.kinematics.wind = wind
-                if step > 0.0:
-                    pilot.step(step)
-                self._publish(pilot)
+            # Эшелонирование чаще шага менеджера: за секунду на 20 узлах
+            # два борта съедают больше пузыря, чем оставляют тесты на касание.
+            left = step
+            while left > 1e-12:
+                part = min(0.25, left)
+                self.separation.apply(pilots, self._player, part)
+                for pilot in pilots:
+                    pilot.kinematics.wind = wind
+                    if part > 0.0:
+                        pilot.step(part)
+                    self._publish(pilot)
+                left -= part
+            if step == 0.0:
+                self.separation.apply(pilots, self._player, 0.0)
+                for pilot in pilots:
+                    self._publish(pilot)
 
     def remove(self, ident: str) -> None:
         with self._lock:
