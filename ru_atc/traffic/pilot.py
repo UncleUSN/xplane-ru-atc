@@ -11,8 +11,9 @@
 Выталкивание — медленная положительная путевая вдоль носа. Заднего хода
 нет: в начале фазы нос один раз ставится на первое плечо, как тягач.
 
-Шасси, закрылки и огни в ``pose_fields()`` не входят. Их даёт фаза, кадр
-протокола собирает менеджер. Спойлеры, реверс и плавность — задача #31.
+Шасси, закрылки, спойлеры, реверс и огни в ``pose_fields()`` не входят.
+Их даёт фаза и высота, кадр протокола собирает менеджер. Плавный ход
+створок делает плагин: мозг шлёт цель 0…1.
 ``ground_hold`` и ``go_around`` — крючки для #32, дистанции там нет.
 Списки точек набора, крейсера, снижения и захода приходят из траектории
 CIFP (#30), если схема нашлась. Ограничение скорости точки режет
@@ -60,13 +61,19 @@ _CALLSIGN = re.compile(r"^[A-Z0-9]{1,8}$")
 _ICAO = re.compile(r"^[A-Z0-9]{2,4}$")
 _AIRLINE = re.compile(r"^[A-Z0-9]{3}$")
 
-# Закрылки — доля 0..1, не градусы. Плавный ход до этой цели делает #31.
+# Закрылки — доля 0..1, не градусы. Плавный ход до этой цели делает плагин.
 FLAPS_TAKEOFF = 0.4
 FLAPS_APPROACH = 0.5
 FLAPS_LANDING = 1.0
-GEAR_UP_AGL_FT = 50.0
 FLAPS_UP_AGL_FT = 1000.0
 LANDING_LIGHTS_FT = 10000.0
+# Отрыв в кинематике ставит вертикаль не ниже 100 фут/мин: это и есть набор.
+POSITIVE_CLIMB_FPM = 100.0
+# Реверс после касания, пока пробег быстрее руления.
+REVERSE_UNTIL_KT = 30.0
+# Снижение круче этого — воздушные тормоза, иначе они не нужны.
+SPEEDBRAKE_DESCENT_FPM = -1000.0
+SPEEDBRAKE_DESCENT = 0.6
 # Захват точки. В воздухе шаг 0.25 с на 250 узлах — около 30 м, пузырь больше.
 AIR_CAPTURE_M = 550.0
 AIR_PASS_M = 1600.0
@@ -247,12 +254,14 @@ class PilotPlan:
 
 @dataclass(frozen=True, slots=True)
 class Surfaces:
-    """Механизация и огни кадра. Спойлеры и реверс пока нули: это #31."""
+    """Механизация и огни кадра. Доли 0…1 — цель, плагин ведёт к ней плавно."""
 
     gear: float
     flaps: float
     lights: Lights
     spoilers: float = 0.0
+    speedbrakes: float = 0.0
+    slats: float = 0.0
     reverse: float = 0.0
 
 
@@ -351,22 +360,24 @@ class Chase:
 
 
 def presentation(phase: PilotPhase, state: KinematicState) -> Surfaces:
-    """Шасси, закрылки и огни этой фазы. Высота — футы MSL, как в кадре v1.
+    """Шасси, закрылки, спойлеры, реверс и огни этой фазы.
 
-    Стробы с исполнительного и в воздухе. Посадочные ниже 10 000 футов
-    на ВПП и в воздухе. Рулёжные — на рулении и буксировке, не на полосе.
-    Шасси убираются после отрыва и выпускаются на заходе. Закрылки взлётные
-    до 1000 футов над землёй, посадочные на заходе и быстром пробеге.
+    Высота — футы MSL, как в кадре v1. Стробы с исполнительного и в воздухе.
+    Посадочные ниже 10 000 футов на ВПП и в воздухе. Рулёжные — на рулении
+    и буксировке, не на полосе. Шасси убираются после отрыва при наборе
+    и выпускаются на заходе. Закрылки взлётные до 1000 футов над землёй,
+    посадочные на заходе и быстром пробеге. Спойлеры — после касания,
+    воздушные тормоза — на крутом снижении. Реверс — после касания,
+    пока скорость выше рулёжной.
     """
     agl = state.alt_ft - state.ground_ft
     airborne = not state.on_ground
     gear = 1.0
-    if phase in (PilotPhase.CRUISE, PilotPhase.DESCENT):
-        gear = 0.0
-    elif phase is PilotPhase.CLIMB and agl >= GEAR_UP_AGL_FT:
-        gear = 0.0
-    elif phase is PilotPhase.TAKEOFF and airborne and agl >= GEAR_UP_AGL_FT:
-        gear = 0.0
+    if airborne and phase not in (PilotPhase.APPROACH, PilotPhase.LANDING):
+        if phase is PilotPhase.TAKEOFF:
+            gear = 0.0 if state.vs_fpm >= POSITIVE_CLIMB_FPM else 1.0
+        else:
+            gear = 0.0
 
     flaps = 0.0
     if phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF) or (
@@ -378,15 +389,30 @@ def presentation(phase: PilotPhase, state: KinematicState) -> Surfaces:
     elif phase is PilotPhase.LANDING and (airborne or state.gs_kt > 40.0):
         flaps = FLAPS_LANDING
 
+    spoilers = 0.0
+    speedbrakes = 0.0
+    reverse = 0.0
+    if phase is PilotPhase.LANDING and state.on_ground:
+        spoilers = 1.0
+        speedbrakes = 1.0
+        if state.gs_kt > REVERSE_UNTIL_KT:
+            reverse = 1.0
+    elif phase is PilotPhase.DESCENT and state.vs_fpm <= SPEEDBRAKE_DESCENT_FPM:
+        speedbrakes = SPEEDBRAKE_DESCENT
+
     on_runway = phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING)
-    slow_roll = phase is PilotPhase.LANDING and state.on_ground and state.gs_kt < 30.0
+    slow_roll = phase is PilotPhase.LANDING and state.on_ground and state.gs_kt < REVERSE_UNTIL_KT
     taxi_light = phase in (PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN) or slow_roll
     landing = False
     strobe = False
     if not slow_roll and (airborne or on_runway):
         strobe = True
         landing = state.alt_ft < LANDING_LIGHTS_FT
-    return Surfaces(gear, flaps, Lights(taxi_light, landing, True, strobe, True))
+    slats = flaps
+    return Surfaces(
+        gear, flaps, Lights(taxi_light, landing, True, strobe, True),
+        spoilers=spoilers, speedbrakes=speedbrakes, slats=slats, reverse=reverse,
+    )
 
 
 def with_taxi_routes(plan: PilotPlan, *, departure=None, arrival=None) -> PilotPlan:
@@ -579,8 +605,8 @@ class Pilot:
     def protocol_fields(self, *, spawn: bool) -> dict:
         """Кадр ``spawn`` или ``update`` v1. ``t_s`` нет: это не часы сценария.
 
-        Поза — из кинематики. Шасси, закрылки, огни и нули спойлеров с реверсом
-        добавляет фаза: в ``pose_fields()`` их нет.
+        Поза — из кинематики. Шасси, закрылки, спойлеры, тормоза, реверс
+        и огни добавляет фаза: в ``pose_fields()`` их нет.
         """
         state = self.state
         surf = self.surfaces
@@ -589,6 +615,8 @@ class Pilot:
         body["gear"] = surf.gear
         body["flaps"] = surf.flaps
         body["spoilers"] = surf.spoilers
+        body["speedbrakes"] = surf.speedbrakes
+        body["slats"] = surf.slats
         body["reverse"] = surf.reverse
         body["lights"] = surf.lights.as_dict()
         if spawn:

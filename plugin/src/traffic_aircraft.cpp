@@ -43,6 +43,7 @@ void TrafficAircraft::Apply(const RenderPose& pose) {
     // и он равен on_ground: на земле борт поднимается до рельефа, в воздухе нет.
     SetOnGrnd(pose.on_ground);
     bClampToGround = pose.on_ground;
+    // SamplePose уже довёл доли до промежуточного значения. Сюда прыжок цели не попадает.
     SetGearRatio(static_cast<float>(pose.gear));
     SetFlapRatio(static_cast<float>(pose.flaps));
     SetSpoilerRatio(static_cast<float>(pose.spoilers));

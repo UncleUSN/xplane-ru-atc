@@ -30,6 +30,15 @@ constexpr int kCslNamesMax = 32;
 constexpr int kCslNameMaxLen = 64;
 constexpr double kHeartbeatTimeoutS = 3.0;
 constexpr double kHoldAfterS = 0.5;
+// Доли 0…1 в секунду сим-времени. Шасси около 8 с, закрылки около 5 с.
+constexpr double kGearRate = 0.12;
+constexpr double kFlapRate = 0.20;
+constexpr double kSlatRate = 0.25;
+constexpr double kSpoilerRate = 0.80;
+constexpr double kSpeedbrakeRate = 0.50;
+constexpr double kThrustRate = 0.40;
+constexpr double kReverseRate = 0.50;
+constexpr double kNoseWheelRateDeg = 40.0;
 constexpr double kStatusPeriodS = 1.0;
 constexpr double kTcasRetryS = 1.0;
 constexpr std::uint64_t kSeqModulus = 4294967296ull;
