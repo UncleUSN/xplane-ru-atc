@@ -139,9 +139,15 @@ def ground_route_from_taxi(route) -> GroundRoute:
     chosen = raw_points[start:] or raw_points
     points = tuple(_point_of(raw) for raw in chosen)
     holds: list[RoutePoint] = []
+    # Сначала hold_shorts с именем ВПП: иначе дедуп оставляет роль «hold»
+    # с точки маршрута и диспетчер говорит «стоп перед ВПП HOLD».
+    for raw in getattr(route, "hold_shorts", ()) or ():
+        point = _point_of(raw)
+        runway = str(getattr(raw, "runway", "") or "").strip()
+        if runway:
+            point = RoutePoint(point.lat, point.lon, runway, point.alt_ft)
+        holds.append(point)
     for raw in chosen:
         if str(getattr(raw, "role", "")) == "hold":
             holds.append(_point_of(raw))
-    for raw in getattr(route, "hold_shorts", ()) or ():
-        holds.append(_point_of(raw))
     return GroundRoute(points, _dedupe(holds))
