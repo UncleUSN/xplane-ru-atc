@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -27,12 +28,11 @@ from ..traffic.separation import (
     FINAL_WINDOW_KM,
     PLAYER_IDENT,
     RUNWAY_DEFAULT_LENGTH_M,
+    RUNWAY_HALF_WIDTH_M,
     RunwayStrip,
     TrafficContact,
     _near_strip,
     _on_final,
-    _runway_family,
-    _same_runway,
 )
 from .phraseology import taxiway_words
 
@@ -48,6 +48,8 @@ MIN_EXIT_M = 700.0
 MAX_EXIT_MARGIN_M = 250.0
 # Поперечный сход с осевой — полоса свободна.
 VACATE_LATERAL_M = 55.0
+# Предварительный UUEE стоит ~61 м от порога на осевой: дальше этого HOLD уже на ВПП.
+HOLD_PAST_M = 120.0
 
 ROLE_DEPARTURE = "departure"
 ROLE_ARRIVAL = "arrival"
@@ -77,12 +79,68 @@ def _clean_runway(rwy: str) -> str:
     return str(rwy or "").strip().upper().replace(" ", "")
 
 
+_OPPOSITE_SIDE = {"L": "R", "R": "L"}
+_RUNWAY_IDENT = re.compile(r"^(\d{2})([LRCWST]?)$")
+
+
+def _split_runway(name: str) -> Tuple[Optional[int], str]:
+    text = _clean_runway(name)
+    match = _RUNWAY_IDENT.match(text)
+    if match is None:
+        return None, text
+    number = int(match.group(1))
+    if number < 1 or number > 36:
+        return None, text
+    return number, match.group(2)
+
+
+def _canonical_end(name: str) -> str:
+    """Меньший номер конца: 24R → 06L, 24L → 06R, 24C → 06C."""
+    number, side = _split_runway(name)
+    if number is None:
+        return _clean_runway(name)
+    if number > 18:
+        number -= 18
+        side = _OPPOSITE_SIDE.get(side, side)
+    return f"{number:02d}{side}"
+
+
 def runway_family(name: str) -> str:
-    return _runway_family(_clean_runway(name))
+    """Одна лента: 06L/24R, 06R/24L, 06C/24C. Параллельные не смешиваются."""
+    canon = _canonical_end(name)
+    number, side = _split_runway(canon)
+    if number is None:
+        return canon
+    other = number + 18 if number <= 18 else number - 18
+    other_side = _OPPOSITE_SIDE.get(side, side)
+    return f"{number:02d}{side}/{other:02d}{other_side}"
 
 
 def same_runway(left: str, right: str) -> bool:
-    return _same_runway(left, right)
+    a = _clean_runway(left)
+    b = _clean_runway(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    left_n, left_s = _split_runway(a)
+    right_n, right_s = _split_runway(b)
+    if left_n is None or right_n is None:
+        return False
+    if left_n == right_n:
+        return left_s == right_s
+    if (left_n - right_n) % 36 != 18:
+        return False
+    return _OPPOSITE_SIDE.get(left_s, left_s) == right_s
+
+
+def _edge_runway_idents(name: str) -> Tuple[str, ...]:
+    found: List[str] = []
+    for part in str(name or "").replace(",", "/").split("/"):
+        ident = _clean_runway(part)
+        if ident and ident not in found:
+            found.append(ident)
+    return tuple(found)
 
 
 def strips_from_apt(airport) -> Tuple[RunwayStrip, ...]:
@@ -133,6 +191,11 @@ def strips_from_cache_rows(rows: Iterable) -> Tuple[RunwayStrip, ...]:
             row["opposite"] if not hasattr(row, "opposite") else (row.opposite or "")
         )
         other = by_ident.get(opposite)
+        if other is None:
+            for other_ident, other_row in by_ident.items():
+                if other_ident != ident and same_runway(other_ident, ident):
+                    other = other_row
+                    break
         found[family] = RunwayStrip(
             ident, lat, lon, heading, length_m=length,
             opposite_lat=None if other is None else float(
@@ -182,10 +245,15 @@ def exit_taxiway(
         if getattr(edge, "kind", "") != "runway":
             continue
         name = str(getattr(edge, "name", "") or "")
-        compact = name.replace(" ", "").upper()
-        ends = [part for part in family.split("/") if part]
-        if ends and not any(part in compact for part in ends):
-            continue
+        idents = _edge_runway_idents(name)
+        if idents:
+            if not any(same_runway(ident, runway) or runway_family(ident) == family for ident in idents):
+                continue
+        else:
+            compact = name.replace(" ", "").upper()
+            ends = [part for part in family.split("/") if part]
+            if ends and not any(part == compact or compact == part for part in ends):
+                continue
         runway_nodes.add(int(edge.start_id))
         runway_nodes.add(int(edge.end_id))
     if not runway_nodes:
@@ -298,6 +366,7 @@ class SequenceAircraft:
     joined_at: float = 0.0
     requested: bool = False
     occupying: bool = False
+    reserved: bool = False
     gone: bool = False
 
     @property
@@ -473,8 +542,10 @@ class RunwaySequencer:
         )
         with self._lock:
             prev = self._aircraft.get(craft.ident)
-            if requested is None and prev is not None:
-                craft.requested = prev.requested
+            if requested is None:
+                craft.requested = _infer_pilot_requested(pilot, arrival=arrival)
+            if prev is not None:
+                craft.reserved = prev.reserved
             if phase is PilotPhase.CLIMB and prev is not None and prev.role == ROLE_ARRIVAL:
                 # Уход на второй круг: из посадочной очереди выходит.
                 craft.role = ROLE_ARRIVAL
@@ -511,6 +582,27 @@ class RunwaySequencer:
             if item is None:
                 return
             item.requested = False
+            item.reserved = False
+
+    def reserve(self, ident: str) -> None:
+        """Закрепить полосу за бортом после исполнительного, взлёта или посадки."""
+        with self._lock:
+            item = self._aircraft.get(str(ident))
+            if item is None:
+                return
+            item.reserved = True
+            item.requested = True
+
+    def release_reservation(self, ident: str) -> None:
+        with self._lock:
+            item = self._aircraft.get(str(ident))
+            if item is None:
+                return
+            item.reserved = False
+
+    def runway_reserved(self, runway: str, *, ignore: str = "") -> bool:
+        with self._lock:
+            return self._reservation(runway, ignore=ignore) is not None
 
     def slot(self, ident: str, runway: str = "") -> Optional[SequenceSlot]:
         with self._lock:
@@ -580,15 +672,15 @@ class RunwaySequencer:
                 craft.icao_type = prev.icao_type
             if not craft.callsign:
                 craft.callsign = prev.callsign
+            if not craft.reserved:
+                craft.reserved = prev.reserved
         strip = self._strip(craft.runway)
         if strip is not None:
             craft.distance_m = meters(craft.lat, craft.lon, strip.lat, strip.lon)
             # Предварительный у порога ещё не занимает полосу: иначе очередь
-            # считает hold short выездом на ВПП.
-            if craft.stage == STAGE_HOLD:
-                craft.occupying = False
-            else:
-                craft.occupying = self._occupies(craft, strip)
+            # считает hold short выездом на ВПП. На полотне борт занимает ВПП
+            # даже если фаза ещё «предварительный».
+            craft.occupying = self._occupies(craft, strip)
             if craft.occupying and craft.on_ground:
                 if craft.role == ROLE_ARRIVAL or craft.stage in (STAGE_LANDING, STAGE_VACATING):
                     craft.stage = STAGE_VACATING if craft.gs_kt < 40.0 else STAGE_LANDING
@@ -635,14 +727,26 @@ class RunwaySequencer:
     def _occupies(self, craft: SequenceAircraft, strip: RunwayStrip) -> bool:
         if not craft.on_ground:
             return False
-        if craft.stage == STAGE_HOLD:
-            return False
         contact = _as_contact(craft)
         if craft.runway and not same_runway(craft.runway, strip.name):
             # На земле без своей полосы всё равно смотрим геометрию ленты.
             if craft.role:
                 return False
+        if craft.stage == STAGE_HOLD and not craft.reserved:
+            # Предварительный у UUEE лежит на осевой у порога: занимаем полосу
+            # только когда борт уже ушёл вглубь полотна.
+            return self._on_pavement(craft, strip, min_along=HOLD_PAST_M)
         return _near_strip(contact, strip)
+
+    def _on_pavement(
+        self, craft: SequenceAircraft, strip: RunwayStrip, *, min_along: float = 0.0,
+    ) -> bool:
+        other_lat, other_lon = strip.other_end()
+        along, cross = _along_cross(
+            craft.lat, craft.lon, strip.lat, strip.lon, other_lat, other_lon,
+        )
+        length = max(strip.length_m, meters(strip.lat, strip.lon, other_lat, other_lon))
+        return min_along <= along <= length and abs(cross) <= RUNWAY_HALF_WIDTH_M
 
     def _on_short_final(self, craft: SequenceAircraft, strip: RunwayStrip) -> bool:
         if craft.on_ground or craft.role != ROLE_ARRIVAL:
@@ -667,7 +771,7 @@ class RunwaySequencer:
         if craft.runway and runway and not same_runway(craft.runway, runway):
             if not craft.occupying:
                 return False
-        if craft.occupying:
+        if craft.occupying or craft.reserved:
             return True
         if not craft.requested:
             return False
@@ -686,17 +790,23 @@ class RunwaySequencer:
             if self._in_queue(item, runway)
         ]
         occupant = self._occupant(runway)
+        reserved = [
+            item for item in members
+            if item.reserved and (occupant is None or item.ident != occupant.ident)
+        ]
+        reserved.sort(key=lambda item: (item.joined_at, item.ident))
         arrivals = [
             item for item in members
             if item.role == ROLE_ARRIVAL and not item.occupying and not item.on_ground
+            and not item.reserved
         ]
         departures = [
             item for item in members
-            if item.role == ROLE_DEPARTURE and not item.occupying
+            if item.role == ROLE_DEPARTURE and not item.occupying and not item.reserved
         ]
         others = [
             item for item in members
-            if item not in arrivals and item not in departures and (
+            if item not in arrivals and item not in departures and item not in reserved and (
                 occupant is None or item.ident != occupant.ident
             )
         ]
@@ -705,6 +815,7 @@ class RunwaySequencer:
         ordered: List[SequenceAircraft] = []
         if occupant is not None:
             ordered.append(occupant)
+        ordered.extend(reserved)
         # Короткая прямая всегда раньше вылета.
         short = []
         rest_arr = []
@@ -752,6 +863,21 @@ class RunwaySequencer:
         busy.sort(key=lambda item: (item.joined_at, item.ident))
         return busy[0]
 
+    def _reservation(self, runway: str, *, ignore: str = "") -> Optional[SequenceAircraft]:
+        held: List[SequenceAircraft] = []
+        for item in self._aircraft.values():
+            if ignore and item.ident == ignore:
+                continue
+            if not item.reserved:
+                continue
+            if item.runway and runway and not same_runway(item.runway, runway):
+                continue
+            held.append(item)
+        if not held:
+            return None
+        held.sort(key=lambda item: (item.joined_at, item.ident))
+        return held[0]
+
     def _slot(self, item: SequenceAircraft, runway: str) -> SequenceSlot:
         ordered = self._ordered(runway)
         idents = [craft.ident for craft in ordered]
@@ -761,6 +887,7 @@ class RunwaySequencer:
             number = len(idents) + 1
         ahead = ordered[number - 2] if number >= 2 and number - 2 < len(ordered) else None
         occupant = self._occupant(runway, ignore=item.ident)
+        reserved = self._reservation(runway, ignore=item.ident)
         strip = self._strip(runway)
         short = False
         if strip is not None:
@@ -768,7 +895,7 @@ class RunwaySequencer:
                 craft.ident != item.ident and self._on_short_final(craft, strip)
                 for craft in self._aircraft.values()
             )
-        busy = occupant is not None
+        busy = occupant is not None or reserved is not None
         first = number == 1
         may_lineup = (
             item.role == ROLE_DEPARTURE
@@ -786,10 +913,17 @@ class RunwaySequencer:
             and item.stage in (STAGE_LINEUP, STAGE_TAKEOFF, STAGE_OCCUPY)
         )
         # На исполнительном полоса уже «своя»: occupant ignore себя, busy ложь.
+        # Короткая прямая не запирает уже выехавший борт: иначе взлёт и посадка
+        # ждут друг друга.
         if item.occupying and item.role == ROLE_DEPARTURE:
-            may_takeoff = (not busy) and (not short) and item.stage in (
+            may_takeoff = (not busy) and item.stage in (
                 STAGE_LINEUP, STAGE_TAKEOFF, STAGE_OCCUPY,
             )
+            may_lineup = False
+        elif item.reserved and item.role == ROLE_DEPARTURE and item.stage in (
+            STAGE_LINEUP, STAGE_TAKEOFF, STAGE_OCCUPY,
+        ):
+            may_takeoff = not busy
             may_lineup = False
         dist_ok = item.distance_m <= LANDING_CLEAR_M or item.stage in (STAGE_FINAL, STAGE_APPROACH)
         may_land = (
@@ -800,6 +934,8 @@ class RunwaySequencer:
             and not item.on_ground
             and dist_ok
         )
+        if item.reserved and item.role == ROLE_ARRIVAL and not item.on_ground:
+            may_land = (not busy) and dist_ok
         wait = not (may_lineup or may_takeoff or may_land) and (
             item.requested or item.occupying
         )
@@ -859,6 +995,26 @@ def _as_contact(craft: SequenceAircraft) -> TrafficContact:
         is_player=craft.is_player,
         vacating=craft.stage in (STAGE_LANDING, STAGE_VACATING),
     )
+
+
+def _infer_pilot_requested(pilot, *, arrival: bool) -> bool:
+    """Очередь без явного запроса: борт на прямой, пробеге или у предварительного."""
+    from ..traffic.pilot import Clearance, PilotPhase
+
+    phase = pilot.phase
+    if arrival:
+        if phase in (PilotPhase.TAXI_IN, PilotPhase.ARRIVED):
+            return False
+        if phase is PilotPhase.CLIMB:
+            return False
+        return phase in (PilotPhase.APPROACH, PilotPhase.LANDING, PilotPhase.DESCENT)
+    if phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF) and pilot.state.on_ground:
+        return True
+    if phase is PilotPhase.TAXI_OUT and (
+        pilot.waiting_for is Clearance.LINEUP or getattr(pilot._chase, "holding", False)
+    ):
+        return True
+    return False
 
 
 def _stage_from_pilot(pilot, *, arrival: bool) -> str:

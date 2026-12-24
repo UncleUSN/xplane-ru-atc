@@ -126,6 +126,7 @@ class ApproachAtc:
         auto_respond: bool = False,
         clock_start: float = 0.0,
         fixes: Optional[Dict[str, RoutePoint]] = None,
+        sequencer=None,
     ) -> None:
         self.bus = bus
         self.freq = float(freq)
@@ -147,6 +148,7 @@ class ApproachAtc:
         }
         self._lock = threading.RLock()
         self._deferred: List[Tuple] = []
+        self.sequencer = sequencer
 
     @classmethod
     def from_airspace(
@@ -641,6 +643,8 @@ class ApproachAtc:
     def _observe(self) -> None:
         for flight in list(self.flights.values()):
             self._observe_flight(flight)
+            if self.sequencer is not None:
+                self.sequencer.observe_pilot(flight.pilot)
 
     def _flush_radio(self) -> None:
         # Сначала отложенное указание, потом автопередача: иначе «работайте»

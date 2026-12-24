@@ -270,6 +270,8 @@ class TowerAtc:
             flight.lineup_cleared = True
             flight.pilot.grant(Clearance.LINEUP)
             flight.sequence_wait = ""
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("lineup", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, занимайте исполнительный старт ВПП {{rwy:{flight.runway}}}",
@@ -291,6 +293,8 @@ class TowerAtc:
             flight.takeoff_cleared = True
             flight.sequence_wait = ""
             flight.pilot.grant(Clearance.TAKEOFF)
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("takeoff", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, ВПП {{rwy:{flight.runway}}}, взлёт разрешаю",
@@ -316,6 +320,8 @@ class TowerAtc:
             flight.landing_cleared = True
             flight.sequence_wait = ""
             flight.pilot.grant(Clearance.LANDING)
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("landing", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, ВПП {{rwy:{flight.runway}}}, посадку разрешаю",
@@ -802,12 +808,12 @@ class TowerAtc:
 
     def _ensure_strips(self, pilot: Pilot) -> None:
         seq = self.sequencer
-        if seq is None or seq.strips:
+        if seq is None:
             return
         dep = pilot.plan.departure_runway
         arr = pilot.plan.arrival_runway
-        strips = []
-        seen = set()
+        strips = list(seq.strips)
+        seen = {runway_family(strip.name) for strip in strips}
         for runway, other in ((dep, arr), (arr, dep)):
             family = runway_family(runway.name)
             if family in seen:
@@ -847,6 +853,15 @@ class TowerAtc:
             seq.join_departure(flight.ident, runway=flight.runway)
         elif not requested:
             seq.leave_queue(flight.ident)
+        reserved = bool(
+            flight.landing_cleared or flight.lineup_cleared or flight.takeoff_cleared
+        ) and not flight.reported_vacated
+        if flight.pilot.phase is PilotPhase.CLIMB and flight.arrival:
+            reserved = False
+        if reserved:
+            seq.reserve(flight.ident)
+        elif not requested:
+            seq.release_reservation(flight.ident)
 
     def _join_departure(self, flight: TowerFlight) -> None:
         if self.sequencer is None:

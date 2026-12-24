@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ru_atc.ai.ground import GroundAtc
 from ru_atc.ai.sequence import (
     PLAYER_IDENT,
     ROLE_ARRIVAL,
@@ -14,6 +15,8 @@ from ru_atc.ai.sequence import (
     RunwaySequencer,
     SequenceAircraft,
     exit_taxiway,
+    same_runway,
+    strip_for,
     strips_from_apt,
 )
 from ru_atc.ai.tower import TowerAtc
@@ -441,7 +444,7 @@ def test_ai_two_arrivals_second_waits_then_lands():
     # Второй дальше от порога: сдвигаем назад по курсу, обратному посадке.
     from ru_atc.airspace import destination
     recip = (RUNWAY_HDG + 180.0) % 360.0
-    lat, lon = destination(second.state.lat, second.state.lon, recip, 4.0)
+    lat, lon = destination(second.state.lat, second.state.lon, recip, 10.0)
     second.kinematics.state.lat = lat
     second.kinematics.state.lon = lon
     atc = _tower(seq, auto=True)
@@ -490,39 +493,6 @@ def test_ai_departure_waits_for_short_final():
             assert not atc.flight("seq-dep").lineup_cleared or atc.flight("seq-fin").reported_vacated
     texts = " ".join(_norm(item.text) for item in atc.bus.journal())
     assert "ожидайте" in texts or atc.flight("seq-dep").sequence_wait
-
-
-def test_ai_go_around_releases_runway_for_next():
-    seq = _seq()
-    first = _pilot(_plan(ident="seq-ga1", callsign="AFL1234", airline="AFL", mode_s=1403005),
-                   phase=PilotPhase.APPROACH)
-    second = _pilot(
-        _plan(ident="seq-ga2", callsign="SBI25", airline="SBI", mode_s=1403006, icao_type="B738"),
-        phase=PilotPhase.APPROACH,
-    )
-    from ru_atc.airspace import destination
-    recip = (RUNWAY_HDG + 180.0) % 360.0
-    lat, lon = destination(second.state.lat, second.state.lon, recip, 3.5)
-    second.kinematics.state.lat = lat
-    second.kinematics.state.lon = lon
-    atc = _tower(seq, auto=False)
-    atc.add(first, runway="24C", arrival=True)
-    atc.add(second, runway="24C", arrival=True)
-    _until(atc, lambda: atc.flight("seq-ga1").requested_landing, limit=20)
-    _until(atc, lambda: atc.flight("seq-ga2").requested_landing, limit=20)
-    atc.issue_landing("seq-ga1")
-    with pytest.raises(ValueError, match="посадка"):
-        atc.issue_landing("seq-ga2")
-    atc.issue_go_around("seq-ga1")
-    assert first.phase is PilotPhase.CLIMB
-    atc.observe()
-    # После ухода очередь пересчитывается: второй может получить посадку,
-    # если полоса свободна.
-    slot = seq.slot("seq-ga2", "24C")
-    assert slot is not None
-    if seq.may_land("seq-ga2", "24C"):
-        atc.issue_landing("seq-ga2")
-        assert atc.flight("seq-ga2").landing_cleared
 
 
 def test_ai_vacate_instruction_uses_apt_taxiway():
@@ -619,6 +589,237 @@ def test_negative_dt_rejected():
     seq = _seq()
     with pytest.raises(ValueError, match="отрицательный"):
         seq.tick(-0.1)
+
+
+def test_same_runway_pairs_opposite_sides():
+    assert same_runway("06L", "24R")
+    assert same_runway("06R", "24L")
+    assert same_runway("06C", "24C")
+    assert not same_runway("24L", "24R")
+    assert not same_runway("06R", "24R")
+    strips = _strips()
+    apt = _apt()
+    for ident in ("24C", "24L", "24R", "06L", "06R", "06C"):
+        strip = strip_for(ident, strips)
+        actual = next(item for item in apt.runways if item.ident == ident)
+        assert strip is not None
+        assert strip.lat == pytest.approx(actual.lat)
+        assert strip.lon == pytest.approx(actual.lon)
+
+
+def test_exit_taxiway_stays_on_requested_runway():
+    network = _network()
+    strips = _strips()
+    assert exit_taxiway(network, "24C", strips=strips) == "B6"
+    assert exit_taxiway(network, "24L", strips=strips) not in ("B6", "B4", "")
+    assert exit_taxiway(network, "24R", strips=strips) not in ("B6", "G4", "")
+
+
+def test_hold_does_not_occupy_but_roll_onto_runway_does():
+    seq = _seq()
+    hold_lat, hold_lon = 55.97787828, 37.44093867
+    seq.observe_player(
+        _player_contact(lat=hold_lat, lon=hold_lon, heading=RUNWAY_HDG, on_ground=True),
+        runway="24C", role=ROLE_DEPARTURE, stage="hold",
+    )
+    assert not seq.aircraft(PLAYER_IDENT).occupying
+    from ru_atc.airspace import destination
+    lat, lon = destination(THR_24C[0], THR_24C[1], RUNWAY_HDG, 0.20)
+    seq.observe_player(
+        _player_contact(lat=lat, lon=lon, heading=RUNWAY_HDG, on_ground=True, gs=8),
+        runway="24C", role=ROLE_DEPARTURE, stage="hold",
+    )
+    assert seq.aircraft(PLAYER_IDENT).occupying
+    far_lat, far_lon, hdg = _final_point(3000.0)
+    seq.observe(SequenceAircraft(
+        ident="ai-arr", icao_type="A320", lat=far_lat, lon=far_lon, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.join_arrival("ai-arr", runway="24C")
+    assert seq.runway_busy("24C", ignore="ai-arr")
+    assert not seq.may_land("ai-arr", "24C")
+
+
+def test_opposite_ends_share_occupancy():
+    seq = _seq()
+    apt = _apt()
+    r06 = next(item for item in apt.runways if item.ident == "06L")
+    r24 = next(item for item in apt.runways if item.ident == "24R")
+    seq.observe(SequenceAircraft(
+        ident="dep", icao_type="A320", lat=r06.lat, lon=r06.lon,
+        heading_deg=r06.heading_true, on_ground=True, runway="06L",
+        role=ROLE_DEPARTURE, stage="lineup", requested=True,
+    ))
+    seq.join_departure("dep", runway="06L")
+    seq.reserve("dep")
+    from ru_atc.airspace import destination
+    recip = (r24.heading_true + 180.0) % 360.0
+    lat, lon = destination(r24.lat, r24.lon, recip, 3.0)
+    seq.observe(SequenceAircraft(
+        ident="arr", icao_type="B738", lat=lat, lon=lon, heading_deg=r24.heading_true,
+        on_ground=False, runway="24R", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.join_arrival("arr", runway="24R")
+    assert seq.runway_busy("24R")
+    assert not seq.may_land("arr", "24R")
+
+
+def test_landing_reservation_survives_distance_swap():
+    seq = _seq()
+    lat_a, lon_a, hdg = _final_point(5000.0)
+    lat_b, lon_b, _ = _final_point(6000.0)
+    seq.observe(SequenceAircraft(
+        ident="a", icao_type="A320", lat=lat_a, lon=lon_a, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.observe(SequenceAircraft(
+        ident="b", icao_type="B738", lat=lat_b, lon=lon_b, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.join_arrival("a", runway="24C")
+    seq.join_arrival("b", runway="24C")
+    seq.reserve("a")
+    lat_a2, lon_a2, _ = _final_point(4800.0)
+    lat_b2, lon_b2, _ = _final_point(4000.0)
+    seq.observe(SequenceAircraft(
+        ident="a", icao_type="A320", lat=lat_a2, lon=lon_a2, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.observe(SequenceAircraft(
+        ident="b", icao_type="B738", lat=lat_b2, lon=lon_b2, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    assert seq.slot("a", "24C").number == 1
+    assert seq.may_land("a", "24C")
+    assert not seq.may_land("b", "24C")
+
+
+def test_lined_up_departure_may_takeoff_with_short_final():
+    seq = _seq()
+    seq.observe(SequenceAircraft(
+        ident="dep", icao_type="A320", lat=THR_24C[0], lon=THR_24C[1],
+        heading_deg=RUNWAY_HDG, on_ground=True, runway="24C",
+        role=ROLE_DEPARTURE, stage="lineup", requested=True,
+    ))
+    seq.join_departure("dep", runway="24C")
+    seq.reserve("dep")
+    lat, lon, hdg = _final_point(2500.0)
+    seq.observe(SequenceAircraft(
+        ident="arr", icao_type="B738", lat=lat, lon=lon, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.join_arrival("arr", runway="24C")
+    assert seq.may_takeoff("dep", "24C")
+    assert not seq.may_land("arr", "24C")
+    assert not seq.may_lineup("dep", "24C")
+
+
+def test_observe_pilot_joins_arrival_without_explicit_request():
+    seq = _seq()
+    plan = _plan(ident="ai-obs", callsign="AFL9", airline="AFL", mode_s=1403099)
+    pilot = _pilot(plan, phase=PilotPhase.APPROACH)
+    craft = seq.observe_pilot(pilot)
+    assert craft.requested
+    assert seq.queue("24C")
+    far_lat, far_lon, hdg = _final_point(16000.0)
+    seq.observe_player(
+        _player_contact(lat=far_lat, lon=far_lon, heading=hdg, on_ground=False, gs=140, alt=2200),
+        runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    )
+    seq.join_arrival(PLAYER_IDENT, runway="24C")
+    assert seq.slot("ai-obs", "24C").number == 1
+    assert not seq.may_land(PLAYER_IDENT, "24C")
+    slot = seq.slot(PLAYER_IDENT, "24C")
+    assert slot is not None and slot.number == 2
+
+
+def test_observe_traffic_drops_missing_ai(cfg, airspace):
+    seq = _seq()
+    ctl = make_ctl(cfg, airspace, dep="UUEE", arr="UUEE")
+    ctl.attach_sequencer(seq)
+    lat, lon, hdg = _final_point(3000.0)
+    seq.observe(SequenceAircraft(
+        ident="gone", icao_type="A320", lat=lat, lon=lon, heading_deg=hdg,
+        on_ground=False, runway="24C", role=ROLE_ARRIVAL, stage="final", requested=True,
+    ))
+    seq.join_arrival("gone", runway="24C")
+    ctl.observe_traffic([])
+    assert seq.aircraft("gone") is None
+
+
+def test_player_repeat_ready_still_waits_then_clears(cfg, airspace):
+    seq = _seq()
+    ctl = make_ctl(cfg, airspace)
+    ctl.attach_sequencer(seq)
+    hold_lat, hold_lon = 55.97787828, 37.44093867
+    seq.observe(SequenceAircraft(
+        ident="ai-dep", icao_type="A320", lat=hold_lat, lon=hold_lon,
+        heading_deg=RUNWAY_HDG, on_ground=True, runway="24C",
+        role=ROLE_DEPARTURE, stage="hold", requested=True,
+    ))
+    seq.join_departure("ai-dep", runway="24C")
+    tower = sim(ctl, "tower")
+    ctl.update(tower)
+    ctl.flags["clearance"] = True
+    ctl.flags["taxi"] = True
+    first = tx(ctl.on_pilot("на предварительном, к взлёту готов", tower))
+    assert first and "ожидайте" in _norm(first[0].display)
+    assert not ctl.flags["takeoff"]
+    again = tx(ctl.on_pilot("к взлёту готов", tower))
+    assert again and "ожидайте" in _norm(again[0].display)
+    assert "номер два" in _norm(again[0].display)
+    seq.remove("ai-dep")
+    ctl.controlling = ctl.unit_of(ctl.dep, "tower")
+    later = ctl.update(sim(ctl, "tower", t=30))
+    blob = " ".join(_norm(item.display) for item in later if hasattr(item, "display"))
+    assert "взлет разрешаю" in blob
+    assert ctl.flags["takeoff"]
+
+
+def test_ground_cross_rejected_when_runway_busy():
+    seq = _seq()
+    seq.observe(SequenceAircraft(
+        ident="occ", icao_type="A320", lat=THR_24C[0], lon=THR_24C[1],
+        heading_deg=RUNWAY_HDG, on_ground=True, runway="24C",
+        role=ROLE_ARRIVAL, stage="landing", requested=True,
+    ))
+    seq.join_arrival("occ", runway="24C")
+    bus = RadioBus(clock=lambda: 0.0)
+    ground = GroundAtc(bus, sequencer=seq)
+    plan = _plan(ident="cross", callsign="AFL1", airline="AFL", mode_s=1403100)
+    pilot = _pilot(plan)
+    ground.add(pilot, runway="24C")
+    with pytest.raises(ValueError, match="занята"):
+        ground.issue_cross("cross", "24C")
+
+
+def test_ai_go_around_releases_runway_for_next():
+    seq = _seq()
+    first = _pilot(_plan(ident="seq-ga1", callsign="AFL1234", airline="AFL", mode_s=1403005),
+                   phase=PilotPhase.APPROACH)
+    second = _pilot(
+        _plan(ident="seq-ga2", callsign="SBI25", airline="SBI", mode_s=1403006, icao_type="B738"),
+        phase=PilotPhase.APPROACH,
+    )
+    from ru_atc.airspace import destination
+    recip = (RUNWAY_HDG + 180.0) % 360.0
+    lat, lon = destination(second.state.lat, second.state.lon, recip, 3.5)
+    second.kinematics.state.lat = lat
+    second.kinematics.state.lon = lon
+    atc = _tower(seq, auto=False)
+    atc.add(first, runway="24C", arrival=True)
+    atc.add(second, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("seq-ga1").requested_landing, limit=20)
+    _until(atc, lambda: atc.flight("seq-ga2").requested_landing, limit=20)
+    atc.issue_landing("seq-ga1")
+    with pytest.raises(ValueError, match="посадка"):
+        atc.issue_landing("seq-ga2")
+    atc.issue_go_around("seq-ga1")
+    assert first.phase is PilotPhase.CLIMB
+    atc.observe()
+    assert seq.may_land("seq-ga2", "24C")
+    atc.issue_landing("seq-ga2")
+    assert atc.flight("seq-ga2").landing_cleared
 
 
 def test_player_controller_cycle_without_sequencer_unchanged(cfg, airspace):

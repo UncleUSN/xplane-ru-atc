@@ -1560,6 +1560,8 @@ class Controller:
         self.flags["lineup"] = True
         self.tracker.lineup_cleared = True
         self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, занимайте исполнительный старт ВПП {{rwy:{self.dep_rwy.id}}}", s,
                        readback={"runway": self.dep_rwy.id})
 
@@ -1575,6 +1577,8 @@ class Controller:
         self.flags["lineup"] = self.flags["takeoff"] = True
         self.tracker.lineup_cleared = True
         self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, ВПП {{rwy:{self.dep_rwy.id}}}, {self.wind_tag(s)}, взлёт разрешаю", s,
                        readback={"runway": self.dep_rwy.id})
 
@@ -1713,6 +1717,8 @@ class Controller:
             return wait
         self.flags["landing"] = True
         self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, {self.wind_tag(s)}, ВПП {{rwy:{self.arr_rwy.id}}}, посадку разрешаю", s,
                        readback={"runway": self.arr_rwy.id})
 
@@ -2022,8 +2028,15 @@ class Controller:
         seq = self.sequencer
         if seq is None:
             return
+        seen = {"player"}
         for pilot in pilots or ():
             seq.observe_pilot(pilot)
+            ident = getattr(getattr(pilot, "plan", None), "ident", "")
+            if ident:
+                seen.add(str(ident))
+        for craft in seq.snapshot():
+            if craft.ident not in seen:
+                seq.remove(craft.ident)
 
     def _player_runway(self, s: SimState) -> str:
         if self.phase in (Phase.DESCENT, Phase.APPROACH, Phase.LANDING, Phase.TAXI_IN, Phase.ARRIVED):
@@ -2085,6 +2098,16 @@ class Controller:
             seq.join_arrival("player", runway=runway)
         elif requested:
             seq.join_departure("player", runway=runway)
+        reserved = bool(
+            (self.flags.get("landing") and not s.on_ground)
+            or ((self.flags.get("lineup") or self.flags.get("takeoff")) and s.on_ground)
+        )
+        craft = seq.aircraft("player")
+        occupying = bool(craft is not None and craft.occupying)
+        if reserved:
+            seq.reserve("player")
+        elif not occupying:
+            seq.release_reservation("player")
 
     def _sequence_allows(self, kind: str, s: SimState) -> bool:
         seq = self.sequencer
@@ -2158,6 +2181,7 @@ class Controller:
             self.flags["lineup"] = True
             self.tracker.lineup_cleared = True
             self._seq_want = ""
+            seq.reserve("player")
             out.append(self._pro(
                 ctrl,
                 f"{{cs}}, {ctrl.callsign}, занимайте исполнительный старт ВПП {{rwy:{self.dep_rwy.id}}}",
@@ -2170,6 +2194,7 @@ class Controller:
             self.flags["lineup"] = self.flags["takeoff"] = True
             self.tracker.lineup_cleared = True
             self._seq_want = ""
+            seq.reserve("player")
             out.append(self._pro(
                 ctrl,
                 f"{{cs}}, {ctrl.callsign}, ВПП {{rwy:{self.dep_rwy.id}}}, {self.wind_tag(s)}, взлёт разрешаю",
@@ -2181,6 +2206,7 @@ class Controller:
                 self.arr_rwy = self.arr.select_runway(s.wind_dir, s.wind_kt, True)
             self.flags["landing"] = True
             self._seq_want = ""
+            seq.reserve("player")
             out.append(self._pro(
                 ctrl,
                 f"{{cs}}, {ctrl.callsign}, {self.wind_tag(s)}, ВПП {{rwy:{self.arr_rwy.id}}}, посадку разрешаю",

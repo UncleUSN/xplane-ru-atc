@@ -99,6 +99,7 @@ class GroundAtc:
         qnh: int = 1013,
         auto_respond: bool = False,
         clock_start: float = 0.0,
+        sequencer=None,
     ) -> None:
         self.bus = bus
         self.freq = float(freq)
@@ -110,6 +111,7 @@ class GroundAtc:
         self.atc_log: List[Tuple[str, str, str]] = []
         self._lock = threading.RLock()
         self._deferred: List[Tuple] = []
+        self.sequencer = sequencer
 
     def add(
         self,
@@ -324,6 +326,12 @@ class GroundAtc:
         with self._lock:
             flight = self._flight(ident)
             rwy = _clean_runway(runway)
+            seq = self.sequencer
+            if seq is not None and (
+                seq.runway_busy(rwy, ignore=flight.ident)
+                or seq.runway_reserved(rwy, ignore=flight.ident)
+            ):
+                raise ValueError("пересечение: ВПП занята")
             flight.crossed.add(rwy)
             ins = AtcInstruction("cross_runway", runway=rwy)
             self._speak_and_readback(flight, ins, f"{{cs}}, пересекайте ВПП {{rwy:{rwy}}}")
@@ -373,6 +381,8 @@ class GroundAtc:
         self._release_give_way()
         for flight in list(self.flights.values()):
             self._observe_flight(flight)
+            if self.sequencer is not None:
+                self.sequencer.observe_pilot(flight.pilot)
             self._maybe_release_crossing(flight)
 
     def _flush_radio(self) -> None:
