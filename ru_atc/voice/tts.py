@@ -117,14 +117,38 @@ def make_tts(cfg: dict) -> TTSBase:
     return TTSBase()
 
 
+def _shared_lock(owner, name: str, fallback: Optional[threading.Lock] = None) -> threading.Lock:
+    """Взять общий lock с объекта TTS или создать свой, если его ещё нет."""
+    if fallback is not None:
+        return fallback
+    lock = getattr(owner, name, None)
+    if isinstance(lock, type(threading.Lock())):
+        return lock
+    lock = threading.Lock()
+    try:
+        setattr(owner, name, lock)
+    except Exception:
+        pass
+    return lock
+
+
 class Speaker:
     """Очередь воспроизведения (диспетчер не перебивает сам себя и ждёт, пока отпущена тангента)."""
 
-    def __init__(self, tts: TTSBase, cfg: dict, is_ptt_down: Callable[[], bool] = lambda: False):
+    def __init__(
+        self,
+        tts: TTSBase,
+        cfg: dict,
+        is_ptt_down: Callable[[], bool] = lambda: False,
+        synth_lock: Optional[threading.Lock] = None,
+        play_lock: Optional[threading.Lock] = None,
+    ):
         self.tts = tts
         self.cfg = cfg
         self.q: "queue.Queue" = queue.Queue()
         self.is_ptt_down = is_ptt_down
+        self.synth_lock = _shared_lock(tts, "synth_lock", synth_lock)
+        self.play_lock = _shared_lock(tts, "play_lock", play_lock)
         self.busy = False
         threading.Thread(target=self._run, name="tts", daemon=True).start()
 
@@ -151,7 +175,8 @@ class Speaker:
             return
         # Тот же выбор, что и у портрета в окне: unit_voices, иначе silero_speaker.
         voice = speaking_voice(self.cfg, unit_type, "silero") if self.tts.name == "silero" else None
-        audio = self.tts.synth(text, voice)
+        with self.synth_lock:
+            audio = self.tts.synth(text, voice)
         if audio is None:
             return
         sr = self.tts.sample_rate
@@ -167,4 +192,5 @@ class Speaker:
                 log.error("Устройство вывода: %s — использую устройство по умолчанию", e)
                 self._out_dev = None
         from .audio import play_audio
-        play_audio(audio, sr, device=self._out_dev)
+        with self.play_lock:
+            play_audio(audio, sr, device=self._out_dev)

@@ -104,4 +104,5 @@ def radio_effect(
     click = np.zeros(int(0.01 * sr), dtype=np.float32)
     click[0] = 0.6
     out = np.concatenate([click, y.astype(np.float32), click, sq])
-    return (out * 0.8).astype(np.float32)
+    # Шум и щелчок после нормализации речи не должны выталкивать пик за ±1.
+    return np.clip(out * 0.8, -1.0, 1.0).astype(np.float32)

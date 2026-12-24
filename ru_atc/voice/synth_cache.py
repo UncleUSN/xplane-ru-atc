@@ -79,6 +79,11 @@ class SynthCache:
             old = self._items.pop(key, None)
             if old is not None:
                 self._bytes -= int(old.nbytes)
+            # Одна слишком большая фраза не должна вычистить весь кэш и тут же выпасть.
+            if size > self.max_bytes:
+                if self._bytes < 0:
+                    self._bytes = 0
+                return
             self._items[key] = stored
             self._bytes += size
             self._evict_locked()

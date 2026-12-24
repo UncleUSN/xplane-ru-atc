@@ -124,9 +124,15 @@ class App:
         # 2) Синтез речи
         self.ui_q.put(("info", "Загрузка синтеза речи…"))
         try:
-            self.speaker = Speaker(make_tts(vc), vc, is_ptt_down=lambda: bool(self.ptt and self.ptt.down))
+            tts = make_tts(vc)
+            tts.synth_lock = threading.Lock()
+            tts.play_lock = threading.Lock()
+            ptt_down = lambda: bool(self.ptt and self.ptt.down)
+            self.speaker = Speaker(tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock)
             from .voice.ai_radio import AiRadioVoice
-            self.ai_voice = AiRadioVoice(self.speaker.tts, vc)
+            self.ai_voice = AiRadioVoice(
+                tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock,
+            )
         except Exception as e:
             log.exception("Синтез речи")
             self.ui_q.put(("hint_text", f"Синтез речи не загрузился: {e}"))
@@ -485,6 +491,10 @@ class App:
 
     def stop(self):
         self.stop_ev.set()
+        voice = self.ai_voice
+        self.ai_voice = None
+        if voice is not None:
+            voice.close()
         self._stop_scripted()
         self._stop_pattern()
         self.source.stop()

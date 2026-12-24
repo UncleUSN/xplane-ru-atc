@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -80,7 +81,13 @@ def ai_speaker_pool(
     exclude: Optional[Iterable[str]] = None,
     unit_type: Optional[str] = None,
 ) -> Tuple[str, ...]:
-    """Спикеры v4_ru без голоса диспетчера. Пустой пул не оставляем."""
+    """Спикеры v4_ru без голоса диспетчера. Пустой пул не оставляем.
+
+    Если ``unit_voices`` заняли почти все голоса, остаётся свободный спикер.
+    Если заняты все пять, Silero больше не из чего выбрать без совпадения:
+    тогда берём остальные голоса ``v4_ru``, кроме основного ``silero_speaker``,
+    и отличаем борта скоростью, питчем и радиоэффектом.
+    """
     blocked = {_norm_speaker(item) for item in (exclude if exclude is not None else atc_speaker_ids(voice_cfg, unit_type))}
     blocked.discard("")
     pool = tuple(speaker for speaker in SILERO_V4_RU if speaker not in blocked)
@@ -172,27 +179,30 @@ class AiVoiceBook:
         self.pool = ai_speaker_pool(self.voice_cfg, exclude=self.dispatcher_voices, unit_type=unit_type)
         self._assigned: Dict[str, AiVoiceProfile] = {}
         self._base_noise = float(self.voice_cfg.get("radio_noise", 0.015) or 0.015)
+        self._lock = threading.Lock()
 
     def assigned(self) -> Dict[str, AiVoiceProfile]:
-        return dict(self._assigned)
+        with self._lock:
+            return dict(self._assigned)
 
     def profile_for(self, callsign: str = "", aircraft_id: str = "", neighbors: Optional[Iterable[str]] = None) -> AiVoiceProfile:
         key = normalize_aircraft_key(callsign, aircraft_id)
-        existing = self._assigned.get(key)
-        if existing is not None:
-            return existing
-        neighbor_keys = [normalize_aircraft_key(item) for item in (neighbors or ())]
-        if not neighbor_keys:
-            neighbor_keys = [item for item in self._assigned if item != key]
-        taken = {
-            self._assigned[item].speaker
-            for item in neighbor_keys
-            if item in self._assigned and item != key
-        }
-        free = tuple(speaker for speaker in self.pool if speaker not in taken)
-        choices = free or self.pool
-        digest = _digest(key)
-        speaker = choices[int.from_bytes(digest[:2], "big") % len(choices)]
-        profile = profile_params(key, speaker, base_noise=self._base_noise)
-        self._assigned[key] = profile
-        return profile
+        with self._lock:
+            existing = self._assigned.get(key)
+            if existing is not None:
+                return existing
+            neighbor_keys = [normalize_aircraft_key(item) for item in (neighbors or ())]
+            if not neighbor_keys:
+                neighbor_keys = [item for item in self._assigned if item != key]
+            taken = {
+                self._assigned[item].speaker
+                for item in neighbor_keys
+                if item in self._assigned and item != key
+            }
+            free = tuple(speaker for speaker in self.pool if speaker not in taken)
+            choices = free or self.pool
+            digest = _digest(key)
+            speaker = choices[int.from_bytes(digest[:2], "big") % len(choices)]
+            profile = profile_params(key, speaker, base_noise=self._base_noise)
+            self._assigned[key] = profile
+            return profile

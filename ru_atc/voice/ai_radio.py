@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from typing import Callable, Optional
 
 import numpy as np
@@ -16,6 +17,7 @@ from ..radio_bus import ROLE_AI, RadioBus, RadioTransmission
 from .ai_voices import AiVoiceBook, AiVoiceProfile
 from .radio_fx import radio_effect
 from .synth_cache import SynthCache, phrase_cache_key
+from .tts import _shared_lock
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ class AiRadioVoice:
         cache: Optional[SynthCache] = None,
         book: Optional[AiVoiceBook] = None,
         player: Optional[Callable] = None,
+        is_ptt_down: Optional[Callable[[], bool]] = None,
+        synth_lock: Optional[threading.Lock] = None,
+        play_lock: Optional[threading.Lock] = None,
     ):
         self.tts = tts
         self.cfg = dict(voice_cfg or {})
@@ -39,18 +44,23 @@ class AiRadioVoice:
         self.cache = cache if cache is not None else SynthCache()
         self.book = book if book is not None else AiVoiceBook(self.cfg)
         self._player = player
+        self.is_ptt_down = is_ptt_down or (lambda: False)
+        self.synth_lock = _shared_lock(tts, "synth_lock", synth_lock)
+        self.play_lock = _shared_lock(tts, "play_lock", play_lock)
         self._jobs: "queue.Queue" = queue.Queue()
         self._stop = threading.Event()
-        self._play_lock = threading.Lock()
         self._prefetch_lock = threading.Lock()
         self._prefetching = set()
         self.synth_calls = 0
         self._worker = threading.Thread(target=self._run, name="ai-tts", daemon=True)
         self._worker.start()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 2.0) -> None:
         self._stop.set()
         self._jobs.put(None)
+        worker = self._worker
+        if worker.is_alive() and threading.current_thread() is not worker:
+            worker.join(timeout)
 
     def profile_for(self, tx: RadioTransmission) -> AiVoiceProfile:
         aircraft_id = str(getattr(tx, "aircraft_id", "") or "")
@@ -59,14 +69,16 @@ class AiRadioVoice:
     def prefetch(self, callsign: str, text: str, aircraft_id: str = "") -> None:
         """Поставить синтез в очередь. Вызов не ждёт готовности аудио."""
         spoken = " ".join(str(text or "").split())
-        if not spoken:
+        if not spoken or self._stop.is_set():
             return
-        token = (str(callsign or ""), spoken, str(aircraft_id or ""))
+        callsign_key = " ".join(str(callsign or "").split())
+        aircraft_key = " ".join(str(aircraft_id or "").split())
+        token = (callsign_key, spoken, aircraft_key)
         with self._prefetch_lock:
             if token in self._prefetching:
                 return
             self._prefetching.add(token)
-        self._jobs.put(("prefetch", callsign, spoken, aircraft_id))
+        self._jobs.put(("prefetch", callsign_key, spoken, aircraft_key))
 
     def prefetch_tx(self, tx: RadioTransmission) -> None:
         if tx.role != ROLE_AI:
@@ -84,10 +96,13 @@ class AiRadioVoice:
         """Слышимая передача AI: играть в фоне, шину не держать."""
         if tx.role != ROLE_AI or not tx.heard:
             return
+        if self._stop.is_set():
+            return
+        aircraft_id = str(getattr(tx, "aircraft_id", "") or "")
         if not self.play_enabled:
             self.prefetch_tx(tx)
             return
-        self._jobs.put(("play", tx.callsign, tx.text, str(getattr(tx, "aircraft_id", "") or "")))
+        self._jobs.put(("play", tx.callsign, tx.text, aircraft_id))
 
     def render(self, callsign: str, text: str, aircraft_id: str = "") -> Optional[np.ndarray]:
         """Синхронный синтез для тестов и прогрева кэша. Боевой путь сюда не заходит из tick."""
@@ -96,6 +111,8 @@ class AiRadioVoice:
 
     def wait_idle(self, timeout: float = 2.0) -> bool:
         """Дождаться опустошения очереди задач. Только для тестов."""
+        if self._stop.is_set() or not self._worker.is_alive():
+            return self._jobs.empty()
         done = threading.Event()
 
         def _mark():
@@ -118,10 +135,14 @@ class AiRadioVoice:
                 try:
                     audio = self.render(callsign, text, aircraft_id)
                     if kind == "play" and audio is not None and self.play_enabled:
-                        self._play(audio)
+                        self._play_when_clear(audio)
                 finally:
                     if kind == "prefetch":
-                        token = (str(callsign or ""), str(text or ""), str(aircraft_id or ""))
+                        token = (
+                            " ".join(str(callsign or "").split()),
+                            " ".join(str(text or "").split()),
+                            " ".join(str(aircraft_id or "").split()),
+                        )
                         with self._prefetch_lock:
                             self._prefetching.discard(token)
             except Exception as e:
@@ -149,7 +170,8 @@ class AiRadioVoice:
         if cached is not None:
             return cached
         self.synth_calls += 1
-        raw = self.tts.synth(spoken, profile.speaker)
+        with self.synth_lock:
+            raw = self.tts.synth(spoken, profile.speaker)
         if raw is None:
             return None
         audio = np.asarray(raw, dtype=np.float32).flatten()
@@ -170,13 +192,21 @@ class AiRadioVoice:
         self.cache.put(key, audio)
         return audio
 
+    def _play_when_clear(self, audio: np.ndarray) -> None:
+        """Не начинать реплику AI, пока зажата тангента — как очередь диспетчера."""
+        while self.is_ptt_down() and not self._stop.is_set():
+            time.sleep(0.05)
+        if self._stop.is_set():
+            return
+        self._play(audio)
+
     def _play(self, audio: np.ndarray) -> None:
         player = self._player
         sr = int(getattr(self.tts, "sample_rate", 48000) or 48000)
-        if player is not None:
-            player(audio, sr)
-            return
-        with self._play_lock:
+        with self.play_lock:
+            if player is not None:
+                player(audio, sr)
+                return
             try:
                 from .audio import play_audio, resolve_device
                 device = None

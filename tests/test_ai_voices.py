@@ -1,9 +1,10 @@
 """Голоса AI-пилотов: пул Silero, вариации радио, кэш синтеза и очередь эфира без блокировки."""
+import threading
 import time
 
 import numpy as np
 
-from ru_atc.radio_bus import ROLE_AI, RadioBus
+from ru_atc.radio_bus import ROLE_AI, RadioBus, RadioTransmission
 from ru_atc.voice.ai_radio import AiRadioVoice
 from ru_atc.voice.ai_voices import (
     SILERO_V4_RU,
@@ -249,3 +250,201 @@ def test_prefetch_uses_aircraft_id_when_present():
         assert tts.calls and tts.calls[0][1] == profile.speaker
     finally:
         voice.close()
+
+
+def test_ai_pool_when_unit_voices_take_every_speaker():
+    cfg = _voice_cfg(
+        silero_speaker="aidar",
+        unit_voices={
+            "delivery": "baya",
+            "ground": "eugene",
+            "tower": "xenia",
+            "radar": "kseniya",
+            "approach": "aidar",
+            "control": "baya",
+        },
+    )
+    blocked = set(atc_speaker_ids(cfg))
+    assert blocked == set(SILERO_V4_RU)
+    pool = ai_speaker_pool(cfg)
+    assert pool
+    assert "aidar" not in pool
+    assert set(pool) <= set(SILERO_V4_RU)
+    book = AiVoiceBook(cfg)
+    first = book.profile_for("АФЛ101")
+    second = book.profile_for("СДМ202")
+    assert first.speaker in pool and second.speaker in pool
+    assert (first.rate, first.pitch, first.noise, first.seed) != (
+        second.rate, second.pitch, second.noise, second.seed,
+    )
+
+
+def test_voice_falls_back_to_callsign_without_aircraft_id():
+    book = AiVoiceBook(_voice_cfg())
+    first = book.profile_for("АФЛ101")
+    again = book.profile_for("  АФЛ101  ")
+    other = book.profile_for("СДМ202")
+    assert first.aircraft_key == "АФЛ101"
+    assert again is first
+    assert other.aircraft_key == "СДМ202"
+    assert other.speaker != first.speaker or other.cache_tuple() != first.cache_tuple()
+
+
+def test_synth_cache_lru_keeps_recently_used_phrase():
+    cache = SynthCache(max_items=2, max_bytes=10_000_000)
+    cache.put("a", np.ones(4, dtype=np.float32))
+    cache.put("b", np.ones(4, dtype=np.float32) * 2)
+    assert cache.get("a") is not None
+    cache.put("c", np.ones(4, dtype=np.float32) * 3)
+    assert cache.get("b") is None
+    assert cache.get("a") is not None
+    assert cache.get("c") is not None
+
+
+def test_synth_cache_skips_item_larger_than_byte_budget():
+    cache = SynthCache(max_items=4, max_bytes=32)
+    cache.put("keep", np.ones(4, dtype=np.float32))
+    cache.put("huge", np.ones(16, dtype=np.float32))
+    assert cache.get("huge") is None
+    assert cache.get("keep") is not None
+    assert cache.nbytes <= 32
+
+
+def test_synth_cache_is_thread_safe():
+    cache = SynthCache(max_items=32, max_bytes=10_000_000)
+
+    def worker(n):
+        for i in range(100):
+            key = f"{n}-{i % 10}"
+            cache.put(key, np.ones(8, dtype=np.float32) * i)
+            cache.get(key)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(cache) <= 32
+    assert cache.nbytes <= 10_000_000
+
+
+def test_cache_key_includes_speaker_and_radio_params():
+    base = phrase_cache_key("понял", "baya", sample_rate=16000, rate=1.0, pitch=0.0, noise=0.015)
+    other_speaker = phrase_cache_key("понял", "eugene", sample_rate=16000, rate=1.0, pitch=0.0, noise=0.015)
+    other_rate = phrase_cache_key("понял", "baya", sample_rate=16000, rate=1.05, pitch=0.0, noise=0.015)
+    other_pitch = phrase_cache_key("понял", "baya", sample_rate=16000, rate=1.0, pitch=0.4, noise=0.015)
+    assert len({base, other_speaker, other_rate, other_pitch}) == 4
+
+
+def test_radio_fx_output_stays_inside_unit_peak():
+    sr = 16000
+    t = np.arange(sr // 2) / sr
+    tone = (0.95 * np.sin(2 * np.pi * 700 * t)).astype(np.float32)
+    audio = radio_effect(
+        tone, sr, noise=0.024, seed=7, rate=1.08, pitch=1.1, band_low=260.0, band_high=3550.0,
+    )
+    assert audio.dtype == np.float32
+    assert np.isfinite(audio).all()
+    assert float(np.max(np.abs(audio))) <= 1.0
+
+
+def test_tts_error_does_not_stop_worker():
+    class BoomTTS(FakeTTS):
+        def synth(self, text, voice=None):
+            if "бум" in str(text):
+                raise RuntimeError("tts failed")
+            return super().synth(text, voice)
+
+    tts = BoomTTS()
+    voice = AiRadioVoice(tts, _voice_cfg(), play=False)
+    try:
+        voice.prefetch("АФЛ101", "бум")
+        voice.prefetch("АФЛ101", "после ошибки")
+        assert voice.wait_idle(timeout=2.0)
+        assert any(text == "после ошибки" for text, _ in tts.calls)
+        assert voice._worker.is_alive()
+    finally:
+        voice.close()
+        assert not voice._worker.is_alive()
+
+
+def test_ai_play_waits_until_ptt_released():
+    played = []
+    ptt = {"down": True}
+    tts = FakeTTS()
+    voice = AiRadioVoice(
+        tts, _voice_cfg(), play=True,
+        player=lambda audio, sr: played.append(float(np.max(np.abs(audio)))),
+        is_ptt_down=lambda: ptt["down"],
+    )
+    try:
+        tx = RadioTransmission(
+            freq_khz=118700, role=ROLE_AI, callsign="АФЛ101",
+            text="на предварительном", heard=True,
+        )
+        voice.on_air(tx)
+        time.sleep(0.2)
+        assert played == []
+        ptt["down"] = False
+        assert voice.wait_idle(timeout=2.0)
+        assert played and played[0] <= 1.0
+    finally:
+        voice.close()
+
+
+def test_shared_synth_lock_serializes_dispatcher_and_ai():
+    class CountingTTS(FakeTTS):
+        def __init__(self):
+            super().__init__(delay=0.05)
+            self.inflight = 0
+            self.max_inflight = 0
+            self._guard = threading.Lock()
+
+        def synth(self, text, voice=None):
+            with self._guard:
+                self.inflight += 1
+                self.max_inflight = max(self.max_inflight, self.inflight)
+            try:
+                return super().synth(text, voice)
+            finally:
+                with self._guard:
+                    self.inflight -= 1
+
+    tts = CountingTTS()
+    lock = threading.Lock()
+    tts.synth_lock = lock
+    voice = AiRadioVoice(tts, _voice_cfg(), play=False, synth_lock=lock)
+
+    def dispatcher():
+        with lock:
+            tts.synth("диспетчер", "aidar")
+
+    try:
+        thread = threading.Thread(target=dispatcher)
+        thread.start()
+        voice.prefetch("АФЛ101", "пилот")
+        assert voice.wait_idle(timeout=2.0)
+        thread.join()
+        assert tts.max_inflight == 1
+    finally:
+        voice.close()
+
+
+def test_neighbor_assignment_is_unique_under_concurrency():
+    book = AiVoiceBook(_voice_cfg(silero_speaker="aidar"))
+    speakers = []
+    guard = threading.Lock()
+
+    def assign(idx):
+        profile = book.profile_for(f"БОРТ{idx}")
+        with guard:
+            speakers.append(profile.speaker)
+
+    threads = [threading.Thread(target=assign, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(speakers) == 4
+    assert len(set(speakers)) == 4
+    assert "aidar" not in speakers
