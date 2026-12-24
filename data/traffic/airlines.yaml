@@ -16,8 +16,9 @@
 # плагина — только особая окраска (SkyTeam и т.п.); обычная ливрея
 # компании идёт кодом ``airline``, пустую строку схема не принимает.
 #
-# Типы ВС — коды Doc 8643. Основной набор совпадает с performance.yaml;
-# CRJ2 нужен РусЛайн и Ямалу, в справочнике характеристик его пока нет.
+# Типы ВС — коды Doc 8643. Основной набор совпадает с performance.yaml.
+# CRJ2, A310 и A340 в справочнике характеристик пока нет: кинематика
+# для них берёт запасной конверт A320.
 
 airports: [UUEE, UUDD, UUWW, ULLI]
 
@@ -27,7 +28,7 @@ airlines:
     name: Аэрофлот
     spoken: Аэрофлот
     aliases: [aeroflot, SU]
-    types: [A320, A321, A20N, A21N, A333, B77W, SU95]
+    types: [A320, A321, A20N, A21N, A333, B738, B77W]
     hubs: [UUEE]
     airports:
       UUEE: {hub: true, weight: 100}
@@ -75,7 +76,7 @@ airlines:
     name: Победа
     spoken: Победа
     aliases: [pobeda, DP]
-    types: [B738, B38M]
+    types: [B738]
     hubs: [UUWW]
     airports:
       UUWW: {hub: true, weight: 100}
@@ -83,7 +84,7 @@ airlines:
       UUEE: {hub: false, weight: 10}
       UUDD: {hub: false, weight: 8}
     liveries:
-      bluebell: [PBD]
+      bluebell: []
       xcsl: [PBD]
 
   SVR:
@@ -145,8 +146,8 @@ airlines:
       UUWW: {hub: false, weight: 18}
       ULLI: {hub: false, weight: 16}
     liveries:
-      bluebell: [AZO]
-      xcsl: [AZO]
+      bluebell: []
+      xcsl: []
 
   RWZ:
     iata: WZ
@@ -161,7 +162,7 @@ airlines:
       ULLI: {hub: false, weight: 14}
       UUEE: {hub: false, weight: 8}
     liveries:
-      bluebell: [RWZ]
+      bluebell: []
       xcsl: [RWZ]
 
   AUL:
@@ -204,7 +205,7 @@ airlines:
       UUWW: {hub: true, weight: 36}
       ULLI: {hub: false, weight: 12}
     liveries:
-      bluebell: [AZV]
+      bluebell: []
       xcsl: [AZV]
 
   TYA:
@@ -226,13 +227,13 @@ airlines:
     name: Икар
     spoken: Пегас
     aliases: [ikar, икар, пегас, EO]
-    types: [B738]
-    hubs: [UUWW]
+    types: [B772, E190]
+    hubs: []
     airports:
-      UUWW: {hub: true, weight: 50}
+      UUEE: {hub: false, weight: 40}
       ULLI: {hub: false, weight: 10}
     liveries:
-      bluebell: [KAR]
+      bluebell: []
       xcsl: [KAR]
 
   RLU:
@@ -274,8 +275,8 @@ airlines:
     airports:
       UUWW: {hub: true, weight: 28}
     liveries:
-      bluebell: [GZP]
-      xcsl: [GZP]
+      bluebell: []
+      xcsl: []
 
   ABG:
     iata: RL
@@ -288,7 +289,7 @@ airlines:
       UUDD: {hub: false, weight: 14}
       UUWW: {hub: false, weight: 12}
     liveries:
-      bluebell: [ABG]
+      bluebell: []
       xcsl: [ABG]
 
   THY:
@@ -312,7 +313,7 @@ airlines:
     name: Emirates
     spoken: Эмирейтс
     aliases: [emirates, EK]
-    types: [B77W, A333]
+    types: [B77W, B772]
     hubs: []
     airports:
       UUEE: {hub: false, weight: 28}
@@ -343,7 +344,7 @@ airlines:
     name: Qatar Airways
     spoken: Катар
     aliases: [qatar, qatar airways, QR]
-    types: [A333, B77W, A320]
+    types: [A333, B77W]
     hubs: []
     airports:
       UUEE: {hub: false, weight: 18}
@@ -457,7 +458,7 @@ airlines:
     name: Etihad
     spoken: Этихад
     aliases: [etihad, EY]
-    types: [B77W, A320, A321]
+    types: [B77W]
     hubs: []
     airports:
       UUEE: {hub: false, weight: 12}
@@ -514,7 +515,7 @@ airlines:
     name: Mahan Air
     spoken: Махан
     aliases: [mahan, mahan air, W5]
-    types: [A310, A340, B738]
+    types: [A310, A340]
     hubs: []
     airports:
       UUEE: {hub: false, weight: 10}
@@ -550,3 +551,87 @@ airlines:
     liveries:
       bluebell: [CHH]
       xcsl: [CHH]
+
+  SHU:
+    iata: HZ
+    name: Аврора
+    spoken: Аврора
+    aliases: [aurora, HZ]
+    types: [A319, SU95]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 20}
+      ULLI: {hub: false, weight: 24}
+    liveries:
+      bluebell: []
+      xcsl: [SHU]
+
+  IAE:
+    iata: IO
+    name: ИрАэро
+    spoken: ИрАэро
+    aliases: [iraero, ир аэро, IO]
+    types: [CRJ2]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 16}
+      UUEE: {hub: false, weight: 8}
+    liveries:
+      bluebell: [IAE]
+      xcsl: [IAE]
+
+  DRU:
+    iata: 6R
+    name: Алроса
+    spoken: Алроса
+    aliases: [alrosa, 6R]
+    types: [B738, SU95]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 12}
+      UUDD: {hub: false, weight: 10}
+    liveries:
+      bluebell: [DRU]
+      xcsl: [DRU]
+
+  SSF:
+    iata: D2
+    name: Северсталь
+    spoken: Северсталь
+    aliases: [severstal, D2]
+    types: [CRJ2]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 10}
+      ULLI: {hub: false, weight: 12}
+      UUDD: {hub: false, weight: 8}
+    liveries:
+      bluebell: [SSF]
+      xcsl: [SSF]
+
+  IZA:
+    iata: I8
+    name: Ижавиа
+    spoken: Ижавиа
+    aliases: [izhavia, I8]
+    types: [CRJ2]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 10}
+    liveries:
+      bluebell: []
+      xcsl: []
+
+  UVT:
+    iata: RT
+    name: ЮВТ Аэро
+    spoken: ЮВТ
+    aliases: [uvt, ювт аэро, RT]
+    types: [AT72, CRJ2]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 10}
+      UUWW: {hub: false, weight: 8}
+    liveries:
+      bluebell: []
+      xcsl: []

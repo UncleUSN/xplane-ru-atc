@@ -21,10 +21,13 @@ from ..phraseology.callsign import DEFAULT_AIRLINES
 BASE_AIRPORTS = ("UUEE", "UUDD", "UUWW", "ULLI")
 REQUIRED_AIRLINES = (
     "AFL", "SDM", "SBI", "PBD", "SVR", "UTA", "NWS", "AZO", "RWZ",
-    "AUL", "LLM", "AZV", "TYA", "KAR", "RLU",
+    "AUL", "LLM", "AZV", "TYA", "KAR", "RLU", "SYL", "GZP", "ABG",
+    "SHU", "IAE", "DRU", "SSF", "IZA", "UVT",
     "THY", "UAE", "FDB", "QTR", "ASL", "BRU", "UZB", "AHY",
     "CCA", "CSN", "CES", "ETD", "PGT",
 )
+# Типы без строки в performance.yaml: кинематика берёт запасной конверт A320.
+KNOWN_TYPES_WITHOUT_PERFORMANCE = ("CRJ2", "A310", "A340")
 _ICAO_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _AIRLINE_FIELDS = (
     "iata", "name", "spoken", "aliases", "types", "hubs", "airports", "liveries",
@@ -273,6 +276,9 @@ def read_airlines(path: Path) -> AirlineCatalog:
                 f"{airline.icao}: позывной {airline.spoken!r} не совпадает с фразеологией ({expected})"
             )
         built[airline.icao] = airline
+    missing_spoken = [code for code in DEFAULT_AIRLINES if code not in built]
+    if missing_spoken:
+        raise ValueError("в справочнике нет компании " + ", ".join(missing_spoken))
     missing = [code for code in REQUIRED_AIRLINES if code not in built]
     if missing:
         raise ValueError("в справочнике нет компании " + ", ".join(missing))
@@ -286,6 +292,10 @@ def read_airlines(path: Path) -> AirlineCatalog:
 def classify_csl_package(name: str) -> str:
     """Семейство пакета по имени папки из ``status.csl_names``."""
     text = str(name or "").strip()
+    if not text:
+        return "none"
+    # Повтор имени пакета плагин помечает источником: ``BB_Airbus (livetraffic)``.
+    text = re.sub(r"\s+\([^)]+\)\s*$", "", text).strip()
     if not text:
         return "none"
     upper = text.upper().replace(" ", "")
@@ -324,7 +334,7 @@ def read_csl_models(path: Path | str) -> tuple[CslModel, ...]:
         current_type = icao_type
         op = operator.strip().upper() if operator else ""
         liv = livery.strip() if livery else ""
-        if op and not _LIVERY_TOKEN.fullmatch(op):
+        if op == "-" or (op and not _LIVERY_TOKEN.fullmatch(op)):
             op = ""
         if liv and not _LIVERY_TOKEN.fullmatch(liv):
             liv = ""
@@ -353,7 +363,8 @@ def _pick_livery(catalog, airline, icao_type, csl_names, models) -> LiveryMatch:
             fallback=True,
             reason="без ливреи",
         )
-    family = _preferred_family(names, inventory)
+    families = _family_order(names, inventory)
+    family = families[0] if families else "none"
     if found is None:
         return LiveryMatch(
             airline=code if _airline_token(code) else "",
@@ -364,43 +375,46 @@ def _pick_livery(catalog, airline, icao_type, csl_names, models) -> LiveryMatch:
             fallback=True,
             reason="без ливреи",
         )
-    mapping = found.bluebell if family == "bluebell" else found.xcsl if family == "xcsl" else found.bluebell
-    if family == "other":
-        mapping = found.bluebell if found.bluebell.operators else found.xcsl
-    operators = mapping.operators or (found.icao,)
-    chosen = ""
-    special = mapping.special if mapping.special and _LIVERY_TOKEN.fullmatch(mapping.special) else ""
-    if inventory:
-        chosen, special_hit = _match_inventory(inventory, kind, operators, special)
-        if not chosen:
-            return LiveryMatch(
-                airline=found.icao,
-                icao_type=kind,
-                family=family,
-                operator="",
-                livery=None,
-                fallback=True,
-                reason="без ливреи",
-            )
-        special = special_hit
-    else:
-        chosen = operators[0]
-    livery = special or None
+    for family in families:
+        mapping = _mapping_for(found, family)
+        operators = mapping.operators
+        if not operators:
+            continue
+        special = mapping.special if mapping.special and _LIVERY_TOKEN.fullmatch(mapping.special) else ""
+        if inventory:
+            chosen, special_hit = _match_inventory(inventory, kind, operators, special)
+            if not chosen:
+                continue
+            special = special_hit
+        else:
+            chosen = operators[0]
+        livery = special or None
+        return LiveryMatch(
+            airline=found.icao,
+            icao_type=kind,
+            family=family,
+            operator=chosen,
+            livery=livery,
+            fallback=False,
+            reason=family,
+        )
     return LiveryMatch(
         airline=found.icao,
         icao_type=kind,
-        family=family,
-        operator=chosen,
-        livery=livery,
-        fallback=False,
-        reason=family,
+        family=families[0] if families else "none",
+        operator="",
+        livery=None,
+        fallback=True,
+        reason="без ливреи",
     )
 
 
 def _match_inventory(models, icao_type, operators, special) -> tuple[str, str]:
     wanted = [item.upper() for item in operators]
-    typed = [item for item in models if not icao_type or item.icao_type == icao_type]
-    pool = typed or list(models)
+    if icao_type:
+        pool = [item for item in models if item.icao_type == icao_type]
+    else:
+        pool = list(models)
     if special:
         for item in pool:
             if item.operator in wanted and item.livery.upper() == special.upper():
@@ -412,17 +426,26 @@ def _match_inventory(models, icao_type, operators, special) -> tuple[str, str]:
     return "", ""
 
 
-def _preferred_family(names, models) -> str:
+def _mapping_for(found, family):
+    if family == "xcsl":
+        return found.xcsl
+    if family == "bluebell":
+        return found.bluebell
+    return found.bluebell if found.bluebell.operators else found.xcsl
+
+
+def _family_order(names, models) -> tuple[str, ...]:
     families = {classify_csl_package(name) for name in names}
+    order = []
     if "bluebell" in families:
-        return "bluebell"
+        order.append("bluebell")
     if "xcsl" in families:
-        return "xcsl"
-    if names:
-        return "other"
-    if models:
-        return "other"
-    return "none"
+        order.append("xcsl")
+    if names and not order:
+        order.append("other")
+    elif not names and models:
+        order.append("other")
+    return tuple(order)
 
 
 def _airline(key, item) -> Airline:
