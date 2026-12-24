@@ -7,7 +7,8 @@
 исполнительный» на ВПП не выезжает, без «взлёт разрешаю» разбег не начинает.
 На заходе без «посадку разрешаю» на ВПР уходит на второй круг; «продолжайте
 заход» снижение не останавливает. После освобождения полосы вышка переводит
-борт на частоту руления. Эшелонирование ``separation`` не меняется.
+борт на частоту руления. После взлёта, если привязан круг, вышка передаёт
+борт на его частоту. Эшелонирование ``separation`` не меняется.
 """
 from __future__ import annotations
 
@@ -53,6 +54,8 @@ class TowerFlight:
     continue_cleared: bool = False
     handed_off: bool = False
     ground_checked_in: bool = False
+    radar_handed_off: bool = False
+    radar_checked_in: bool = False
     pending_request: str = ""
     last_instruction: Optional[AtcInstruction] = None
     last_request: Optional[AiPhrase] = None
@@ -85,6 +88,9 @@ class TowerAtc:
         ground=None,
         ground_freq: float = 121.8,
         ground_station: str = "Шереметьево-Руление",
+        radar=None,
+        radar_freq: float = 120.675,
+        radar_station: str = "Шереметьево-Круг",
         auto_respond: bool = False,
         clock_start: float = 0.0,
     ) -> None:
@@ -94,6 +100,9 @@ class TowerAtc:
         self.ground = ground
         self.ground_freq = float(ground_freq)
         self.ground_station = " ".join(str(ground_station or "").split())
+        self.radar = radar
+        self.radar_freq = float(radar_freq)
+        self.radar_station = " ".join(str(radar_station or "").split())
         self.auto_respond = bool(auto_respond)
         self.now = float(clock_start)
         self.flights: Dict[str, TowerFlight] = {}
@@ -198,13 +207,26 @@ class TowerAtc:
                     flight.handed_off and not flight.ground_checked_in
                     for flight in self.flights.values()
                 )
+                waiting_radar = any(
+                    (not flight.arrival)
+                    and (not flight.pilot.state.on_ground)
+                    and flight.pilot.phase in (PilotPhase.CLIMB, PilotPhase.TAKEOFF)
+                    and not flight.radar_handed_off
+                    for flight in self.flights.values()
+                )
+                waiting_radar_in = any(
+                    flight.radar_handed_off and not flight.radar_checked_in
+                    for flight in self.flights.values()
+                )
                 if (
                     not self.bus.pending()
                     and not self.bus.active()
                     and not self._deferred
                     and not waiting_auto
                     and not waiting_checkin
+                    and not waiting_radar_in
                     and not (self.auto_respond and waiting_handoff)
+                    and not (self.auto_respond and self.radar is not None and waiting_radar)
                 ):
                     return
                 self.now += float(step_s)
@@ -293,6 +315,27 @@ class TowerAtc:
             flight.pending_request = ""
             return ins
 
+    def issue_contact_radar(self, ident: str) -> AtcInstruction:
+        """После взлёта: «работайте с кругом <частота>»."""
+        with self._lock:
+            flight = self._flight(ident)
+            if flight.arrival:
+                raise ValueError("прилёт на круг с вышки не передаём")
+            if flight.pilot.state.on_ground:
+                raise ValueError("борт ещё на земле")
+            if flight.radar_handed_off and flight.last_instruction is not None:
+                return flight.last_instruction
+            ins = AtcInstruction(
+                "contact", station=self.radar_station, freq=self.radar_freq,
+            )
+            self._speak_and_readback(
+                flight,
+                ins,
+                f"{{cs}}, работайте с {self.radar_station} {{freq:{self.radar_freq}}}",
+            )
+            flight.pending_request = ""
+            return ins
+
     def issue_standby(self, ident: str) -> str:
         """Отказ без разрешения: борт остаётся ждать."""
         with self._lock:
@@ -318,19 +361,24 @@ class TowerAtc:
 
     def _ground_owns(self, flight: TowerFlight) -> bool:
         """После передачи земле шаг кинематики делает GroundAtc, не вышка."""
-        if not flight.handed_off or self.ground is None:
-            return False
-        return flight.ident in getattr(self.ground, "flights", {})
+        if flight.handed_off and self.ground is not None:
+            if flight.ident in getattr(self.ground, "flights", {}):
+                return True
+        if flight.radar_handed_off and self.radar is not None:
+            return flight.ident in getattr(self.radar, "flights", {})
+        return False
 
     def _observe(self) -> None:
         for flight in list(self.flights.values()):
             self._observe_flight(flight)
 
     def _flush_radio(self) -> None:
-        self._flush_auto()
         self._flush_deferred()
+        self._flush_auto()
         self._flush_handoff()
         self._flush_ground_checkin()
+        self._flush_radar_handoff()
+        self._flush_radar_checkin()
         if self.bus.pending() and not self.bus.active():
             self.bus.tick(self.now)
 
@@ -378,6 +426,16 @@ class TowerAtc:
             self._request_takeoff(flight)
 
     def _observe_arrival(self, flight: TowerFlight) -> None:
+        # Передача с круга или подхода может прийти ещё на снижении:
+        # выход «на посадочном» нужен сразу, посадку ждём на глиссаде.
+        if (
+            not flight.checked_in
+            and not flight.pilot.state.on_ground
+            and flight.pilot.phase in (
+                PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CLIMB, PilotPhase.CRUISE,
+            )
+        ):
+            self._check_in_arrival(flight)
         if flight.pilot.phase is PilotPhase.APPROACH:
             self._on_approaching(flight)
 
@@ -525,7 +583,10 @@ class TowerAtc:
         self.atc_log.append((flight.ident, ins.kind, display))
         if ins.kind == "contact" and ins.freq is not None:
             # Частоту меняем после readback: повтор ещё звучит на вышке.
-            flight.handed_off = True
+            if abs(float(ins.freq) - self.radar_freq) < 0.02 and not flight.arrival:
+                flight.radar_handed_off = True
+            else:
+                flight.handed_off = True
 
     def _tx_unfinished(self, tx: Optional[RadioTransmission]) -> bool:
         if tx is None:
@@ -588,7 +649,11 @@ class TowerAtc:
             return
         for flight in list(self.flights.values()):
             kind = flight.auto_issue
-            if not kind or self._request_unfinished(flight):
+            if (
+                not kind
+                or self._request_unfinished(flight)
+                or self._tx_unfinished(flight.last_readback_tx)
+            ):
                 continue
             flight.auto_issue = ""
             if kind == "lineup" and not flight.lineup_cleared:
@@ -599,6 +664,8 @@ class TowerAtc:
                 self.issue_landing(flight.ident)
             elif kind == "contact_ground" and not flight.handed_off:
                 self.issue_contact_ground(flight.ident)
+            elif kind == "contact_radar" and not flight.radar_handed_off:
+                self.issue_contact_radar(flight.ident)
 
     def _flush_deferred(self) -> None:
         kept: List[Tuple] = []
@@ -629,8 +696,56 @@ class TowerAtc:
                 and not flight.handed_off
                 and not flight.auto_issue
                 and not self._request_unfinished(flight)
+                and not self._tx_unfinished(flight.last_readback_tx)
             ):
                 self.issue_contact_ground(flight.ident)
+
+    def _flush_radar_handoff(self) -> None:
+        if not self.auto_respond or self.radar is None:
+            return
+        for flight in list(self.flights.values()):
+            if flight.arrival or flight.radar_handed_off or flight.auto_issue:
+                continue
+            if flight.pilot.state.on_ground:
+                continue
+            if flight.pilot.phase not in (PilotPhase.TAKEOFF, PilotPhase.CLIMB):
+                continue
+            if self._request_unfinished(flight) or self._tx_unfinished(flight.last_readback_tx):
+                continue
+            if (
+                flight.last_instruction is not None
+                and flight.last_instruction.kind == "contact"
+            ):
+                continue
+            self.issue_contact_radar(flight.ident)
+
+    def _radar_contact_unfinished(self, flight: TowerFlight) -> bool:
+        return self._tx_unfinished(flight.last_readback_tx)
+
+    def _flush_radar_checkin(self) -> None:
+        for flight in list(self.flights.values()):
+            if not flight.radar_handed_off or flight.radar_checked_in:
+                continue
+            if self._radar_contact_unfinished(flight):
+                continue
+            flight.radio.tune(self.radar_freq)
+            self._handoff_radar(flight)
+
+    def _handoff_radar(self, flight: TowerFlight) -> None:
+        flight.radar_checked_in = True
+        radar = self.radar
+        if radar is not None and flight.ident not in getattr(radar, "flights", {}):
+            try:
+                radar.add(
+                    flight.pilot,
+                    runway=flight.runway,
+                    radio=flight.radio,
+                    arrival=False,
+                )
+            except ValueError as exc:
+                if "уже на связи" not in str(exc):
+                    flight.radar_checked_in = False
+                    raise
 
     def _render(self, flight: TowerFlight, template: str) -> Tuple[str, str]:
         ident = flight.radio.identity
