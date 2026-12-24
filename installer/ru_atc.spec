@@ -29,6 +29,7 @@ datas = [
     (str(root / "data" / "airports.yaml"), "data"),
     (str(root / "data" / "airspace.yaml"), "data"),
     (str(root / "config.example.yaml"), "."),
+    (str(root / "LICENSE"), "."),
     (str(root / "THIRD_PARTY_LICENSES.md"), "."),
     (str(root / "CHANGELOG.md"), "."),
     (str(root / "ru_atc" / "assets" / "atc_female.png"), "ru_atc/assets"),

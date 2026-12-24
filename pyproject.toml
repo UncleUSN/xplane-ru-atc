@@ -4,6 +4,9 @@ name = "xplane-ru-atc"
 # строка «0.4.2-beta» не является версией PEP 440, а два источника разъедутся.
 description = "Русскоязычный голосовой диспетчер (ATC) для X-Plane 12 / Zibo 737"
 requires-python = ">=3.10"
+# PEP 621: файл LICENSE. Форма { file = ... } совместима с setuptools 68;
+# SPDX-строка license = "MIT" требует setuptools 77+.
+license = { file = "LICENSE" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

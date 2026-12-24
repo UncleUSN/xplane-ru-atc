@@ -41,5 +41,4 @@
 * [Журнал изменений](CHANGELOG.md) — выпуск 0.4.2-beta и схема `R.X.Y-beta`.
 * [Как меняется версия](CONTRIBUTING.md).
 * [Плагин трафика](plugin/README.md) — `ru-atc-traffic` для X-Plane 12: UDP v1, борта XPMP2 и TCAS. Сборка отдельно от программы.
-* Лицензия проекта пока не выбрана, файла `LICENSE` нет.
-* [Лицензии библиотек и моделей](THIRD_PARTY_LICENSES.md).
+* Код проекта распространяется под лицензией [MIT](LICENSE). Сторонние модели и компоненты — на условиях их собственных лицензий: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
