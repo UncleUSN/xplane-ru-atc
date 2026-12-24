@@ -143,5 +143,9 @@ def ground_route_from_taxi(route) -> GroundRoute:
         if str(getattr(raw, "role", "")) == "hold":
             holds.append(_point_of(raw))
     for raw in getattr(route, "hold_shorts", ()) or ():
-        holds.append(_point_of(raw))
+        point = _point_of(raw)
+        runway = str(getattr(raw, "runway", "") or "").strip()
+        if runway:
+            point = RoutePoint(point.lat, point.lon, runway, point.alt_ft)
+        holds.append(point)
     return GroundRoute(points, _dedupe(holds))

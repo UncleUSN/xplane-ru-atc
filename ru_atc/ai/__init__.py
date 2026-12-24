@@ -1,6 +1,7 @@
 """Русская фразеология AI-пилотов: позывной, запросы и повтор указаний."""
 
 from .callsign import SpokenCallsign, spoken_callsign
+from .ground import GroundAtc, GroundFlight
 from .phraseology import (
     REQUEST_KINDS,
     READBACK_KINDS,
@@ -17,6 +18,8 @@ __all__ = [
     "AiPhrase",
     "AiPilotRadio",
     "AtcInstruction",
+    "GroundAtc",
+    "GroundFlight",
     "SpokenCallsign",
     "enqueue_ai_phrase",
     "instruction_keys",
