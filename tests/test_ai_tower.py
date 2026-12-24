@@ -1,6 +1,7 @@
 """Диспетчер → AI на вышке: исполнительный, взлёт, посадка, второй круг."""
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import replace
 
@@ -10,7 +11,8 @@ from ru_atc.ai.ground import GroundAtc
 from ru_atc.ai.phraseology import AiPilotRadio
 from ru_atc.ai.tower import TowerAtc
 from ru_atc.radio_bus import ROLE_AI, ROLE_ATC, RadioBus
-from ru_atc.traffic.kinematics import load_performance
+from ru_atc.airspace import angle_diff, bearing_deg
+from ru_atc.traffic.kinematics import KinematicState, load_performance
 from ru_atc.traffic.manager import TrafficManager
 from ru_atc.traffic.pattern import uuee_local_plan, uuee_pattern_plan
 from ru_atc.traffic.pilot import (
@@ -132,6 +134,16 @@ def _airborne_started(pilot: Pilot) -> bool:
     )
 
 
+def _lateral_m(pilot: Pilot) -> float:
+    runway = pilot.plan.arrival_runway
+    dist = meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+    bearing = bearing_deg(runway.lat, runway.lon, pilot.state.lat, pilot.state.lon)
+    along = angle_diff(bearing, runway.heading_deg)
+    if along > 90.0:
+        return 0.0
+    return abs(dist * math.sin(math.radians(along)))
+
+
 def test_without_clearance_does_not_line_up_or_take_off():
     plan = _plan(ident="tw-wait", callsign="AFL1234", airline="AFL", mode_s=1402001)
     pilot = _pilot(plan, phase=PilotPhase.TAXI_OUT)
@@ -168,13 +180,20 @@ def test_takeoff_without_lineup_does_not_enter_runway():
     atc = _tower(auto=False)
     atc.add(pilot, runway="24C")
     _until(atc, lambda: atc.flight("tw-noline").pending_request == "ready_preliminary")
-    atc.issue_takeoff("tw-noline")
+    with pytest.raises(ValueError, match="исполнительный"):
+        atc.issue_takeoff("tw-noline")
     _advance(atc, 12)
     assert pilot.phase is PilotPhase.TAXI_OUT
     assert Clearance.TAKEOFF not in pilot._granted
+    assert not atc.flight("tw-noline").takeoff_cleared
     assert not _airborne_started(pilot)
     texts = _texts(atc)
-    assert any("взлёт разрешаю" in item or "взлет разрешаю" in _norm(item) for item in texts)
+    assert "взлет разрешаю" not in " ".join(_norm(item) for item in texts)
+    atc.issue_lineup("tw-noline")
+    _until(atc, lambda: PilotEvent.LINED_UP in pilot.events, limit=200)
+    _until(atc, lambda: atc.flight("tw-noline").pending_request == "ready_executive", limit=40)
+    atc.issue_takeoff("tw-noline")
+    _until(atc, lambda: not pilot.state.on_ground, limit=120)
 
 
 def test_departure_preliminary_lineup_then_takeoff():
@@ -225,6 +244,83 @@ def test_departure_preliminary_lineup_then_takeoff():
     assert readback.contains_keys(("впп", "взлет", "Аэрофлот 1234"))
 
 
+def test_vacate_is_not_reported_while_still_on_centerline():
+    plan = _plan(ident="tw-vac", callsign="SBI25", airline="SBI", mode_s=1402022)
+    pilot = _pilot(plan, phase=PilotPhase.APPROACH)
+    atc = _tower(auto=False)
+    atc.add(pilot, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("tw-vac").requested_landing, limit=20)
+    atc.issue_landing("tw-vac")
+    _until(atc, lambda: pilot.phase is PilotPhase.TAXI_IN, limit=400)
+    if _lateral_m(pilot) < 55.0:
+        assert not atc.flight("tw-vac").reported_vacated
+        with pytest.raises(ValueError, match="не освобождена"):
+            atc.issue_contact_ground("tw-vac")
+    _until(atc, lambda: atc.flight("tw-vac").reported_vacated, limit=200)
+    assert _lateral_m(pilot) >= 55.0 or pilot.phase is PilotPhase.ARRIVED
+
+
+def test_decision_height_uses_runway_elevation_if_ground_missing():
+    plan = _plan(ident="tw-gnd0", callsign="AFL1234", airline="AFL", mode_s=1402023)
+    base = _pilot(plan, phase=PilotPhase.APPROACH)
+    state = base.state
+    raw = KinematicState.flying(
+        state.lat, state.lon, heading_deg=state.heading_deg, alt_ft=state.alt_ft,
+        ias_kt=state.ias_kt, vs_fpm=state.vs_fpm, ground_ft=0.0,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=raw, auto_clear=False)
+    atc = _tower(auto=False)
+    atc.add(pilot, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("tw-gnd0").requested_landing, limit=20)
+    atc.issue_continue("tw-gnd0")
+    _until(atc, lambda: PilotEvent.GO_AROUND in pilot.events, limit=500)
+    floor = plan.arrival_runway.elevation_ft
+    assert pilot.state.alt_ft >= floor + DH_AGL_FT - 30
+    assert PilotEvent.LANDED not in pilot.events
+    assert pilot.phase is PilotPhase.CLIMB
+
+
+def test_go_around_rejected_after_touchdown():
+    plan = _plan(ident="tw-roll", callsign="PBD6105", airline="PBD", mode_s=1402024)
+    pilot = _pilot(plan, phase=PilotPhase.APPROACH)
+    atc = _tower(auto=False)
+    atc.add(pilot, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("tw-roll").requested_landing, limit=20)
+    atc.issue_landing("tw-roll")
+    _until(atc, lambda: PilotEvent.LANDED in pilot.events, limit=400)
+    with pytest.raises(ValueError, match="на земле"):
+        atc.issue_go_around("tw-roll")
+    assert pilot.phase is PilotPhase.LANDING
+    texts = _texts(atc)
+    assert "уходите на второй круг" not in " ".join(_norm(item) for item in texts)
+
+
+def test_handoff_does_not_double_step_with_ground():
+    plan = _plan(ident="tw-dbl", callsign="SBI25", airline="SBI", mode_s=1402025)
+    pilot = _pilot(plan, phase=PilotPhase.APPROACH)
+    clock = {"t": 0.0}
+    bus = RadioBus(clock=lambda: clock["t"])
+    ground = GroundAtc(bus, freq=GROUND_FREQ, station=GROUND, qnh=1013)
+    atc = TowerAtc(
+        bus, freq=TOWER_FREQ, station=TOWER, ground=ground,
+        ground_freq=GROUND_FREQ, ground_station=GROUND, auto_respond=True,
+    )
+    atc._clock = clock  # noqa: SLF001
+    atc.add(pilot, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("tw-dbl").ground_checked_in, limit=700)
+    assert "tw-dbl" in ground.flights
+    route_before = tuple((pt.lat, pt.lon, pt.name) for pt in pilot.plan.taxi_in.points)
+    t0 = pilot.t
+    clock["t"] = atc.now + 1.0
+    atc.tick(1.0)
+    ground.now = atc.now
+    ground.tick(1.0)
+    assert pilot.t == pytest.approx(t0 + 1.0)
+    route_after = tuple((pt.lat, pt.lon, pt.name) for pt in pilot.plan.taxi_in.points)
+    assert route_after == route_before
+    assert len(ground.flights) == 1
+
+
 def test_lineup_does_not_start_takeoff_roll():
     plan = _plan(ident="tw-line", callsign="PBD6105", airline="PBD", mode_s=1402004)
     pilot = _pilot(plan, phase=PilotPhase.TAXI_OUT)
@@ -268,6 +364,7 @@ def test_continue_approach_then_landing_vacate_and_ground_handoff():
     _until(atc, lambda: PilotEvent.LANDED in pilot.events, limit=400)
     assert pilot.state.on_ground
     _until(atc, lambda: atc.flight("tw-arr").reported_vacated, limit=200)
+    assert _lateral_m(pilot) >= 55.0
     atc.issue_contact_ground("tw-arr")
     atc.drain_radio()
     flight = atc.flight("tw-arr")
@@ -322,6 +419,28 @@ def test_landing_without_clearance_goes_around_at_decision_height():
     assert "продолжайте заход" in blob
     assert "ухожу на второй круг" in blob
     assert "посадку разрешаю" not in blob
+    reports = [item for item in texts if "ухожу на второй круг" in _norm(item)]
+    assert len(reports) == 1
+
+
+def test_go_around_after_continue_approach():
+    plan = _plan(ident="tw-cga", callsign="AFL1234", airline="AFL", mode_s=1402021)
+    pilot = _pilot(plan, phase=PilotPhase.APPROACH)
+    atc = _tower(auto=False)
+    atc.add(pilot, runway="24C", arrival=True)
+    _until(atc, lambda: atc.flight("tw-cga").requested_landing, limit=20)
+    atc.issue_continue("tw-cga")
+    alt0 = pilot.state.alt_ft
+    _advance(atc, 12)
+    assert pilot.phase is PilotPhase.APPROACH
+    assert pilot.state.alt_ft < alt0 - 40
+    atc.issue_go_around("tw-cga")
+    assert PilotEvent.GO_AROUND in pilot.events
+    assert pilot.phase is PilotPhase.CLIMB
+    texts = _texts(atc)
+    blob = " ".join(_norm(item) for item in texts)
+    assert "продолжайте заход" in blob
+    assert "уходите на второй круг" in blob
     reports = [item for item in texts if "ухожу на второй круг" in _norm(item)]
     assert len(reports) == 1
 

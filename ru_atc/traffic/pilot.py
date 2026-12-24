@@ -989,13 +989,21 @@ class Pilot:
             self.waiting_for = None
             self._enter(PilotPhase.LANDING)
 
+    def _decision_floor_ft(self) -> float:
+        """Пол для ВПР: высота земли, а если её нет — превышение полосы."""
+        ground = float(self.state.ground_ft)
+        elev = float(self.plan.arrival_runway.elevation_ft)
+        if ground <= 0.0 or ground + 1.0 < elev:
+            return elev
+        return ground
+
     def _must_go_around(self) -> bool:
         """На ВПР без посадки — уход. ``auto_clear`` сам выдаёт разрешение."""
         if self.auto_clear or Clearance.LANDING in self._granted:
             return False
         if self.state.on_ground:
             return True
-        agl = self.state.alt_ft - self.state.ground_ft
+        agl = self.state.alt_ft - self._decision_floor_ft()
         return agl <= DH_AGL_FT
 
     def _approach_vs(self, dist_m: float) -> float:

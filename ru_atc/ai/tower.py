@@ -164,7 +164,7 @@ class TowerAtc:
             self.now += float(dt)
             if step_pilots:
                 for flight in self.flights.values():
-                    if dt > 0.0:
+                    if dt > 0.0 and not self._ground_owns(flight):
                         flight.pilot.step(dt)
             self._observe()
             self.bus.tick(self.now)
@@ -226,11 +226,13 @@ class TowerAtc:
     def issue_takeoff(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
-            flight.takeoff_cleared = True
-            if flight.lineup_cleared or flight.pilot.phase in (
+            ready = flight.lineup_cleared or flight.pilot.phase in (
                 PilotPhase.LINEUP, PilotPhase.TAKEOFF,
-            ):
-                flight.pilot.grant(Clearance.TAKEOFF)
+            )
+            if not ready:
+                raise ValueError("взлёт: сначала нужен исполнительный")
+            flight.takeoff_cleared = True
+            flight.pilot.grant(Clearance.TAKEOFF)
             ins = AtcInstruction("takeoff", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, ВПП {{rwy:{flight.runway}}}, взлёт разрешаю",
@@ -262,9 +264,11 @@ class TowerAtc:
     def issue_go_around(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
+            if not flight.pilot.go_around():
+                raise ValueError("уход на второй круг: борт уже на земле")
             flight.commanded_go_around = True
             flight.landing_cleared = False
-            flight.pilot.go_around()
+            flight.continue_cleared = False
             ins = AtcInstruction("go_around")
             self._speak_and_readback(flight, ins, "{cs}, уходите на второй круг")
             flight.pending_request = ""
@@ -274,6 +278,10 @@ class TowerAtc:
         """После освобождения ВПП: «работайте с рулением <частота>»."""
         with self._lock:
             flight = self._flight(ident)
+            if not flight.reported_vacated:
+                raise ValueError("полоса ещё не освобождена")
+            if flight.handed_off and flight.last_instruction is not None:
+                return flight.last_instruction
             ins = AtcInstruction(
                 "contact", station=self.ground_station, freq=self.ground_freq,
             )
@@ -307,6 +315,12 @@ class TowerAtc:
             return self.flights[ident]
         except KeyError as exc:
             raise KeyError(f"борт {ident} не на связи с вышкой") from exc
+
+    def _ground_owns(self, flight: TowerFlight) -> bool:
+        """После передачи земле шаг кинематики делает GroundAtc, не вышка."""
+        if not flight.handed_off or self.ground is None:
+            return False
+        return flight.ident in getattr(self.ground, "flights", {})
 
     def _observe(self) -> None:
         for flight in list(self.flights.values()):
@@ -388,6 +402,7 @@ class TowerAtc:
         flight.continue_cleared = False
         if flight.commanded_go_around:
             flight.reported_go_around = True
+            flight.commanded_go_around = False
             return
         if flight.reported_go_around:
             return
@@ -471,11 +486,9 @@ class TowerAtc:
         if not flight.arrival or flight.reported_vacated:
             return False
         pilot = flight.pilot
-        if pilot.phase is PilotPhase.TAXI_IN:
-            return True
         if pilot.phase is PilotPhase.ARRIVED:
             return True
-        if pilot.phase is PilotPhase.LANDING and pilot.state.on_ground:
+        if pilot.phase in (PilotPhase.TAXI_IN, PilotPhase.LANDING) and pilot.state.on_ground:
             return self._off_runway(pilot)
         return False
 
