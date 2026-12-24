@@ -668,3 +668,287 @@ def test_direct_phrase_uses_fix_tag_and_russian_radio():
 
 def test_runway_heading_constant_matches_pattern():
     assert 200.0 < RUNWAY_HDG < 280.0
+
+
+def test_heading_wraps_across_north_the_short_way():
+    plan = _plan(ident="ap-wrap", callsign="AFL1234", airline="AFL", mode_s=1403025)
+    pilot = _pilot(plan, phase=PilotPhase.CRUISE)
+    pilot.kinematics.state.heading_deg = 350.0
+    pilot.kinematics.state.track_deg = 350.0
+    atc = _radar()
+    atc.add(pilot)
+    atc.issue_heading("ap-wrap", 10)
+    seen = []
+    for _ in range(40):
+        _advance(atc, 1.0)
+        seen.append(pilot.state.heading_deg)
+        if min(pilot.state.heading_deg, 360.0 - abs(pilot.state.heading_deg - 10.0)) < 8:
+            break
+    assert not any(90.0 < hdg < 270.0 for hdg in seen)
+    assert min(abs(pilot.state.heading_deg - 10.0), abs(pilot.state.heading_deg - 370.0)) < 12
+
+
+def test_heading_after_approach_clearance_cancels_intercept():
+    plan = _plan(ident="ap-vecoff", callsign="AFL1234", airline="AFL", mode_s=1403026)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 14.0)
+    lat, lon = destination(lat, lon, (runway.heading_deg + 90.0) % 360.0, 3.5)
+    heading = (runway.heading_deg - 30.0) % 360.0
+    state = KinematicState.flying(
+        lat, lon, heading_deg=heading, alt_ft=2800.0, ias_kt=180.0, ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.DESCENT, state=state, auto_clear=False)
+    atc = _radar()
+    atc.add(pilot, runway="24C", arrival=True)
+    atc.drain_radio()
+    atc.issue_approach("ap-vecoff", runway="24C")
+    _advance(atc, 3)
+    atc.issue_heading("ap-vecoff", 90)
+    assert pilot.atc.approach_cleared is False
+    _until(atc, lambda: abs((pilot.state.heading_deg - 90 + 180) % 360 - 180) < 12, limit=80)
+    assert not pilot.atc.established
+
+
+def test_cleared_approach_captures_from_parallel_offset():
+    plan = _plan(ident="ap-par", callsign="SBI25", airline="SBI", mode_s=1403027)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 16.0)
+    lat, lon = destination(lat, lon, (runway.heading_deg + 90.0) % 360.0, 6.0)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg, alt_ft=3000.0, ias_kt=180.0,
+        ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.DESCENT, state=state, auto_clear=False)
+    atc = _radar()
+    atc.add(pilot, runway="24C", arrival=True)
+    atc.issue_heading("ap-par", int(round(runway.heading_deg)))
+    atc.issue_approach("ap-par", runway="24C")
+    _until(atc, lambda: pilot.atc.established, limit=300)
+    assert pilot.phase is PilotPhase.APPROACH
+
+
+def test_ils_does_not_capture_behind_or_from_wrong_end():
+    plan = _plan(ident="ap-rev", callsign="PBD6105", airline="PBD", mode_s=1403028)
+    runway = plan.arrival_runway
+    lat, lon = destination(runway.lat, runway.lon, runway.heading_deg, 8.0)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=(runway.heading_deg + 180.0) % 360.0, alt_ft=2000.0,
+        ias_kt=160.0, ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.DESCENT, state=state, auto_clear=False)
+    dist, _xtk, on_side = pilot._localizer()
+    assert dist > 7000
+    assert on_side is False
+    assert pilot._ils_established() is False
+    pilot.clear_approach()
+    for _ in range(40):
+        pilot.step(1.0)
+        if pilot.atc.established:
+            err = abs((pilot.state.heading_deg - runway.heading_deg + 180) % 360 - 180)
+            assert err <= 28
+            break
+    else:
+        assert pilot.atc.established is False
+
+
+def test_close_final_does_not_fly_back_to_ten_km_fix():
+    plan = _plan(ident="ap-cls", callsign="AFL1234", airline="AFL", mode_s=1403029)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 0.5)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg, alt_ft=plan.elevation_ft + 400.0,
+        ias_kt=140.0, ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.DESCENT, state=state, auto_clear=False)
+    before = meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+    pilot.clear_approach()
+    closest = before
+    captured = False
+    for _ in range(12):
+        pilot.step(1.0)
+        closest = min(closest, meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon))
+        if pilot.atc.established or PilotEvent.ESTABLISHED in pilot.events:
+            captured = True
+    after = meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+    assert captured
+    assert closest < 120.0
+    assert after < 2000.0
+
+
+def test_takeoff_heading_does_not_freeze_climb():
+    plan = _plan(ident="ap-tof", callsign="AFL1234", airline="AFL", mode_s=1403030)
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.TAKEOFF, auto_clear=True)
+    for _ in range(120):
+        pilot.step(1.0)
+        if not pilot.state.on_ground:
+            break
+    assert pilot.state.on_ground is False
+    pilot.assign_heading(90)
+    for _ in range(80):
+        pilot.step(1.0)
+        if pilot.phase is PilotPhase.CLIMB:
+            break
+    assert pilot.phase is PilotPhase.CLIMB
+    assert pilot.state.alt_ft - pilot.state.ground_ft >= 180.0
+
+
+def test_decision_height_go_around_while_heading_assigned():
+    plan = _plan(ident="ap-dh", callsign="SBI25", airline="SBI", mode_s=1403031)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 1.5)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg, alt_ft=runway.elevation_ft + 180.0,
+        ias_kt=140.0, vs_fpm=-400.0, ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=state, auto_clear=False)
+    pilot.assign_heading(runway.heading_deg)
+    pilot.step(1.0)
+    assert PilotEvent.GO_AROUND in pilot.events
+    assert pilot.phase is PilotPhase.CLIMB
+
+
+def test_hold_exits_on_heading_and_direct_pass_holds_course():
+    plan = _plan(ident="ap-hx", callsign="AFL1234", airline="AFL", mode_s=1403032)
+    pilot = _pilot(plan, phase=PilotPhase.CRUISE)
+    hold = _fix(plan, "toc")
+    atc = _radar()
+    atc.add(pilot)
+    atc.issue_direct("ap-hx", "TOC")
+    _until(atc, lambda: meters(pilot.state.lat, pilot.state.lon, hold.lat, hold.lon) < 2500, limit=240)
+    atc.issue_hold("ap-hx", "TOC", inbound_deg=pilot.state.heading_deg)
+    _until(atc, lambda: PilotEvent.HOLDING in pilot.events, limit=180)
+    atc.issue_heading("ap-hx", 90)
+    assert pilot.atc.hold_fix is None
+    _until(atc, lambda: abs((pilot.state.heading_deg - 90 + 180) % 360 - 180) < 15, limit=80)
+    atc.issue_direct("ap-hx", "downwind")
+    target = _fix(plan, "downwind")
+    _until(atc, lambda: pilot.atc.direct is None, limit=300)
+    locked = pilot.state.heading_deg
+    _advance(atc, 15)
+    assert abs((pilot.state.heading_deg - locked + 180) % 360 - 180) < 8
+    assert meters(pilot.state.lat, pilot.state.lon, target.lat, target.lon) > 400
+
+
+def test_handoff_during_descent_checks_in_with_tower():
+    plan = _plan(ident="ap-dsc", callsign="AFL1234", airline="AFL", mode_s=1403033)
+    pilot = _pilot(plan, phase=PilotPhase.DESCENT)
+    bus, clock = _bus()
+    tower = TowerAtc(bus, freq=TOWER_FREQ, station=TOWER)
+    approach = _approach_unit(bus, clock, tower=tower)
+    approach.add(pilot, runway="24C", arrival=True)
+    approach.drain_radio()
+    approach.issue_contact_tower("ap-dsc")
+    approach.drain_radio()
+    assert "ap-dsc" in tower.flights
+    tower.now = approach.now
+    for _ in range(6):
+        clock["t"] = tower.now + 1.0
+        tower.tick(1.0, step_pilots=False)
+    tower.drain_radio()
+    texts = [item.text for item in bus.journal()]
+    blob = " ".join(_norm(item) for item in texts)
+    assert "на посадочном" in blob
+    assert tower.flight("ap-dsc").checked_in
+    checks = [item for item in texts if "на посадочном" in _norm(item)]
+    assert len(checks) == 1
+
+
+def test_commands_rejected_after_handoff():
+    plan = _plan(ident="ap-post", callsign="AFL1234", airline="AFL", mode_s=1403034)
+    pilot = _pilot(plan, phase=PilotPhase.DESCENT)
+    bus, clock = _bus()
+    approach = _approach_unit(bus, clock)
+    radar = _radar(bus, clock, peer=approach)
+    approach.peer = radar
+    radar.add(pilot, arrival=True)
+    radar.drain_radio()
+    radar.issue_contact_approach("ap-post")
+    radar.drain_radio()
+    with pytest.raises(ValueError, match="уже передан"):
+        radar.issue_heading("ap-post", 180)
+    approach.issue_heading("ap-post", 180)
+    assert approach.flight("ap-post").assigned_heading == 180
+
+
+def test_auto_contact_tower_waits_for_approach_readback():
+    plan = _plan(ident="ap-ord2", callsign="AFL1234", airline="AFL", mode_s=1403035)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 10.0)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg, alt_ft=2200.0, ias_kt=160.0,
+        ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.DESCENT, state=state, auto_clear=False)
+    bus, clock = _bus()
+    tower = TowerAtc(bus, freq=TOWER_FREQ, station=TOWER)
+    atc = _radar(bus, clock, auto=True, tower=tower)
+    atc.add(pilot, runway="24C", arrival=True)
+    atc.issue_approach("ap-ord2", runway="24C")
+    for _ in range(40):
+        clock["t"] = atc.now + 1.0
+        atc.tick(1.0)
+        if atc.flight("ap-ord2").handed_off:
+            break
+    atc.drain_radio()
+    texts = [item.text for item in bus.journal()]
+    cleared = next(i for i, text in enumerate(texts) if "заход ils" in _norm(text) and "разрешаю" in _norm(text))
+    readback = next(i for i, text in enumerate(texts) if "заход ils" in _norm(text) and "разрешили" in _norm(text))
+    contact = next(i for i, text in enumerate(texts) if "работайте с шереметьево-старт" in _norm(text))
+    assert cleared < readback < contact
+
+
+def test_climb_rejects_target_below_and_invalid_level():
+    plan = _plan(ident="ap-clb", callsign="AFL1234", airline="AFL", mode_s=1403036)
+    pilot = _pilot(plan, phase=PilotPhase.CRUISE)
+    atc = _radar()
+    atc.add(pilot)
+    with pytest.raises(ValueError, match="ниже текущей"):
+        atc.issue_climb("ap-clb", altitude_ft=2000)
+    with pytest.raises(ValueError, match="эшелон"):
+        atc.issue_descend("ap-clb", level=0)
+    with pytest.raises(ValueError, match="выше текущей"):
+        atc.issue_descend("ap-clb", altitude_ft=8000)
+
+
+def test_tower_without_radar_does_not_hand_off_departure():
+    plan = _plan(ident="ap-tw", callsign="AFL1234", airline="AFL", mode_s=1403037)
+    pilot = _pilot(plan, phase=PilotPhase.CLIMB)
+    bus, clock = _bus()
+    tower = TowerAtc(bus, freq=TOWER_FREQ, station=TOWER, auto_respond=True)
+    tower._clock = clock  # noqa: SLF001
+    tower.add(pilot, runway="24C", arrival=False)
+    for _ in range(12):
+        clock["t"] = tower.now + 1.0
+        tower.tick(1.0)
+    tower.drain_radio()
+    assert tower.radar is None
+    assert tower.flight("ap-tw").radar_handed_off is False
+    blob = " ".join(_norm(item.text) for item in bus.journal())
+    assert "работайте с шереметьево-круг" not in blob
+
+
+def test_double_step_tower_and_radar_after_departure_handoff():
+    plan = _plan(ident="ap-dbl2", callsign="SBI25", airline="SBI", mode_s=1403038)
+    pilot = _pilot(plan, phase=PilotPhase.CLIMB)
+    bus, clock = _bus()
+    radar = _radar(bus, clock)
+    tower = TowerAtc(
+        bus, freq=TOWER_FREQ, station=TOWER, radar=radar,
+        radar_freq=RADAR_FREQ, radar_station=RADAR,
+    )
+    tower.add(pilot, runway="24C", arrival=False)
+    tower.issue_contact_radar("ap-dbl2")
+    tower.drain_radio()
+    radar.drain_radio()
+    assert "ap-dbl2" in radar.flights
+    t0 = pilot.t
+    clock["t"] = tower.now + 1.0
+    tower.tick(1.0)
+    radar.now = tower.now
+    radar.tick(1.0)
+    assert pilot.t == pytest.approx(t0 + 1.0)

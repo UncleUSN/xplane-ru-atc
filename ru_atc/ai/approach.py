@@ -38,7 +38,10 @@ def _norm_fix(name: str) -> str:
 
 def fl_to_ft(level: int) -> float:
     """Эшелон 70 → 7000 футов. Давление стандартное, как у модели высоты."""
-    return float(int(level)) * 100.0
+    number = int(level)
+    if number < 1 or number > 600:
+        raise ValueError("эшелон вне диапазона 1..600")
+    return float(number) * 100.0
 
 
 def plan_fixes(plan) -> Dict[str, RoutePoint]:
@@ -341,6 +344,7 @@ class ApproachAtc:
             flight.assigned_heading = hdg
             flight.direct_fix = ""
             flight.hold_fix = ""
+            flight.approach_cleared = False
             ins = AtcInstruction("heading", heading=hdg)
             self._speak_and_readback(flight, ins, f"{{cs}}, курс {{hdg:{hdg}}}")
             return ins
@@ -364,6 +368,7 @@ class ApproachAtc:
             flight.pilot.assign_hold(point, inbound_deg=inbound_deg)
             flight.hold_fix = _norm_fix(fix)
             flight.direct_fix = ""
+            flight.approach_cleared = False
             ins = AtcInstruction("hold", hold_fix=_norm_fix(fix))
             self._speak_and_readback(flight, ins, f"{{cs}}, ожидайте {{fix:{_norm_fix(fix)}}}")
             return ins
@@ -378,6 +383,7 @@ class ApproachAtc:
             flight.pilot.assign_direct(point)
             flight.direct_fix = _norm_fix(fix)
             flight.hold_fix = ""
+            flight.approach_cleared = False
             ins = AtcInstruction("direct", direct_fix=_norm_fix(fix))
             self._speak_and_readback(flight, ins, f"{{cs}}, прямо на {{fix:{_norm_fix(fix)}}}")
             return ins
@@ -400,6 +406,9 @@ class ApproachAtc:
             hdg = 360 if hdg == 0 else hdg
             flight.pilot.assign_heading(hdg)
             flight.assigned_heading = hdg
+            flight.direct_fix = ""
+            flight.hold_fix = ""
+            flight.approach_cleared = False
             if altitude_ft is not None:
                 flight.pilot.assign_altitude(int(altitude_ft))
                 flight.assigned_alt_ft = int(altitude_ft)
@@ -500,8 +509,10 @@ class ApproachAtc:
     def issue_standby(self, ident: str) -> str:
         with self._lock:
             flight = self._flight(ident)
+            if flight.handed_off:
+                raise ValueError("борт уже передан другому органу")
             display, speech = self._render(flight, "{cs}, ожидайте")
-            if self._request_unfinished(flight):
+            if self._request_unfinished(flight) or self._readback_unfinished(flight):
                 self._deferred.append(("standby", flight.ident, display, speech))
             else:
                 self._enqueue_atc(flight, display)
@@ -540,10 +551,17 @@ class ApproachAtc:
             raise ValueError("нужна высота или эшелон")
         if level is not None:
             target = fl_to_ft(int(level))
+        else:
+            target = float(int(altitude_ft))
+        current = float(flight.pilot.state.alt_ft)
+        if climb and target < current - 280.0:
+            raise ValueError("набор: цель ниже текущей высоты")
+        if not climb and target > current + 280.0:
+            raise ValueError("снижение: цель выше текущей высоты")
+        if level is not None:
             flight.assigned_level = int(level)
             flight.assigned_alt_ft = int(target)
         else:
-            target = float(int(altitude_ft))
             flight.assigned_level = None
             flight.assigned_alt_ft = int(altitude_ft)
         flight.pilot.assign_altitude(target)
@@ -552,6 +570,9 @@ class ApproachAtc:
             hdg = 360 if hdg == 0 else hdg
             flight.pilot.assign_heading(hdg)
             flight.assigned_heading = hdg
+            flight.direct_fix = ""
+            flight.hold_fix = ""
+            flight.approach_cleared = False
         if speed_kt is not None:
             flight.pilot.assign_speed(int(speed_kt))
             flight.assigned_speed = int(speed_kt)
@@ -595,6 +616,8 @@ class ApproachAtc:
     def _require_air(self, flight: ApproachFlight) -> None:
         if flight.pilot.state.on_ground:
             raise ValueError("команда в воздухе: борт на земле")
+        if flight.handed_off:
+            raise ValueError("борт уже передан другому органу")
 
     def _fix(self, flight: ApproachFlight, name: str) -> RoutePoint:
         key = _norm_fix(name)
@@ -620,8 +643,10 @@ class ApproachAtc:
             self._observe_flight(flight)
 
     def _flush_radio(self) -> None:
-        self._flush_auto()
+        # Сначала отложенное указание, потом автопередача: иначе «работайте»
+        # обгоняет ещё не выданное разрешение захода.
         self._flush_deferred()
+        self._flush_auto()
         self._flush_peer_checkin()
         if self.bus.pending() and not self.bus.active():
             self.bus.tick(self.now)
@@ -663,7 +688,7 @@ class ApproachAtc:
 
     def _speak_and_readback(self, flight: ApproachFlight, ins: AtcInstruction, template: str) -> None:
         flight.last_instruction = ins
-        if self._request_unfinished(flight):
+        if self._request_unfinished(flight) or self._readback_unfinished(flight):
             self._deferred.append(("ins", flight.ident, ins, template))
             return
         self._emit_instruction(flight, ins, template)
@@ -728,8 +753,10 @@ class ApproachAtc:
                         radio=flight.radio,
                         arrival=arrival,
                     )
-            except ValueError:
-                pass
+            except ValueError as exc:
+                if "уже на связи" not in str(exc):
+                    flight.peer_checked_in = False
+                    raise
         if target is self.tower:
             # Вышка сама ставит «на посадочном», второй выход не дублируем.
             return
@@ -767,12 +794,15 @@ class ApproachAtc:
             item is tx for item in self.bus.active()
         )
 
+    def _readback_unfinished(self, flight: ApproachFlight) -> bool:
+        return self._tx_unfinished(flight.last_readback_tx)
+
     def _flush_auto(self) -> None:
         if not self.auto_respond:
             return
         for flight in list(self.flights.values()):
             kind = flight.auto_issue
-            if not kind or self._request_unfinished(flight):
+            if not kind or self._request_unfinished(flight) or self._readback_unfinished(flight):
                 continue
             flight.auto_issue = ""
             if kind == "contact_tower" and not flight.handed_off:
@@ -785,7 +815,7 @@ class ApproachAtc:
             flight = self.flights.get(ident)
             if flight is None:
                 continue
-            if self._request_unfinished(flight):
+            if self._request_unfinished(flight) or self._readback_unfinished(flight):
                 kept.append(item)
                 continue
             if item[0] == "standby":

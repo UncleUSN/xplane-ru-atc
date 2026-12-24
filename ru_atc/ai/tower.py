@@ -373,8 +373,8 @@ class TowerAtc:
             self._observe_flight(flight)
 
     def _flush_radio(self) -> None:
-        self._flush_auto()
         self._flush_deferred()
+        self._flush_auto()
         self._flush_handoff()
         self._flush_ground_checkin()
         self._flush_radar_handoff()
@@ -426,6 +426,16 @@ class TowerAtc:
             self._request_takeoff(flight)
 
     def _observe_arrival(self, flight: TowerFlight) -> None:
+        # Передача с круга или подхода может прийти ещё на снижении:
+        # выход «на посадочном» нужен сразу, посадку ждём на глиссаде.
+        if (
+            not flight.checked_in
+            and not flight.pilot.state.on_ground
+            and flight.pilot.phase in (
+                PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CLIMB, PilotPhase.CRUISE,
+            )
+        ):
+            self._check_in_arrival(flight)
         if flight.pilot.phase is PilotPhase.APPROACH:
             self._on_approaching(flight)
 
@@ -639,7 +649,11 @@ class TowerAtc:
             return
         for flight in list(self.flights.values()):
             kind = flight.auto_issue
-            if not kind or self._request_unfinished(flight):
+            if (
+                not kind
+                or self._request_unfinished(flight)
+                or self._tx_unfinished(flight.last_readback_tx)
+            ):
                 continue
             flight.auto_issue = ""
             if kind == "lineup" and not flight.lineup_cleared:
@@ -682,6 +696,7 @@ class TowerAtc:
                 and not flight.handed_off
                 and not flight.auto_issue
                 and not self._request_unfinished(flight)
+                and not self._tx_unfinished(flight.last_readback_tx)
             ):
                 self.issue_contact_ground(flight.ident)
 
@@ -695,7 +710,7 @@ class TowerAtc:
                 continue
             if flight.pilot.phase not in (PilotPhase.TAKEOFF, PilotPhase.CLIMB):
                 continue
-            if self._request_unfinished(flight):
+            if self._request_unfinished(flight) or self._tx_unfinished(flight.last_readback_tx):
                 continue
             if (
                 flight.last_instruction is not None
@@ -727,8 +742,10 @@ class TowerAtc:
                     radio=flight.radio,
                     arrival=False,
                 )
-            except ValueError:
-                pass
+            except ValueError as exc:
+                if "уже на связи" not in str(exc):
+                    flight.radar_checked_in = False
+                    raise
 
     def _render(self, flight: TowerFlight, template: str) -> Tuple[str, str]:
         ident = flight.radio.identity

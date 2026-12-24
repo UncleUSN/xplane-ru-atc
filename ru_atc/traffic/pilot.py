@@ -111,7 +111,8 @@ HOLD_LEG_S = 60.0
 # Луч курсового: борт уже на прямой, можно вести глиссаду фазы захода.
 ILS_CROSS_M = 450.0
 ILS_HEADING_DEG = 28.0
-ILS_INTERCEPT_M = 2800.0
+ILS_INTERCEPT_DEG = 30.0
+ILS_ESTABLISH_MIN_M = 250.0
 ILS_FINAL_KM = 10.0
 _CHUNK_S = 0.25
 _MAX_STEP_S = 30.0
@@ -724,6 +725,7 @@ class Pilot:
         self.atc.direct = None
         self.atc.hold_fix = None
         self.atc.hold_leg = ""
+        self.atc.approach_cleared = False
         self.atc.established = False
         self._leg_heading = heading
 
@@ -749,6 +751,7 @@ class Pilot:
         self.atc.heading_deg = None
         self.atc.hold_fix = None
         self.atc.hold_leg = ""
+        self.atc.approach_cleared = False
         self.atc.established = False
 
     def assign_hold(
@@ -770,6 +773,7 @@ class Pilot:
         self.atc.hold_leg_t = self.t
         self.atc.direct = None
         self.atc.heading_deg = None
+        self.atc.approach_cleared = False
         self.atc.established = False
 
     def clear_approach(self) -> None:
@@ -849,7 +853,12 @@ class Pilot:
         self.grant(self.waiting_for)
 
     def _once(self, dt: float) -> None:
+        # ВПР смотрим и при векторении: иначе курс на заходе пропускает второй круг.
+        if self.phase is PilotPhase.APPROACH and self._must_go_around():
+            self.go_around()
         if self._fly_assigned_nav(dt):
+            if self.phase is PilotPhase.APPROACH and self._must_go_around():
+                self.go_around()
             return
         phase = self.phase
         if phase is PilotPhase.PARKED:
@@ -1217,6 +1226,10 @@ class Pilot:
         """Курс, точка, схема или перехват. Фаза сама тогда маршрут не ведёт."""
         if self.state.on_ground or self.phase not in _AIR_ATC:
             return False
+        # Разбег, отрыв и переход в набор ведёт фаза взлёта, иначе борт
+        # зависает у полосы с заданным курсом и текущей высотой.
+        if self.phase is PilotPhase.TAKEOFF:
+            return False
         if self.atc.approach_cleared and not self.atc.established:
             self._fly_ils_intercept(dt)
             return not self.atc.established
@@ -1327,24 +1340,32 @@ class Pilot:
         segment = self._air_segment()
         runway = self.plan.arrival_runway
         dist, xtk, on_side = self._localizer()
-        heading = self.atc.heading_deg
-        if on_side and abs(xtk) <= ILS_INTERCEPT_M:
-            heading = runway.heading_deg
-            # Небольшой доворот на луч, пока поперечное ещё не в допуске захвата.
-            if abs(xtk) > ILS_CROSS_M:
-                lead = 20.0 if xtk > 0.0 else -20.0
-                heading = (runway.heading_deg + lead) % 360.0
-        elif heading is None:
-            lat, lon = destination(
-                runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, ILS_FINAL_KM,
-            )
+        # После разрешения захода ведём луч, а не старый курс векторения:
+        # параллельный курс в стороне от оси иначе так и не перехватит ILS.
+        if on_side:
+            heading = self._ils_intercept_heading(xtk)
             self._fly(dt, self._speed(
-                segment, alt_ft=alt, lat=lat, lon=lon, airborne=True,
+                segment, alt_ft=alt, heading_deg=heading, airborne=True,
             ))
             return
+        # Заход с обратной стороны или из-за порога: выходим на прямую спереди.
+        outbound_km = max(ILS_FINAL_KM, dist / 1000.0 + 2.0)
+        lat, lon = destination(
+            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outbound_km,
+        )
         self._fly(dt, self._speed(
-            segment, alt_ft=alt, heading_deg=heading, airborne=True,
+            segment, alt_ft=alt, lat=lat, lon=lon, airborne=True,
         ))
+
+    def _ils_intercept_heading(self, xtk: float) -> float:
+        """Курс перехвата: к оси, пока поперечное больше допуска захвата."""
+        runway = self.plan.arrival_runway.heading_deg
+        if abs(xtk) <= ILS_CROSS_M:
+            return runway
+        lead = ILS_INTERCEPT_DEG if xtk > 0.0 else -ILS_INTERCEPT_DEG
+        if abs(xtk) < 1200.0:
+            lead = 20.0 if xtk > 0.0 else -20.0
+        return (runway + lead) % 360.0
 
     def _localizer(self) -> tuple[float, float, bool]:
         """Удаление до порога, поперечное смещение (плюс — справа от курса) и сторона захода."""
@@ -1361,11 +1382,15 @@ class Pilot:
 
     def _ils_established(self) -> bool:
         dist, xtk, on_side = self._localizer()
-        if not on_side or dist < 800.0:
+        if not on_side or dist < ILS_ESTABLISH_MIN_M:
             return False
         if abs(xtk) > ILS_CROSS_M:
             return False
-        return angle_diff(self.state.heading_deg, self.plan.arrival_runway.heading_deg) <= ILS_HEADING_DEG
+        runway_hdg = self.plan.arrival_runway.heading_deg
+        if angle_diff(self.state.heading_deg, runway_hdg) > ILS_HEADING_DEG:
+            return False
+        # Путевой угол не даёт захватить луч задом наперёд при сносе.
+        return angle_diff(self.state.track_deg, runway_hdg) <= ILS_HEADING_DEG + 8.0
 
     def _fly_towards(self, dt: float, segment: SpeedSegment, alt_ft: float, point: RoutePoint | None) -> None:
         alt_ft = self._assigned_altitude(alt_ft)
