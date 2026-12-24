@@ -728,10 +728,8 @@ class RunwaySequencer:
         if not craft.on_ground:
             return False
         contact = _as_contact(craft)
-        if craft.runway and not same_runway(craft.runway, strip.name):
-            # На земле без своей полосы всё равно смотрим геометрию ленты.
-            if craft.role:
-                return False
+        # Чужая назначенная полоса не отменяет геометрию: заезд на параллельную
+        # ВПП занимает именно ту ленту, на которой борт стоит.
         if craft.stage == STAGE_HOLD and not craft.reserved:
             # Предварительный у UUEE лежит на осевой у порога: занимаем полосу
             # только когда борт уже ушёл вглубь полотна.
@@ -765,13 +763,26 @@ class RunwaySequencer:
         reciprocal = (strip.heading_deg + 180.0) % 360.0
         return angle_diff(from_thr, reciprocal) <= 45.0
 
+    def _occupies_runway(self, craft: SequenceAircraft, runway: str) -> bool:
+        """Физическая занятость именно этой полосы, не общий флаг своей ВПП."""
+        strip = self._strip(runway) if runway else None
+        if strip is not None:
+            return self._occupies(craft, strip)
+        return bool(
+            craft.occupying
+            and craft.runway
+            and runway
+            and same_runway(craft.runway, runway)
+        )
+
     def _in_queue(self, craft: SequenceAircraft, runway: str) -> bool:
         if craft.gone:
             return False
+        occupies_this = self._occupies_runway(craft, runway) if runway else bool(craft.occupying)
         if craft.runway and runway and not same_runway(craft.runway, runway):
-            if not craft.occupying:
-                return False
-        if craft.occupying or craft.reserved:
+            # Другая назначенная полоса: в эту очередь только при заезде на её полотно.
+            return occupies_this
+        if occupies_this or craft.occupying or craft.reserved:
             return True
         if not craft.requested:
             return False

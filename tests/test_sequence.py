@@ -640,6 +640,68 @@ def test_hold_does_not_occupy_but_roll_onto_runway_does():
     assert not seq.may_land("ai-arr", "24C")
 
 
+def test_parallel_runways_do_not_share_queue():
+    seq = _seq()
+    apt = _apt()
+    r24c = next(item for item in apt.runways if item.ident == "24C")
+    r24r = next(item for item in apt.runways if item.ident == "24R")
+    r24l = next(item for item in apt.runways if item.ident == "24L")
+    seq.observe(SequenceAircraft(
+        ident="SBI202", icao_type="A320", lat=r24c.lat, lon=r24c.lon,
+        heading_deg=r24c.heading_true, on_ground=True, runway="24C",
+        role=ROLE_DEPARTURE, stage="lineup", requested=True,
+    ))
+    seq.join_departure("SBI202", runway="24C")
+    seq.reserve("SBI202")
+    assert seq.aircraft("SBI202").occupying
+    assert seq.runway_busy("24C")
+    assert not seq.runway_busy("24R")
+    assert not seq.runway_busy("24L")
+
+    seq.observe_player(
+        _player_contact(
+            lat=r24r.lat, lon=r24r.lon, heading=r24r.heading_true, on_ground=True,
+        ),
+        runway="24R", role=ROLE_DEPARTURE, stage="hold", requested=True,
+    )
+    seq.join_departure(PLAYER_IDENT, runway="24R")
+    player_r = seq.slot(PLAYER_IDENT, "24R")
+    assert player_r is not None
+    assert player_r.number == 1
+    assert player_r.ahead_ident == ""
+    assert player_r.may_lineup
+    assert not player_r.wait
+    assert not player_r.runway_busy
+    assert [slot.ident for slot in seq.queue("24R")] == [PLAYER_IDENT]
+
+    seq.observe(SequenceAircraft(
+        ident="AFL24L", icao_type="B738", lat=r24l.lat, lon=r24l.lon,
+        heading_deg=r24l.heading_true, on_ground=True, runway="24L",
+        role=ROLE_DEPARTURE, stage="hold", requested=True,
+    ))
+    seq.join_departure("AFL24L", runway="24L")
+    hold_l = seq.slot("AFL24L", "24L")
+    assert hold_l is not None
+    assert hold_l.number == 1
+    assert hold_l.may_lineup
+    assert not seq.runway_busy("24L")
+
+    # Заезд на чужое полотно блокирует именно ту полосу, куда борт выкатился.
+    seq.observe(SequenceAircraft(
+        ident="SBI202", icao_type="A320", lat=r24r.lat, lon=r24r.lon,
+        heading_deg=r24r.heading_true, on_ground=True, runway="24C",
+        role=ROLE_DEPARTURE, stage="lineup", requested=True,
+    ))
+    seq.join_departure("SBI202", runway="24C")
+    seq.reserve("SBI202")
+    assert seq.runway_busy("24R")
+    blocked = seq.slot(PLAYER_IDENT, "24R")
+    assert blocked is not None
+    assert not blocked.may_lineup
+    assert blocked.runway_busy
+    assert seq.slot("AFL24L", "24L").may_lineup
+
+
 def test_opposite_ends_share_occupancy():
     seq = _seq()
     apt = _apt()
