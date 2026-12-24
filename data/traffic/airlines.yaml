@@ -1,0 +1,552 @@
+# Авиакомпании четырёх базовых аэропортов: UUEE, UUDD, UUWW, ULLI.
+# Нужен генератору трафика (#43), стоянкам (#42) и подбору ливреи CSL.
+#
+# Позывной ``spoken`` для российских компаний совпадает с таблицей
+# ``phraseology.callsign.DEFAULT_AIRLINES``: в эфире «Сибирь 213», не «S7 213».
+# Иностранных компаний в той таблице нет — здесь русская форма, близкая
+# к тому, как их называют в русскоязычном эфире.
+#
+# ``hubs`` — базовые аэропорты из четвёрки. ``airports`` — где компания
+# бывает, с весом для генерации расписания. Хаб тоже перечислен в ``airports``.
+# Вес — относительная доля, не процент и не число рейсов.
+#
+# Ливреи: код оператора ICAO, как в строках AIRLINE пакетов Bluebell
+# и X-CSL. Пустой список — в типичном пакете своей раскраски нет,
+# подборщик вернёт запасной вариант без ливреи. Поле ``livery`` протокола
+# плагина — только особая окраска (SkyTeam и т.п.); обычная ливрея
+# компании идёт кодом ``airline``, пустую строку схема не принимает.
+#
+# Типы ВС — коды Doc 8643. Основной набор совпадает с performance.yaml;
+# CRJ2 нужен РусЛайн и Ямалу, в справочнике характеристик его пока нет.
+
+airports: [UUEE, UUDD, UUWW, ULLI]
+
+airlines:
+  AFL:
+    iata: SU
+    name: Аэрофлот
+    spoken: Аэрофлот
+    aliases: [aeroflot, SU]
+    types: [A320, A321, A20N, A21N, A333, B77W, SU95]
+    hubs: [UUEE]
+    airports:
+      UUEE: {hub: true, weight: 100}
+      ULLI: {hub: false, weight: 35}
+      UUDD: {hub: false, weight: 8}
+      UUWW: {hub: false, weight: 6}
+    liveries:
+      bluebell: [AFL]
+      xcsl: [AFL]
+
+  SDM:
+    iata: FV
+    name: Россия
+    spoken: Россия
+    aliases: [rossiya, FV]
+    types: [A319, A320, B738, B77W, SU95]
+    hubs: [ULLI, UUEE]
+    airports:
+      ULLI: {hub: true, weight: 100}
+      UUEE: {hub: true, weight: 70}
+      UUDD: {hub: false, weight: 10}
+      UUWW: {hub: false, weight: 8}
+    liveries:
+      bluebell: [SDM]
+      xcsl: [SDM]
+
+  SBI:
+    iata: S7
+    name: S7 Airlines
+    spoken: Сибирь
+    aliases: [s7, сибирь, S7]
+    types: [A319, A320, A321, A20N, A21N, E170, B738]
+    hubs: [UUDD]
+    airports:
+      UUDD: {hub: true, weight: 100}
+      ULLI: {hub: false, weight: 28}
+      UUEE: {hub: false, weight: 12}
+      UUWW: {hub: false, weight: 8}
+    liveries:
+      bluebell: [SBI]
+      xcsl: [SBI]
+
+  PBD:
+    iata: DP
+    name: Победа
+    spoken: Победа
+    aliases: [pobeda, DP]
+    types: [B738, B38M]
+    hubs: [UUWW]
+    airports:
+      UUWW: {hub: true, weight: 100}
+      ULLI: {hub: false, weight: 30}
+      UUEE: {hub: false, weight: 10}
+      UUDD: {hub: false, weight: 8}
+    liveries:
+      bluebell: [PBD]
+      xcsl: [PBD]
+
+  SVR:
+    iata: U6
+    name: Уральские авиалинии
+    spoken: Уральские
+    aliases: [ural, уральские авиалинии, U6]
+    types: [A319, A320, A321, A20N]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 40}
+      UUEE: {hub: false, weight: 28}
+      ULLI: {hub: false, weight: 32}
+      UUWW: {hub: false, weight: 12}
+    liveries:
+      bluebell: [SVR]
+      xcsl: [SVR]
+
+  UTA:
+    iata: UT
+    name: ЮТэйр
+    spoken: ЮТэйр
+    aliases: [utair, ютейр, UT]
+    types: [B738, AT72, AT76]
+    hubs: [UUWW]
+    airports:
+      UUWW: {hub: true, weight: 90}
+      ULLI: {hub: false, weight: 22}
+      UUDD: {hub: false, weight: 14}
+      UUEE: {hub: false, weight: 8}
+    liveries:
+      bluebell: [UTA]
+      xcsl: [UTA]
+
+  NWS:
+    iata: N4
+    name: Нордвинд
+    spoken: Нордвинд
+    aliases: [nordwind, nordwind airlines, N4]
+    types: [A321, A333, B738, B772, B77W]
+    hubs: [UUEE]
+    airports:
+      UUEE: {hub: true, weight: 80}
+      ULLI: {hub: false, weight: 18}
+      UUDD: {hub: false, weight: 10}
+    liveries:
+      bluebell: [NWS]
+      xcsl: [NWS]
+
+  AZO:
+    iata: A4
+    name: Азимут
+    spoken: Азимут
+    aliases: [azimuth, A4]
+    types: [SU95]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 22}
+      UUWW: {hub: false, weight: 18}
+      ULLI: {hub: false, weight: 16}
+    liveries:
+      bluebell: [AZO]
+      xcsl: [AZO]
+
+  RWZ:
+    iata: WZ
+    name: Red Wings
+    spoken: Ред Вингс
+    aliases: [red wings, ред вингс, WZ]
+    types: [B738, A321, SU95, B77W]
+    hubs: [UUDD]
+    airports:
+      UUDD: {hub: true, weight: 70}
+      UUWW: {hub: false, weight: 16}
+      ULLI: {hub: false, weight: 14}
+      UUEE: {hub: false, weight: 8}
+    liveries:
+      bluebell: [RWZ]
+      xcsl: [RWZ]
+
+  AUL:
+    iata: 5N
+    name: Смартавиа
+    spoken: Смартавиа
+    aliases: [smartavia, 5N]
+    types: [B738]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 24}
+      ULLI: {hub: false, weight: 28}
+    liveries:
+      bluebell: [AUL]
+      xcsl: [AUL]
+
+  LLM:
+    iata: YC
+    name: Ямал
+    spoken: Ямал
+    aliases: [yamal, YC]
+    types: [A320, A321, CRJ2]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 36}
+      UUEE: {hub: false, weight: 8}
+    liveries:
+      bluebell: [LLM]
+      xcsl: [LLM]
+
+  AZV:
+    iata: ZF
+    name: Азур Эйр
+    spoken: Азур
+    aliases: [azur, azur air, азур эйр, ZF]
+    types: [B738, B763, B772]
+    hubs: [UUDD, UUWW]
+    airports:
+      UUDD: {hub: true, weight: 40}
+      UUWW: {hub: true, weight: 36}
+      ULLI: {hub: false, weight: 12}
+    liveries:
+      bluebell: [AZV]
+      xcsl: [AZV]
+
+  TYA:
+    iata: Y7
+    name: NordStar
+    spoken: Нордстар
+    aliases: [nordstar, норд стар, Y7]
+    types: [B738, AT76]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 30}
+      UUEE: {hub: false, weight: 14}
+    liveries:
+      bluebell: [TYA]
+      xcsl: [TYA]
+
+  KAR:
+    iata: EO
+    name: Икар
+    spoken: Пегас
+    aliases: [ikar, икар, пегас, EO]
+    types: [B738]
+    hubs: [UUWW]
+    airports:
+      UUWW: {hub: true, weight: 50}
+      ULLI: {hub: false, weight: 10}
+    liveries:
+      bluebell: [KAR]
+      xcsl: [KAR]
+
+  RLU:
+    iata: 7R
+    name: РусЛайн
+    spoken: РусЛайн
+    aliases: [rusline, рус лайн, 7R]
+    types: [CRJ2, E190]
+    hubs: [UUWW]
+    airports:
+      UUWW: {hub: true, weight: 34}
+      UUDD: {hub: false, weight: 16}
+    liveries:
+      bluebell: [RLU]
+      xcsl: [RLU]
+
+  SYL:
+    iata: R3
+    name: Якутия
+    spoken: Якутия
+    aliases: [yakutia, R3]
+    types: [B738, SU95]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 12}
+      UUDD: {hub: false, weight: 10}
+      UUWW: {hub: false, weight: 8}
+    liveries:
+      bluebell: [SYL]
+      xcsl: [SYL]
+
+  GZP:
+    iata: 4G
+    name: Газпром авиа
+    spoken: Газпром
+    aliases: [gazprom, газпромавиа, 4G]
+    types: [B738, SU95]
+    hubs: [UUWW]
+    airports:
+      UUWW: {hub: true, weight: 28}
+    liveries:
+      bluebell: [GZP]
+      xcsl: [GZP]
+
+  ABG:
+    iata: RL
+    name: Royal Flight
+    spoken: Роял Флайт
+    aliases: [royal flight, RL]
+    types: [B738, B763]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 14}
+      UUWW: {hub: false, weight: 12}
+    liveries:
+      bluebell: [ABG]
+      xcsl: [ABG]
+
+  THY:
+    iata: TK
+    name: Turkish Airlines
+    spoken: Тёркиш
+    aliases: [turkish, turkish airlines, TK]
+    types: [A320, A321, A333, B738, B77W]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 40}
+      ULLI: {hub: false, weight: 22}
+      UUWW: {hub: false, weight: 16}
+      UUDD: {hub: false, weight: 12}
+    liveries:
+      bluebell: [THY]
+      xcsl: [THY]
+
+  UAE:
+    iata: EK
+    name: Emirates
+    spoken: Эмирейтс
+    aliases: [emirates, EK]
+    types: [B77W, A333]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 28}
+      UUDD: {hub: false, weight: 18}
+      ULLI: {hub: false, weight: 14}
+    liveries:
+      bluebell: [UAE]
+      xcsl: [UAE]
+
+  FDB:
+    iata: FZ
+    name: Flydubai
+    spoken: Флайдубай
+    aliases: [flydubai, fly dubai, FZ]
+    types: [B738, B38M]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 22}
+      ULLI: {hub: false, weight: 16}
+      UUWW: {hub: false, weight: 12}
+      UUDD: {hub: false, weight: 10}
+    liveries:
+      bluebell: [FDB]
+      xcsl: [FDB]
+
+  QTR:
+    iata: QR
+    name: Qatar Airways
+    spoken: Катар
+    aliases: [qatar, qatar airways, QR]
+    types: [A333, B77W, A320]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 18}
+      ULLI: {hub: false, weight: 10}
+    liveries:
+      bluebell: [QTR]
+      xcsl: [QTR]
+
+  ASL:
+    iata: JU
+    name: Air Serbia
+    spoken: Эйр Сербия
+    aliases: [air serbia, JU]
+    types: [A319, A320]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 16}
+      ULLI: {hub: false, weight: 8}
+    liveries:
+      bluebell: [ASL]
+      xcsl: [ASL]
+
+  BRU:
+    iata: B2
+    name: Belavia
+    spoken: Белавиа
+    aliases: [belavia, B2]
+    types: [B738, E195, CRJ2]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 20}
+      ULLI: {hub: false, weight: 14}
+      UUDD: {hub: false, weight: 10}
+    liveries:
+      bluebell: [BRU]
+      xcsl: [BRU]
+
+  UZB:
+    iata: HY
+    name: Uzbekistan Airways
+    spoken: Узбекские
+    aliases: [uzbekistan, uzbekistan airways, HY]
+    types: [A320, B738, B763]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 18}
+      UUDD: {hub: false, weight: 16}
+      ULLI: {hub: false, weight: 10}
+    liveries:
+      bluebell: [UZB]
+      xcsl: [UZB]
+
+  AHY:
+    iata: J2
+    name: Azerbaijan Airlines
+    spoken: Азал
+    aliases: [azal, azerbaijan, J2]
+    types: [A319, A320, B738]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 16}
+      ULLI: {hub: false, weight: 10}
+      UUDD: {hub: false, weight: 8}
+    liveries:
+      bluebell: [AHY]
+      xcsl: [AHY]
+
+  CCA:
+    iata: CA
+    name: Air China
+    spoken: Эйр Чайна
+    aliases: [air china, CA]
+    types: [A333, B77W, A320]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 16}
+    liveries:
+      bluebell: [CCA]
+      xcsl: [CCA]
+
+  CSN:
+    iata: CZ
+    name: China Southern
+    spoken: Чайна Саутерн
+    aliases: [china southern, CZ]
+    types: [A333, B77W, A320]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 14}
+      ULLI: {hub: false, weight: 8}
+    liveries:
+      bluebell: [CSN]
+      xcsl: [CSN]
+
+  CES:
+    iata: MU
+    name: China Eastern
+    spoken: Чайна Истерн
+    aliases: [china eastern, MU]
+    types: [A333, A320, B77W]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 14}
+      ULLI: {hub: false, weight: 8}
+    liveries:
+      bluebell: [CES]
+      xcsl: [CES]
+
+  ETD:
+    iata: EY
+    name: Etihad
+    spoken: Этихад
+    aliases: [etihad, EY]
+    types: [B77W, A320, A321]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 12}
+      ULLI: {hub: false, weight: 6}
+    liveries:
+      bluebell: [ETD]
+      xcsl: [ETD]
+
+  PGT:
+    iata: PC
+    name: Pegasus
+    spoken: Пегасус
+    aliases: [pegasus, pegasus airlines, PC]
+    types: [B738, A320]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 14}
+      ULLI: {hub: false, weight: 10}
+      UUWW: {hub: false, weight: 8}
+    liveries:
+      bluebell: [PGT]
+      xcsl: [PGT]
+
+  KZR:
+    iata: KC
+    name: Air Astana
+    spoken: Астана
+    aliases: [air astana, astana, KC]
+    types: [A320, A321, B763]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 16}
+      ULLI: {hub: false, weight: 10}
+    liveries:
+      bluebell: [KZR]
+      xcsl: [KZR]
+
+  SMR:
+    iata: SZ
+    name: Somon Air
+    spoken: Сомон Эйр
+    aliases: [somon, somon air, SZ]
+    types: [B738]
+    hubs: []
+    airports:
+      UUDD: {hub: false, weight: 12}
+      UUEE: {hub: false, weight: 8}
+    liveries:
+      bluebell: [SMR]
+      xcsl: [SMR]
+
+  IRM:
+    iata: W5
+    name: Mahan Air
+    spoken: Махан
+    aliases: [mahan, mahan air, W5]
+    types: [A310, A340, B738]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 10}
+      ULLI: {hub: false, weight: 6}
+    liveries:
+      bluebell: [IRM]
+      xcsl: [IRM]
+
+  MSR:
+    iata: MS
+    name: EgyptAir
+    spoken: Иджипт
+    aliases: [egyptair, egypt air, MS]
+    types: [B738, A320, B77W]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 10}
+      UUDD: {hub: false, weight: 8}
+    liveries:
+      bluebell: [MSR]
+      xcsl: [MSR]
+
+  CHH:
+    iata: HU
+    name: Hainan Airlines
+    spoken: Хайнань
+    aliases: [hainan, hainan airlines, HU]
+    types: [A333, B738]
+    hubs: []
+    airports:
+      UUEE: {hub: false, weight: 8}
+      ULLI: {hub: false, weight: 6}
+    liveries:
+      bluebell: [CHH]
+      xcsl: [CHH]
