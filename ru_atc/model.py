@@ -31,6 +31,11 @@ class SimState:
     com1_khz: int = 0              # активная частота COM1, кГц (напр. 118700)
     com1_stby_khz: int = 0
     com1_reported: float = 0.0     # сырое значение dataref до перевода в кГц канала
+    com2_khz: int = 0              # активная частота COM2, кГц; 0 — нет данных
+    com2_stby_khz: int = 0
+    listen_com1: bool = True       # тумблер прослушивания COM1 на аудиопанели
+    listen_com2: bool = True
+    tx_com: int = 1                # какой COM передаёт по тангенте: 1 или 2
     beacon: bool = False
     strobe: bool = False
     landing_lights: bool = False

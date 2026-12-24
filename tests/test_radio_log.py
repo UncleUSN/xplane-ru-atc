@@ -47,3 +47,11 @@ def test_long_line_is_truncated_to_one_row():
 def test_empty_history():
     assert RadioHistory().lines() == []
     assert RadioHistory(limit=5).display_slots() == [("", "")] * 5
+
+
+def test_ai_line_uses_callsign_prefix():
+    h = RadioHistory(limit=5, max_len=80)
+    h.add_ai("АФЛ101", "разрешите руление")
+    role, line = h.lines()[0]
+    assert role == "ai"
+    assert line == "▶ АФЛ101: разрешите руление"

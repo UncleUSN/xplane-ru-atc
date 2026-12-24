@@ -97,6 +97,7 @@ def run_tk(app):
     log.pack(fill="both", expand=True, padx=8, pady=4)
     log.tag_config("atc", foreground="#4ec9b0")
     log.tag_config("pilot", foreground="#dcdcaa")
+    log.tag_config("ai", foreground="#9cdcfe")
     log.tag_config("hint", foreground="#ce9178")
     log.tag_config("info", foreground="#808080")
 
@@ -157,6 +158,8 @@ def run_tk(app):
             var.set(text)
             if role == "pilot":
                 lbl.configure(fg="#dcdcaa")
+            elif role == "ai":
+                lbl.configure(fg="#9cdcfe")
             elif role == "atc":
                 lbl.configure(fg="#4ec9b0")
 
@@ -214,6 +217,10 @@ def run_tk(app):
                 elif kind == "pilot":
                     add(f"◀ ПИЛОТ: {p.text}   [{p.intent}]", "pilot")
                     history.add_pilot(p.text)
+                    refresh_compact()
+                elif kind == "ai":
+                    add(f"▶ [{p.callsign} {p.mhz:.3f}] {p.text}", "ai")
+                    history.add_ai(p.callsign, p.text)
                     refresh_compact()
                 elif kind == "hint":
                     quiet = p.key in ("phase", "callsign")
