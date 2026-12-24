@@ -47,6 +47,7 @@ READBACK_KINDS: Tuple[str, ...] = (
     "landing",
     "go_around",
     "continue_approach",
+    "vacate",
     "climb",
     "descend",
     "heading",
@@ -74,6 +75,9 @@ _KIND_ALIASES = {
     "request_landing": "request_landing",
     "continue": "continue_approach",
     "continue_approach": "continue_approach",
+    "vacate": "vacate",
+    "vacate_runway": "vacate",
+    "exit_runway": "vacate",
     "holdshort": "hold_short",
     "hold-short": "hold_short",
     "cross": "cross_runway",
@@ -264,6 +268,8 @@ def instruction_keys(ins: AtcInstruction) -> Tuple[str, ...]:
     if kind == "continue_approach":
         keys.append("продолжа")
         keys.append("заход")
+    if kind == "vacate":
+        keys.append("освобожда")
     if kind == "climb":
         keys.append("набира")
     if kind == "descend":
@@ -570,6 +576,17 @@ class AiPilotRadio:
             else:
                 d.append("продолжаю заход")
             s.append(d[-1])
+        elif kind == "vacate":
+            if ins.runway:
+                d.append(f"ВПП {{rwy:{ins.runway}}}")
+                s.append(d[-1])
+            if ins.taxiways:
+                shown, spoken = self._taxiways_clause(ins.taxiways)
+                d.append(f"освобождаю {shown}")
+                s.append(f"освобождаю {spoken}")
+            else:
+                d.append("освобождаю ВПП")
+                s.append("освобождаю ВПП")
         elif kind == "climb":
             self._vertical_clause(ins, d, s, climb=True)
         elif kind == "descend":
@@ -621,7 +638,7 @@ class AiPilotRadio:
             pass
 
         # Соседние элементы того же указания — всегда в повторе.
-        if kind != "taxi" and ins.taxiways:
+        if kind not in ("taxi", "vacate") and ins.taxiways:
             shown, spoken = self._taxiways_clause(ins.taxiways)
             d.append(shown)
             s.append(spoken)

@@ -66,6 +66,9 @@ class App:
         self._version_notice: str | None = None
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
+        from .ai.sequence import RunwaySequencer
+        self.sequencer = RunwaySequencer()
+        self.ctl.attach_sequencer(self.sequencer)
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
         self.radio = RadioBus(on_air=self._on_radio_air, on_enqueue=self._on_radio_enqueue)
         self.ai_voice = None
@@ -300,6 +303,8 @@ class App:
                 from .traffic.kinematics import Wind
                 pattern.set_wind(Wind.from_sim(s))
                 pattern.set_player(s)
+                self.ctl.observe_traffic(pattern.pilots())
+            self._refresh_sequence_nav()
             self._note_csl()
             self._note_tcas()
             self._note_version()
@@ -345,6 +350,31 @@ class App:
             log.warning("%s", text)
         self.ui_q.put(("version_warning", text or ""))
 
+    def _refresh_sequence_nav(self) -> None:
+        """Полосы и РД из кэша X-Plane. Без кэша очередь живёт по фазам и именам ВПП."""
+        nav = getattr(self.ctl, "nav", None)
+        seq = getattr(self, "sequencer", None)
+        if nav is None or seq is None:
+            return
+        icao = ""
+        try:
+            icao = str(self.ctl.dep.icao or "")
+        except Exception:
+            icao = ""
+        if not icao:
+            return
+        try:
+            from .ai.sequence import strips_from_cache_rows
+            network = nav.taxi_network(icao) if hasattr(nav, "taxi_network") else None
+            rows = nav.runways(icao) if hasattr(nav, "runways") else ()
+            if network is not None:
+                seq.set_taxi_network(network)
+            strips = strips_from_cache_rows(rows)
+            if strips:
+                seq.set_strips(strips)
+        except Exception:
+            log.exception("Очередь ВПП: навданные")
+
     def _load_navdata(self) -> None:
         from .navdata.service import prepare_navdata
 
@@ -359,6 +389,7 @@ class App:
             return
         with self.lock:
             notes = result.apply(self.airspace, self.ctl)
+            self._refresh_sequence_nav()
         for note in notes:
             self.ui_q.put(("info", note))
 

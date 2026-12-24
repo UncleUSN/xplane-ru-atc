@@ -143,6 +143,12 @@ class Controller:
         self._pilot_greet = False
         self._pilot_thanks = False
         self._pilot_goodbye = False
+        # Общая очередь ВПП с AI. ``None`` — прежний цикл без секвенсера.
+        self.sequencer = None
+        self.player_icao_type = str((cfg.get("aircraft") or {}).get("icao_type") or "")
+        self._seq_want = ""          # lineup | takeoff | landing
+        self._seq_vacate_said = False
+        self._seq_hold_said = False
 
     # ------------------------------------------------------------------ план полёта (FMC Zibo / .fms)
     def _plan_for(self, icao: str) -> Optional[FlightPlan]:
@@ -653,6 +659,17 @@ class Controller:
             self.flags["landing"] = False
             self.flags["approach"] = False
             self.flags["tower_handoff_arr"] = False
+            self._seq_want = ""
+            self._seq_vacate_said = False
+            seq = self.sequencer
+            if seq is not None:
+                seq.leave_queue("player")
+        if new in (Phase.LANDING,) and old == Phase.APPROACH:
+            self._seq_vacate_said = False
+        if new in (Phase.CLIMB, Phase.TAKEOFF) and old in (Phase.LINEUP, Phase.TAKEOFF, Phase.TAXI_OUT):
+            seq = self.sequencer
+            if seq is not None:
+                seq.leave_queue("player")
 
     # ------------------------------------------------------------------ основной цикл
     def update(self, s: SimState) -> List[Event]:
@@ -663,6 +680,7 @@ class Controller:
         self._phase_events = []
         if not s.connected:
             return out
+        self._observe_sequence(s)
         out += [e for e in self._proactive(s) if e]
         out += [e for e in self._monitor(s) if e]
         atis = self._maybe_auto_atis(s)
@@ -1536,8 +1554,14 @@ class Controller:
     def _h_request_lineup(self, msg, s, unit):
         if not self.dep_rwy:
             self.dep_rwy = self.dep.select_runway(s.wind_dir, s.wind_kt)
+        wait = self._sequence_hold(s, unit, "lineup")
+        if wait is not None:
+            return wait
         self.flags["lineup"] = True
         self.tracker.lineup_cleared = True
+        self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, занимайте исполнительный старт ВПП {{rwy:{self.dep_rwy.id}}}", s,
                        readback={"runway": self.dep_rwy.id})
 
@@ -1547,8 +1571,14 @@ class Controller:
         if not self.flags["clearance"]:
             tpl, _ = self._clearance_text(s)
             self.flags["clearance"] = True
+        wait = self._sequence_hold(s, unit, "takeoff")
+        if wait is not None:
+            return wait
         self.flags["lineup"] = self.flags["takeoff"] = True
         self.tracker.lineup_cleared = True
+        self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, ВПП {{rwy:{self.dep_rwy.id}}}, {self.wind_tag(s)}, взлёт разрешаю", s,
                        readback={"runway": self.dep_rwy.id})
 
@@ -1681,13 +1711,23 @@ class Controller:
     def _h_request_landing(self, msg, s, unit):
         if not self.arr_rwy:
             self.arr_rwy = self.arr.select_runway(s.wind_dir, s.wind_kt, True)
-        self.flags["landing"] = True
         self.controlling = unit
+        wait = self._sequence_hold(s, unit, "landing")
+        if wait is not None:
+            return wait
+        self.flags["landing"] = True
+        self._seq_want = ""
+        if self.sequencer is not None:
+            self.sequencer.reserve("player")
         return self.tx(unit, f"{{cs}}, {unit.callsign}, {self.wind_tag(s)}, ВПП {{rwy:{self.arr_rwy.id}}}, посадку разрешаю", s,
                        readback={"runway": self.arr_rwy.id})
 
     def _h_going_around(self, msg, s, unit):
         self.flags["landing"] = self.flags["approach"] = self.flags["tower_handoff_arr"] = False
+        self._seq_want = ""
+        self._seq_vacate_said = False
+        if self.sequencer is not None:
+            self.sequencer.leave_queue("player")
         alt = int(math.ceil((self.arr.elevation_ft + 3000) / 500.0) * 500)
         alt = min(alt, self.arr.transition_altitude_ft)
         self.set_cleared(Clearance("alt", alt))
@@ -1858,6 +1898,10 @@ class Controller:
                             return out
                 else:
                     self._held("estab", False, s.t, 0)
+        sequenced = self._sequence_proactive(s, ctrl, ph)
+        if sequenced:
+            out.extend(sequenced)
+            return out
         # Вышка -> Руление после посадки
         if ph in (Phase.TAXI_IN,) and ctrl.type == "tower" and not self.flags["ground_handoff_arr"]:
             if s.t - self.tracker.since > 5:
@@ -1973,6 +2017,203 @@ class Controller:
         if lim and airborne and self._held("spd", qnh_alt(s) < 10000 and s.ias_kt > lim + 10, s.t, 15):
             out.append(self.hint("spd", f"Скорость {s.ias_kt:.0f} kt ниже 10000 ft (учебное ограничение {lim:.0f} kt)", s))
         return out
+
+    # ------------------------------------------------------------------ очередь ВПП (игрок + AI)
+    def attach_sequencer(self, sequencer) -> None:
+        """Подключить общий секвенсер. ``None`` возвращает прежний цикл без очереди."""
+        self.sequencer = sequencer
+
+    def observe_traffic(self, pilots) -> None:
+        """Снимки AI для общей очереди. Вышка AI может делать то же через тот же объект."""
+        seq = self.sequencer
+        if seq is None:
+            return
+        seen = {"player"}
+        for pilot in pilots or ():
+            seq.observe_pilot(pilot)
+            ident = getattr(getattr(pilot, "plan", None), "ident", "")
+            if ident:
+                seen.add(str(ident))
+        for craft in seq.snapshot():
+            if craft.ident not in seen:
+                seq.remove(craft.ident)
+
+    def _player_runway(self, s: SimState) -> str:
+        if self.phase in (Phase.DESCENT, Phase.APPROACH, Phase.LANDING, Phase.TAXI_IN, Phase.ARRIVED):
+            if not self.arr_rwy:
+                self.arr_rwy = self.arr.select_runway(s.wind_dir, s.wind_kt, True)
+            return self.arr_rwy.id if self.arr_rwy else ""
+        if not self.dep_rwy:
+            self.dep_rwy = self.dep.select_runway(s.wind_dir, s.wind_kt)
+        return self.dep_rwy.id if self.dep_rwy else ""
+
+    def _player_role(self, s: Optional[SimState] = None) -> str:
+        if self._seq_want == "landing" or self.flags.get("landing"):
+            return "arrival"
+        if self.phase in (Phase.DESCENT, Phase.APPROACH, Phase.LANDING, Phase.TAXI_IN, Phase.ARRIVED):
+            return "arrival"
+        if s is not None and not s.on_ground and self.arr.distance_km(s.lat, s.lon) < 30:
+            return "arrival"
+        if self.phase in (Phase.CLIMB, Phase.CRUISE) and self.flags.get("landing"):
+            return "arrival"
+        return "departure"
+
+    def _observe_sequence(self, s: SimState) -> None:
+        seq = self.sequencer
+        if seq is None:
+            return
+        from .ai.sequence import player_stage_from_phase
+        from .navdata.trajectory import regional_variation
+        from .traffic.separation import TrafficContact, player_from_sim
+
+        contact = player_from_sim(s)
+        if contact is None:
+            # Тесты контроллера часто ставят борт в центр поля без полной модели.
+            if not s.connected:
+                seq.remove("player")
+                return
+            heading = (float(s.hdg_mag) + regional_variation(s.lat, s.lon)) % 360.0
+            contact = TrafficContact(
+                ident="player", lat=float(s.lat), lon=float(s.lon),
+                heading_deg=heading, gs_kt=float(s.gs_kt), on_ground=bool(s.on_ground),
+                alt_ft=float(s.alt_msl_ft), is_player=True,
+            )
+        runway = self._player_runway(s)
+        role = self._player_role(s)
+        stage = player_stage_from_phase(self.phase, on_ground=bool(s.on_ground))
+        requested = bool(self._seq_want) or (
+            (role == "departure" and (self.flags["lineup"] or self.flags["takeoff"]) and s.on_ground)
+            or (role == "arrival" and self.flags["landing"] and not s.on_ground)
+        )
+        seq.observe_player(
+            contact,
+            runway=runway,
+            role=role,
+            stage=stage,
+            icao_type=self.player_icao_type,
+            callsign=self.r.callsign,
+            requested=requested,
+        )
+        if requested and role == "arrival":
+            seq.join_arrival("player", runway=runway)
+        elif requested:
+            seq.join_departure("player", runway=runway)
+        reserved = bool(
+            (self.flags.get("landing") and not s.on_ground)
+            or ((self.flags.get("lineup") or self.flags.get("takeoff")) and s.on_ground)
+        )
+        craft = seq.aircraft("player")
+        occupying = bool(craft is not None and craft.occupying)
+        if reserved:
+            seq.reserve("player")
+        elif not occupying:
+            seq.release_reservation("player")
+
+    def _sequence_allows(self, kind: str, s: SimState) -> bool:
+        seq = self.sequencer
+        if seq is None:
+            return True
+        self._observe_sequence(s)
+        runway = self._player_runway(s)
+        if kind == "lineup":
+            return seq.may_lineup("player", runway)
+        if kind == "takeoff":
+            # «К взлёту готов» с предварительного по-прежнему открывает взлёт,
+            # если игрок первый и полоса свободна.
+            return seq.may_takeoff("player", runway) or seq.may_lineup("player", runway)
+        if kind == "landing":
+            return seq.may_land("player", runway)
+        return True
+
+    def _sequence_hold(self, s: SimState, unit, kind: str):
+        seq = self.sequencer
+        if seq is None:
+            return None
+        self._seq_want = kind
+        runway = self._player_runway(s)
+        if kind == "landing":
+            seq.join_arrival("player", runway=runway)
+        else:
+            seq.join_departure("player", runway=runway)
+        self._observe_sequence(s)
+        if self._sequence_allows(kind, s):
+            return None
+        slot = seq.slot("player", runway)
+        body = slot.wait_template() if slot is not None else "ожидайте"
+        self._seq_hold_said = True
+        return self.tx(unit, f"{{cs}}, {unit.callsign}, {body}", s)
+
+    def _sequence_proactive(self, s: SimState, ctrl, ph) -> List[Transmission]:
+        seq = self.sequencer
+        if seq is None or ctrl is None or ctrl.type != "tower":
+            return []
+        out: List[Transmission] = []
+        self._observe_sequence(s)
+        runway = self._player_runway(s)
+        # После посадки — освобождение по реальной РД, если она известна.
+        if (
+            (ph in (Phase.LANDING, Phase.TAXI_IN) or (self.flags["landing"] and s.on_ground))
+            and s.on_ground
+            and not self._seq_vacate_said
+        ):
+            slot = seq.slot("player", runway)
+            template = slot.vacate_template() if slot is not None else "освобождайте ВПП"
+            self._seq_vacate_said = True
+            out.append(self._pro(ctrl, f"{{cs}}, {template}", s))
+            return out
+        want = self._seq_want
+        if not want:
+            return []
+        if want == "lineup" and self.flags["lineup"]:
+            self._seq_want = ""
+            return []
+        if want == "takeoff" and self.flags["takeoff"]:
+            self._seq_want = ""
+            return []
+        if want == "landing" and self.flags["landing"]:
+            self._seq_want = ""
+            return []
+        if not self._sequence_allows(want, s):
+            return []
+        if want == "lineup":
+            if not self.dep_rwy:
+                self.dep_rwy = self.dep.select_runway(s.wind_dir, s.wind_kt)
+            self.flags["lineup"] = True
+            self.tracker.lineup_cleared = True
+            self._seq_want = ""
+            seq.reserve("player")
+            out.append(self._pro(
+                ctrl,
+                f"{{cs}}, {ctrl.callsign}, занимайте исполнительный старт ВПП {{rwy:{self.dep_rwy.id}}}",
+                s, readback={"runway": self.dep_rwy.id},
+            ))
+            return out
+        if want == "takeoff":
+            if not self.dep_rwy:
+                self.dep_rwy = self.dep.select_runway(s.wind_dir, s.wind_kt)
+            self.flags["lineup"] = self.flags["takeoff"] = True
+            self.tracker.lineup_cleared = True
+            self._seq_want = ""
+            seq.reserve("player")
+            out.append(self._pro(
+                ctrl,
+                f"{{cs}}, {ctrl.callsign}, ВПП {{rwy:{self.dep_rwy.id}}}, {self.wind_tag(s)}, взлёт разрешаю",
+                s, readback={"runway": self.dep_rwy.id},
+            ))
+            return out
+        if want == "landing":
+            if not self.arr_rwy:
+                self.arr_rwy = self.arr.select_runway(s.wind_dir, s.wind_kt, True)
+            self.flags["landing"] = True
+            self._seq_want = ""
+            seq.reserve("player")
+            out.append(self._pro(
+                ctrl,
+                f"{{cs}}, {ctrl.callsign}, {self.wind_tag(s)}, ВПП {{rwy:{self.arr_rwy.id}}}, посадку разрешаю",
+                s, readback={"runway": self.arr_rwy.id},
+            ))
+            return out
+        return []
 
     # ------------------------------------------------------------------ сводка для UI
     def _atis_status(self) -> str:

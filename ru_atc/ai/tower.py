@@ -1,14 +1,16 @@
 """Диспетчер вышки для AI-бортов: исполнительный, взлёт, посадка, второй круг.
 
-Цикл «игрок ↔ диспетчер» сюда не входит: ``Controller.on_pilot`` по-прежнему
-работает только с самолётом пользователя. AI запрашивает разрешение через
-``AiPilotRadio``, указание уходит в ``RadioBus`` русской фразой диспетчера,
-борт повторяет его ``readback``. На предварительном без «занимайте
-исполнительный» на ВПП не выезжает, без «взлёт разрешаю» разбег не начинает.
-На заходе без «посадку разрешаю» на ВПР уходит на второй круг; «продолжайте
-заход» снижение не останавливает. После освобождения полосы вышка переводит
-борт на частоту руления. После взлёта, если привязан круг, вышка передаёт
-борт на его частоту. Эшелонирование ``separation`` не меняется.
+Цикл «игрок ↔ диспетчер» живёт в ``Controller``: вышка AI его не подменяет.
+Если передан общий ``RunwaySequencer``, игрок и AI стоят в одной очереди ВПП.
+AI запрашивает разрешение через ``AiPilotRadio``, указание уходит в ``RadioBus``
+русской фразой диспетчера, борт повторяет его ``readback``. На предварительном
+без «занимайте исполнительный» на ВПП не выезжает, без «взлёт разрешаю» разбег
+не начинает. На заходе без «посадку разрешаю» на ВПР уходит на второй круг;
+«продолжайте заход» снижение не останавливает. Занятая полоса, борт впереди
+и короткая прямая дают «ожидайте» и номер в очереди. После посадки —
+«освобождайте по …». После освобождения полосы вышка переводит борт на
+частоту руления. После взлёта, если привязан круг, вышка передаёт борт на
+его частоту. Эшелонирование ``separation`` не меняется.
 """
 from __future__ import annotations
 
@@ -20,7 +22,9 @@ from ..phraseology.render import Renderer
 from ..radio_bus import ROLE_ATC, RadioBus, RadioTransmission
 from ..traffic.pilot import Clearance, Pilot, PilotEvent, PilotPhase
 from ..traffic.route import meters
+from ..traffic.separation import RUNWAY_DEFAULT_LENGTH_M, RunwayStrip
 from .phraseology import AiPhrase, AiPilotRadio, AtcInstruction, enqueue_ai_phrase
+from .sequence import ROLE_ARRIVAL, ROLE_DEPARTURE, RunwaySequencer, runway_family
 
 # Дальше осевой после пробега полоса уже свободна, даже если фаза ещё посадка.
 VACATE_LATERAL_M = 55.0
@@ -66,6 +70,8 @@ class TowerFlight:
     last_readback_tx: Optional[RadioTransmission] = None
     auto_issue: str = ""
     event_cursor: int = 0
+    sequence_wait: str = ""
+    vacate_issued: bool = False
 
     @property
     def ident(self) -> str:
@@ -93,6 +99,9 @@ class TowerAtc:
         radar_station: str = "Шереметьево-Круг",
         auto_respond: bool = False,
         clock_start: float = 0.0,
+        sequencer: Optional[RunwaySequencer] = None,
+        sequence: bool = True,
+        taxi_network=None,
     ) -> None:
         self.bus = bus
         self.freq = float(freq)
@@ -109,6 +118,14 @@ class TowerAtc:
         self.atc_log: List[Tuple[str, str, str]] = []
         self._lock = threading.RLock()
         self._deferred: List[Tuple] = []
+        if sequencer is not None:
+            self.sequencer = sequencer
+        elif sequence:
+            self.sequencer = RunwaySequencer(clock_start=clock_start, taxi_network=taxi_network)
+        else:
+            self.sequencer = None
+        if taxi_network is not None and self.sequencer is not None:
+            self.sequencer.set_taxi_network(taxi_network)
 
     def add(
         self,
@@ -151,12 +168,16 @@ class TowerAtc:
             event_cursor=len(pilot.events),
         )
         self.flights[pilot.plan.ident] = flight
+        self._ensure_strips(pilot)
+        self._sync_sequence(flight)
         return flight
 
     def remove(self, ident: str) -> None:
         with self._lock:
             self.flights.pop(ident, None)
             self._deferred = [item for item in self._deferred if item[1] != ident]
+            if self.sequencer is not None:
+                self.sequencer.remove(ident)
 
     def flight(self, ident: str) -> TowerFlight:
         with self._lock:
@@ -171,6 +192,8 @@ class TowerAtc:
             raise ValueError("dt: отрицательный шаг не двигает борт")
         with self._lock:
             self.now += float(dt)
+            if self.sequencer is not None:
+                self.sequencer.tick(dt)
             if step_pilots:
                 for flight in self.flights.values():
                     if dt > 0.0 and not self._ground_owns(flight):
@@ -185,6 +208,8 @@ class TowerAtc:
             raise ValueError("dt: отрицательный шаг не двигает борт")
         with self._lock:
             self.now += float(dt)
+            if self.sequencer is not None:
+                self.sequencer.tick(dt)
             self._observe()
             self.bus.tick(self.now)
             self._flush_radio()
@@ -198,7 +223,10 @@ class TowerAtc:
         with self._lock:
             for _ in range(limit):
                 self._flush_radio()
-                waiting_auto = any(flight.auto_issue for flight in self.flights.values())
+                waiting_auto = any(
+                    flight.auto_issue or flight.sequence_wait
+                    for flight in self.flights.values()
+                )
                 waiting_handoff = any(
                     flight.reported_vacated and not flight.handed_off
                     for flight in self.flights.values()
@@ -236,8 +264,14 @@ class TowerAtc:
     def issue_lineup(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
+            self._sync_sequence(flight)
+            if not self._sequence_allows(flight, "lineup"):
+                raise ValueError("исполнительный: борт не первый или ВПП занята")
             flight.lineup_cleared = True
             flight.pilot.grant(Clearance.LINEUP)
+            flight.sequence_wait = ""
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("lineup", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, занимайте исполнительный старт ВПП {{rwy:{flight.runway}}}",
@@ -253,8 +287,14 @@ class TowerAtc:
             )
             if not ready:
                 raise ValueError("взлёт: сначала нужен исполнительный")
+            self._sync_sequence(flight)
+            if not self._sequence_allows(flight, "takeoff"):
+                raise ValueError("взлёт: ВПП занята или на прямой другой борт")
             flight.takeoff_cleared = True
+            flight.sequence_wait = ""
             flight.pilot.grant(Clearance.TAKEOFF)
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("takeoff", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, ВПП {{rwy:{flight.runway}}}, взлёт разрешаю",
@@ -274,8 +314,14 @@ class TowerAtc:
     def issue_landing(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
+            self._sync_sequence(flight)
+            if not self._sequence_allows(flight, "landing"):
+                raise ValueError("посадка: борт не первый или ВПП занята")
             flight.landing_cleared = True
+            flight.sequence_wait = ""
             flight.pilot.grant(Clearance.LANDING)
+            if self.sequencer is not None:
+                self.sequencer.reserve(flight.ident)
             ins = AtcInstruction("landing", runway=flight.runway)
             self._speak_and_readback(
                 flight, ins, f"{{cs}}, ВПП {{rwy:{flight.runway}}}, посадку разрешаю",
@@ -291,6 +337,10 @@ class TowerAtc:
             flight.commanded_go_around = True
             flight.landing_cleared = False
             flight.continue_cleared = False
+            flight.sequence_wait = ""
+            flight.requested_landing = False
+            if self.sequencer is not None:
+                self.sequencer.leave_queue(flight.ident)
             ins = AtcInstruction("go_around")
             self._speak_and_readback(flight, ins, "{cs}, уходите на второй круг")
             flight.pending_request = ""
@@ -340,7 +390,7 @@ class TowerAtc:
         """Отказ без разрешения: борт остаётся ждать."""
         with self._lock:
             flight = self._flight(ident)
-            display, speech = self._render(flight, "{cs}, ожидайте")
+            display, speech = self._render(flight, self._standby_template(flight))
             if self._request_unfinished(flight):
                 self._deferred.append(("standby", flight.ident, display, speech))
             else:
@@ -371,6 +421,8 @@ class TowerAtc:
     def _observe(self) -> None:
         for flight in list(self.flights.values()):
             self._observe_flight(flight)
+            self._sync_sequence(flight)
+            self._maybe_vacate_instruction(flight)
 
     def _flush_radio(self) -> None:
         self._flush_deferred()
@@ -458,6 +510,9 @@ class TowerAtc:
         flight.landing_cleared = False
         flight.requested_landing = False
         flight.continue_cleared = False
+        flight.sequence_wait = ""
+        if self.sequencer is not None:
+            self.sequencer.leave_queue(flight.ident)
         if flight.commanded_go_around:
             flight.reported_go_around = True
             flight.commanded_go_around = False
@@ -480,6 +535,7 @@ class TowerAtc:
         flight.last_request_tx = self._enqueue_ai(flight, phrase)
         flight.pending_request = "ready_preliminary"
         flight.last_request = phrase
+        self._join_departure(flight)
         if self.auto_respond:
             flight.auto_issue = "lineup"
 
@@ -493,6 +549,7 @@ class TowerAtc:
         flight.last_request_tx = self._enqueue_ai(flight, phrase)
         flight.pending_request = "ready_executive"
         flight.last_request = phrase
+        self._join_departure(flight)
         if self.auto_respond:
             flight.auto_issue = "takeoff"
 
@@ -506,6 +563,7 @@ class TowerAtc:
         flight.last_request_tx = self._enqueue_ai(flight, phrase)
         flight.pending_request = "request_landing"
         flight.last_request = phrase
+        self._join_arrival(flight)
         if self.auto_respond:
             flight.auto_issue = "landing"
 
@@ -657,15 +715,16 @@ class TowerAtc:
                 continue
             flight.auto_issue = ""
             if kind == "lineup" and not flight.lineup_cleared:
-                self.issue_lineup(flight.ident)
+                self._auto_or_wait(flight, "lineup")
             elif kind == "takeoff" and not flight.takeoff_cleared:
-                self.issue_takeoff(flight.ident)
+                self._auto_or_wait(flight, "takeoff")
             elif kind == "landing" and not flight.landing_cleared:
-                self.issue_landing(flight.ident)
+                self._auto_or_wait(flight, "landing")
             elif kind == "contact_ground" and not flight.handed_off:
                 self.issue_contact_ground(flight.ident)
             elif kind == "contact_radar" and not flight.radar_handed_off:
                 self.issue_contact_radar(flight.ident)
+        self._flush_sequence_wait()
 
     def _flush_deferred(self) -> None:
         kept: List[Tuple] = []
@@ -746,6 +805,156 @@ class TowerAtc:
                 if "уже на связи" not in str(exc):
                     flight.radar_checked_in = False
                     raise
+
+    def _ensure_strips(self, pilot: Pilot) -> None:
+        seq = self.sequencer
+        if seq is None:
+            return
+        dep = pilot.plan.departure_runway
+        arr = pilot.plan.arrival_runway
+        strips = list(seq.strips)
+        seen = {runway_family(strip.name) for strip in strips}
+        for runway, other in ((dep, arr), (arr, dep)):
+            family = runway_family(runway.name)
+            if family in seen:
+                continue
+            seen.add(family)
+            pair = meters(dep.lat, dep.lon, arr.lat, arr.lon) > 500.0
+            strips.append(RunwayStrip(
+                runway.name, runway.lat, runway.lon, runway.heading_deg,
+                length_m=(
+                    meters(runway.lat, runway.lon, other.lat, other.lon)
+                    if pair else RUNWAY_DEFAULT_LENGTH_M
+                ),
+                opposite_lat=other.lat if pair else None,
+                opposite_lon=other.lon if pair else None,
+            ))
+        seq.set_strips(strips)
+
+    def _sync_sequence(self, flight: TowerFlight) -> None:
+        seq = self.sequencer
+        if seq is None:
+            return
+        requested = None
+        if flight.arrival:
+            requested = bool(
+                flight.requested_landing or flight.landing_cleared
+            ) and not flight.reported_vacated
+            if flight.pilot.phase is PilotPhase.CLIMB:
+                requested = False
+        else:
+            requested = bool(
+                flight.requested_lineup or flight.lineup_cleared or flight.takeoff_cleared
+            ) and flight.pilot.state.on_ground
+        seq.observe_pilot(flight.pilot, requested=requested)
+        if requested and flight.arrival:
+            seq.join_arrival(flight.ident, runway=flight.runway)
+        elif requested:
+            seq.join_departure(flight.ident, runway=flight.runway)
+        elif not requested:
+            seq.leave_queue(flight.ident)
+        reserved = bool(
+            flight.landing_cleared or flight.lineup_cleared or flight.takeoff_cleared
+        ) and not flight.reported_vacated
+        if flight.pilot.phase is PilotPhase.CLIMB and flight.arrival:
+            reserved = False
+        if reserved:
+            seq.reserve(flight.ident)
+        elif not requested:
+            seq.release_reservation(flight.ident)
+
+    def _join_departure(self, flight: TowerFlight) -> None:
+        if self.sequencer is None:
+            return
+        self._sync_sequence(flight)
+        self.sequencer.join_departure(flight.ident, runway=flight.runway)
+
+    def _join_arrival(self, flight: TowerFlight) -> None:
+        if self.sequencer is None:
+            return
+        self._sync_sequence(flight)
+        self.sequencer.join_arrival(flight.ident, runway=flight.runway)
+
+    def _sequence_allows(self, flight: TowerFlight, kind: str) -> bool:
+        seq = self.sequencer
+        if seq is None:
+            return True
+        if kind == "lineup":
+            return seq.may_lineup(flight.ident, flight.runway)
+        if kind == "takeoff":
+            return seq.may_takeoff(flight.ident, flight.runway)
+        if kind == "landing":
+            return seq.may_land(flight.ident, flight.runway)
+        return True
+
+    def _standby_template(self, flight: TowerFlight) -> str:
+        seq = self.sequencer
+        if seq is None:
+            return "{cs}, ожидайте"
+        slot = seq.slot(flight.ident, flight.runway)
+        if slot is None:
+            return "{cs}, ожидайте"
+        return "{cs}, " + slot.wait_template()
+
+    def _auto_or_wait(self, flight: TowerFlight, kind: str) -> None:
+        self._sync_sequence(flight)
+        if self._sequence_allows(flight, kind):
+            if kind == "lineup":
+                self.issue_lineup(flight.ident)
+            elif kind == "takeoff":
+                self.issue_takeoff(flight.ident)
+            elif kind == "landing":
+                self.issue_landing(flight.ident)
+            return
+        flight.sequence_wait = kind
+        self.issue_standby(flight.ident)
+
+    def _flush_sequence_wait(self) -> None:
+        if not self.auto_respond or self.sequencer is None:
+            return
+        for flight in list(self.flights.values()):
+            kind = flight.sequence_wait
+            if not kind:
+                continue
+            if self._request_unfinished(flight) or self._tx_unfinished(flight.last_readback_tx):
+                continue
+            self._sync_sequence(flight)
+            if not self._sequence_allows(flight, kind):
+                continue
+            flight.sequence_wait = ""
+            if kind == "lineup" and not flight.lineup_cleared:
+                self.issue_lineup(flight.ident)
+            elif kind == "takeoff" and not flight.takeoff_cleared:
+                self.issue_takeoff(flight.ident)
+            elif kind == "landing" and not flight.landing_cleared:
+                self.issue_landing(flight.ident)
+
+    def _maybe_vacate_instruction(self, flight: TowerFlight) -> None:
+        if not flight.arrival or flight.vacate_issued or not flight.landing_cleared:
+            return
+        if flight.pilot.phase not in (PilotPhase.LANDING, PilotPhase.TAXI_IN):
+            return
+        if not flight.pilot.state.on_ground:
+            return
+        flight.vacate_issued = True
+        taxiway = ""
+        if self.sequencer is not None:
+            slot = self.sequencer.slot(flight.ident, flight.runway)
+            if slot is not None:
+                taxiway = slot.exit_taxiway
+            if not taxiway:
+                taxiway = self.sequencer.exit_for(
+                    flight.runway, lat=flight.pilot.state.lat, lon=flight.pilot.state.lon,
+                )
+        if taxiway:
+            from .phraseology import taxiway_words
+            shown, _spoken = taxiway_words(taxiway)
+            template = f"{{cs}}, освобождайте по {shown}"
+            ins = AtcInstruction("vacate", runway=flight.runway, taxiways=(taxiway,))
+        else:
+            template = "{cs}, освобождайте ВПП"
+            ins = AtcInstruction("vacate", runway=flight.runway)
+        self._speak_and_readback(flight, ins, template)
 
     def _render(self, flight: TowerFlight, template: str) -> Tuple[str, str]:
         ident = flight.radio.identity
