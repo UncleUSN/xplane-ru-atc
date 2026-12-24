@@ -67,7 +67,8 @@ class App:
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
-        self.radio = RadioBus(on_air=self._on_radio_air)
+        self.radio = RadioBus(on_air=self._on_radio_air, on_enqueue=self._on_radio_enqueue)
+        self.ai_voice = None
         self.ui_q: "queue.Queue" = queue.Queue()
         self.lock = threading.Lock()
         self.voice_on = cfg["voice"].get("enabled", True) and not no_voice
@@ -123,7 +124,15 @@ class App:
         # 2) Синтез речи
         self.ui_q.put(("info", "Загрузка синтеза речи…"))
         try:
-            self.speaker = Speaker(make_tts(vc), vc, is_ptt_down=lambda: bool(self.ptt and self.ptt.down))
+            tts = make_tts(vc)
+            tts.synth_lock = threading.Lock()
+            tts.play_lock = threading.Lock()
+            ptt_down = lambda: bool(self.ptt and self.ptt.down)
+            self.speaker = Speaker(tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock)
+            from .voice.ai_radio import AiRadioVoice
+            self.ai_voice = AiRadioVoice(
+                tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock,
+            )
         except Exception as e:
             log.exception("Синтез речи")
             self.ui_q.put(("hint_text", f"Синтез речи не загрузился: {e}"))
@@ -247,12 +256,22 @@ class App:
                 log.info("HINT: %s", e.text)
                 self.ui_q.put(("hint", e))
 
+    def _on_radio_enqueue(self, tx: RadioTransmission) -> None:
+        """Прогреть синтез AI, не задерживая постановку в очередь эфира."""
+        voice = self.ai_voice
+        if voice is None or tx.role != ROLE_AI:
+            return
+        voice.on_enqueue(tx)
+
     def _on_radio_air(self, tx: RadioTransmission) -> None:
         """Слышимая передача AI — в журнал эфира. Цикл игрок–диспетчер сюда не заходит."""
         if tx.role != ROLE_AI or not tx.heard:
             return
         log.info("AI [%s %.3f]: %s", tx.callsign, tx.mhz, tx.text)
         self.ui_q.put(("ai", tx))
+        voice = self.ai_voice
+        if voice is not None:
+            voice.on_air(tx)
 
     def _tick_radio(self, s) -> None:
         """Обновить COM игрока и продвинуть очередь эфира. Ответы диспетчера игроку не задерживает."""
@@ -260,6 +279,9 @@ class App:
         if self.ptt is not None:
             self.radio.set_ptt(bool(self.ptt.down))
         self.radio.tick()
+        voice = self.ai_voice
+        if voice is not None:
+            voice.prefetch_pending(self.radio)
 
     def loop(self, stop: threading.Event):
         while not stop.is_set():
@@ -469,6 +491,10 @@ class App:
 
     def stop(self):
         self.stop_ev.set()
+        voice = self.ai_voice
+        self.ai_voice = None
+        if voice is not None:
+            voice.close()
         self._stop_scripted()
         self._stop_pattern()
         self.source.stop()
