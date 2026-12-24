@@ -69,6 +69,7 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 
 # Рядом с exe, а не внутри _internal: отсюда программа читает data и config.
 Copy-Item -Force (Join-Path $Root "config.example.yaml") $Dist
+Copy-Item -Force (Join-Path $Root "LICENSE") $Dist
 Copy-Item -Force (Join-Path $Root "THIRD_PARTY_LICENSES.md") $Dist
 Copy-Item -Force (Join-Path $Root "CHANGELOG.md") $Dist
 $dataDest = Join-Path $Dist "data"

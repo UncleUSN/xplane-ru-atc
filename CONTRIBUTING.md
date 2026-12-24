@@ -15,4 +15,4 @@
 
 Тот же текст стоит в шапке [CHANGELOG.md](CHANGELOG.md).
 Пользовательская документация — на русском, в [docs/wiki](docs/wiki/Home.md).
-Лицензию проекта владелец выберет сам; сторонние лицензии собраны в [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Код проекта распространяется под лицензией [MIT](LICENSE). Сторонние модели и компоненты — на условиях их собственных лицензий: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
