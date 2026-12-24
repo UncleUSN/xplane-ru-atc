@@ -181,6 +181,7 @@ class RadioTransmission:
     lat: Optional[float] = None
     lon: Optional[float] = None
     alt_ft: Optional[float] = None
+    aircraft_id: str = ""
     seq: int = 0
     queued_t: float = 0.0
     start_t: Optional[float] = None
@@ -193,6 +194,7 @@ class RadioTransmission:
         role = str(self.role or ROLE_AI).strip().lower()
         self.role = role if role in ROLES else ROLE_AI
         self.callsign = " ".join(str(self.callsign or "").split())
+        self.aircraft_id = " ".join(str(self.aircraft_id or "").split())
         self.text = " ".join(str(self.text or "").split())
         self.priority = int(self.priority)
         duration = float(self.duration_s or 0.0)
@@ -284,6 +286,7 @@ class RadioBus:
     clock: Callable[[], float] = time.monotonic
     history: Optional[RadioHistory] = None
     on_air: Optional[Callable[[RadioTransmission], None]] = None
+    on_enqueue: Optional[Callable[[RadioTransmission], None]] = None
     near_km: float = FIELD_RADIUS_KM
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _seq: int = 0
@@ -326,9 +329,14 @@ class RadioBus:
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         alt_ft: Optional[float] = None,
+        aircraft_id: str = "",
         now: Optional[float] = None,
     ) -> RadioTransmission:
-        """Поставить передачу в очередь. В эфир она выйдет на ближайшем ``tick``."""
+        """Поставить передачу в очередь. В эфир она выйдет на ближайшем ``tick``.
+
+        ``on_enqueue`` вызывается после постановки и не должен ждать синтез:
+        очередь эфира от задержки TTS не зависит.
+        """
         t = self.clock() if now is None else float(now)
         role_key = str(role or ROLE_AI).strip().lower()
         if priority is None:
@@ -349,12 +357,16 @@ class RadioBus:
                 lat=lat,
                 lon=lon,
                 alt_ft=alt_ft,
+                aircraft_id=aircraft_id,
                 seq=self._seq,
                 queued_t=t,
             )
             if tx.freq_khz:
                 self._pending.append(tx)
-            return tx
+        callback = self.on_enqueue
+        if callback is not None:
+            callback(tx)
+        return tx
 
     def tick(self, now: Optional[float] = None) -> List[RadioTransmission]:
         """Закрыть закончившиеся передачи и выпустить следующие. Вернуть стартовавшие."""
