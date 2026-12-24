@@ -18,6 +18,9 @@
 узел и уход по занятости полосы ставит ``separation`` через
 ``set_separation`` и ``go_around``. Уступка названному борту держит
 ``give_way_hold`` и не снимает чужое эшелонирование.
+Без ``auto_clear`` посадка ждёт ``Clearance.LANDING``: на высоте принятия
+решения борт сам уходит на второй круг, если «посадку разрешаю» не было.
+«Продолжайте заход» снижение не останавливает и посадку не открывает.
 Списки точек набора, крейсера, снижения и захода приходят из траектории
 CIFP (#30), если схема нашлась. Ограничение скорости точки режет
 расписание, но не поднимает его выше 250 узлов ниже FL100.
@@ -91,6 +94,8 @@ VS_LEVEL_FPM = 450.0
 LINEUP_ALIGN_DEG = 18.0
 # Дольше этого исполнительный не крутится на месте: нос ставится на курс ВПП.
 LINEUP_FORCE_S = 120.0
+# ВПР: без разрешения на посадку ниже этой высоты над полосой — второй круг.
+DH_AGL_FT = 200.0
 _CHUNK_S = 0.25
 _MAX_STEP_S = 30.0
 
@@ -155,6 +160,7 @@ class Clearance(str, Enum):
     TAXI = "taxi"
     LINEUP = "lineup"
     TAKEOFF = "takeoff"
+    LANDING = "landing"
     HOLD = "hold"
 
 
@@ -491,7 +497,8 @@ class Pilot:
 
     ``auto_clear`` сам выдаёт то разрешение, которого фаза ждёт: так
     headless-рейс проходит без диспетчера. Без флага фаза стоит, пока
-    не позовут ``grant`` или ``release_hold``.
+    не позовут ``grant`` или ``release_hold``. На заходе без
+    ``Clearance.LANDING`` на ВПР вызывается ``go_around``.
     """
 
     def __init__(
@@ -537,6 +544,7 @@ class Pilot:
         self._lined = False
         self._announced_ready = False
         self._missed: tuple[RoutePoint, ...] | None = None
+        self._going_around = False
         self._leg_heading = plan.departure_runway.heading_deg
         wind = wind if wind is not None else Wind.calm()
         if state is None:
@@ -623,6 +631,9 @@ class Pilot:
             lat, lon = destination(state.lat, state.lon, runway.heading_deg, 8.0)
             alt = max(state.alt_ft + 1500.0, runway.elevation_ft + 2000.0)
             self._missed = (RoutePoint(lat, lon, "missed", alt),)
+        self._granted.discard(Clearance.LANDING)
+        self.waiting_for = None
+        self._going_around = True
         self._enter(PilotPhase.CLIMB)
         self._emit(PilotEvent.GO_AROUND)
         return True
@@ -944,6 +955,11 @@ class Pilot:
         return self.plan.arrival_runway.elevation_ft + 1500.0
 
     def _approach(self, dt: float) -> None:
+        if Clearance.LANDING not in self._granted:
+            self.waiting_for = Clearance.LANDING
+        if self._must_go_around():
+            self.go_around()
+            return
         state = self.state
         runway = self.plan.arrival_runway
         dist = meters(state.lat, state.lon, runway.lat, runway.lon)
@@ -963,8 +979,24 @@ class Pilot:
             error = angle_diff(state.heading_deg, runway.heading_deg)
             if error > self.approach_heading_error:
                 self.approach_heading_error = error
+        if self._must_go_around():
+            self.go_around()
+            return
         if state.on_ground:
+            if Clearance.LANDING not in self._granted and not self.auto_clear:
+                self.go_around()
+                return
+            self.waiting_for = None
             self._enter(PilotPhase.LANDING)
+
+    def _must_go_around(self) -> bool:
+        """На ВПР без посадки — уход. ``auto_clear`` сам выдаёт разрешение."""
+        if self.auto_clear or Clearance.LANDING in self._granted:
+            return False
+        if self.state.on_ground:
+            return True
+        agl = self.state.alt_ft - self.state.ground_ft
+        return agl <= DH_AGL_FT
 
     def _approach_vs(self, dist_m: float) -> float:
         """Только вертикаль, без высоты: луч 3° плюс поправка, если борт выше или ниже."""
@@ -1110,6 +1142,9 @@ class Pilot:
             self._chase = Chase(self.plan.approach, capture_m=400.0, pass_m=900.0)
             self._chase.arm(state.lat, state.lon, state.track_deg)
             self._leg_heading = self.plan.arrival_runway.heading_deg
+            self._going_around = False
+            if Clearance.LANDING not in self._granted:
+                self.waiting_for = Clearance.LANDING
         else:
             self._chase = Chase((), capture_m=GROUND_CAPTURE_M, pass_m=GROUND_PASS_M)
 

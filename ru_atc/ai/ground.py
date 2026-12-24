@@ -68,6 +68,7 @@ class GroundFlight:
     issued_hold: str = ""
     crossed: set = field(default_factory=set)
     give_way_to: str = ""
+    arrival: bool = False
     last_instruction: Optional[AtcInstruction] = None
     last_request: Optional[AiPhrase] = None
     last_readback: Optional[AiPhrase] = None
@@ -117,30 +118,58 @@ class GroundAtc:
         route=None,
         stand: str = "",
         runway: str = "",
+        radio: Optional[AiPilotRadio] = None,
+        arrival: bool = False,
     ) -> GroundFlight:
         """Поставить борт под управление. ``auto_clear`` снимается: без радио не едет."""
         with self._lock:
-            return self._add(pilot, route=route, stand=stand, runway=runway)
+            return self._add(
+                pilot, route=route, stand=stand, runway=runway, radio=radio, arrival=arrival,
+            )
 
-    def _add(self, pilot, *, route=None, stand: str = "", runway: str = "") -> GroundFlight:
+    def _add(
+        self,
+        pilot,
+        *,
+        route=None,
+        stand: str = "",
+        runway: str = "",
+        radio: Optional[AiPilotRadio] = None,
+        arrival: bool = False,
+    ) -> GroundFlight:
         if pilot.plan.ident in self.flights:
             raise ValueError(f"борт {pilot.plan.ident} уже на связи")
         pilot.auto_clear = False
         if route is not None:
             try:
-                pilot.plan = with_taxi_routes(pilot.plan, departure=route)
+                if arrival:
+                    pilot.plan = with_taxi_routes(pilot.plan, arrival=route)
+                else:
+                    pilot.plan = with_taxi_routes(pilot.plan, departure=route)
             except ValueError:
                 route = None
             else:
-                if pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT):
+                if arrival:
+                    if pilot.phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN):
+                        pilot._arm_phase(pilot.phase)
+                elif pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT):
                     pilot._arm_phase(pilot.phase)
-        radio = AiPilotRadio(pilot.plan.callsign, airline=pilot.plan.airline)
+        if radio is None:
+            radio = AiPilotRadio(pilot.plan.callsign, airline=pilot.plan.airline)
+        radio.tune(self.freq)
+        default_rwy = (
+            pilot.plan.arrival_runway.name if arrival else pilot.plan.departure_runway.name
+        )
+        default_stand = (
+            pilot.plan.arrival_stand.name if arrival else pilot.plan.stand.name
+        )
         flight = GroundFlight(
             pilot=pilot,
             radio=radio,
             route=route,
-            stand=str(stand or pilot.plan.stand.name or ""),
-            runway=_clean_runway(runway or pilot.plan.departure_runway.name),
+            stand=str(stand or default_stand or ""),
+            runway=_clean_runway(runway or default_rwy),
+            arrival=bool(arrival),
         )
         self.flights[pilot.plan.ident] = flight
         return flight
@@ -356,6 +385,8 @@ class GroundAtc:
         events = flight.pilot.events
         fresh = events[flight.event_cursor:]
         flight.event_cursor = len(events)
+        if flight.arrival:
+            return
         for event in fresh:
             if event is PilotEvent.READY_FOR_PUSHBACK:
                 self._request_push(flight)
@@ -581,10 +612,15 @@ class GroundAtc:
         renderer = Renderer(ident.spoken, ident.number)
         return renderer.render(template)
 
+    def _tx_freq(self, flight: GroundFlight) -> float:
+        if flight.radio.freq is not None:
+            return float(flight.radio.freq)
+        return self.freq
+
     def _enqueue_atc(self, flight: GroundFlight, text: str) -> RadioTransmission:
         state = flight.pilot.state
         return self.bus.enqueue(
-            self.freq,
+            self._tx_freq(flight),
             ROLE_ATC,
             self.station,
             text,
@@ -599,7 +635,7 @@ class GroundAtc:
         state = flight.pilot.state
         return enqueue_ai_phrase(
             self.bus,
-            self.freq,
+            self._tx_freq(flight),
             phrase,
             lat=state.lat,
             lon=state.lon,
