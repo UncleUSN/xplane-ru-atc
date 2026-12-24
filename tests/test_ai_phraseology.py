@@ -112,7 +112,7 @@ REQUEST_CASES = [
     ("check_in_tower", {"station": TOWER, "runway": "24C"}, "check_in",
      ["Шереметьево-Старт", "на предварительном", "24"]),
     ("check_in_radar", {"station": RADAR, "altitude_ft": 2000, "climbing_to_ft": 6000},
-     "report_airborne", ["Шереметьево-Круг", "в наборе", "2000", "6000"]),
+     "report_airborne", ["Шереметьево-Круг", "в наборе", "прохожу", "2000", "6000"]),
     ("check_in_approach", {"station": APPROACH, "level": 70, "descending_to_fl": 50},
      "check_in", ["Шереметьево-Подход", "эшелон", "070"]),
     ("runway_vacated", {"station": GROUND, "runway": "24C"}, "runway_vacated",
@@ -149,6 +149,9 @@ def test_request_speech_renders_runway_and_altitude_with_numbers_py():
     assert alt_to_words(2000) in climb.speech
     assert alt_to_words(6000) in climb.speech
     assert "2000" not in climb.speech
+    parsed = parse(climb.display)
+    assert parsed.slots.get("alt_ft") == 2000
+    assert parsed.slots.get("target_alt_ft") == 6000
     level = RADIO.check_in_approach(APPROACH, level=70)
     assert f"эшелон {level_to_words(70)}" in level.speech
     stand = RADIO.request_startup(GROUND, stand="20")
@@ -172,17 +175,17 @@ def test_unknown_request_kind_raises():
 # ---------------------------------------------------------------------------
 READBACK_CASES = [
     (AtcInstruction("startup", qnh=998),
-     ["запуск разрешаю", "QNH", "998"]),
+     ["запуск разрешили", "QNH", "998"]),
     (AtcInstruction("pushback"),
-     ["буксировку разрешаю"]),
+     ["буксировку разрешили"]),
     (AtcInstruction("push_start", qnh=998),
-     ["буксировку и запуск разрешаю", "QNH", "998"]),
+     ["буксировку и запуск разрешили", "QNH", "998"]),
     (AtcInstruction("taxi", runway="24C", taxiways=("A", "B"), hold_short_runway="06L", qnh=998),
      ["рулю", "предварительн", "24", "центральная", "Альфа", "Браво", "06", "левая", "ожида", "QNH", "998"]),
     (AtcInstruction("taxi", dest="stand", stand="20", taxiways=("M4",)),
      ["рулю", "стоянк", "20", "Майк"]),
     (AtcInstruction("hold_short", runway="24C"),
-     ["стоп", "перед ВПП", "24", "центральная"]),
+     ["ожидаю", "перед ВПП", "24", "центральная"]),
     (AtcInstruction("cross_runway", runway="06L"),
      ["пересекаю", "ВПП", "06", "левая"]),
     (AtcInstruction("give_way", give_way_to="SBI25"),
@@ -192,7 +195,7 @@ READBACK_CASES = [
     (AtcInstruction("takeoff", runway="24C"),
      ["ВПП", "24", "взлетаю"]),
     (AtcInstruction("landing", runway="24L"),
-     ["ВПП", "24", "левая", "посадку разрешаю"]),
+     ["ВПП", "24", "левая", "посадку разрешили"]),
     (AtcInstruction("go_around"),
      ["ухожу на второй круг"]),
     (AtcInstruction("climb", level=120),
@@ -212,7 +215,7 @@ READBACK_CASES = [
     (AtcInstruction("direct", direct_fix="LAKIB"),
      ["прямо", "LAKIB"]),
     (AtcInstruction("approach", approach="ILS", runway="24C"),
-     ["заход", "ILS", "ВПП", "24"]),
+     ["заход", "ILS", "ВПП", "24", "разрешили"]),
     (AtcInstruction("contact", station=RADAR, freq=120.675),
      ["работаю", "Шереметьево-Круг", "120.675"]),
     (AtcInstruction("qnh", qnh=998),
@@ -310,7 +313,7 @@ def test_taxiway_words_match_radio_alphabet():
 
 def test_readback_from_kind_string():
     phrase = RADIO.readback("hold_short", runway="24R")
-    _has_all(phrase.display, ["стоп", "24", "правая"])
+    _has_all(phrase.display, ["ожидаю", "перед ВПП", "24", "правая"])
 
 
 def test_unknown_readback_kind_raises():
@@ -371,3 +374,152 @@ def test_sibir_and_pobeda_requests_keep_their_callsigns():
     assert "Победа 6105" in pobeda.display
     assert parse(sibir.display).callsign.label == "Сибирь 25"
     assert parse(pobeda.display).callsign.label == "Победа 6105"
+
+
+@pytest.mark.parametrize("raw,airline,label,kind", [
+    ("AFL0123", None, "Аэрофлот 123", "airline"),
+    ("AFL0001", "AFL", "Аэрофлот 1", "airline"),
+    ("Сибирь 025", None, "Сибирь 25", "airline"),
+    ("AFL 1234", None, "Аэрофлот 1234", "airline"),
+    ("AFL-1234", None, "Аэрофлот 1234", "airline"),
+    ("afl1234", None, "Аэрофлот 1234", "airline"),
+    ("RA73123", None, "RA 73123", "registration"),
+    ("РА-73123", None, "RA 73123", "registration"),
+    ("RA-01234", None, "RA 01234", "registration"),
+    ("ZZZ1234", None, "ZZZ 1234", "raw"),
+    ("XYZ1", None, "XYZ 1", "raw"),
+    ("", None, "", "raw"),
+    ("   ", None, "", "raw"),
+    ("AFL", None, "AFL", "raw"),
+    ("1234", None, "1234", "raw"),
+    ("???", None, "???", "raw"),
+    ("VP-BXX", None, "VP-BXX", "raw"),
+    ("AFL12345", None, "AFL12345", "raw"),
+])
+def test_callsign_edge_cases(raw, airline, label, kind):
+    hit = spoken_callsign(raw, airline)
+    assert hit.label == label
+    assert hit.kind == kind
+
+
+def test_empty_and_unknown_callsign_still_builds_a_request():
+    empty = AiPilotRadio("")
+    phrase = empty.request_taxi(GROUND)
+    assert "разрешите руление" in phrase.display
+    unknown = AiPilotRadio("ZZZ12")
+    spoken = unknown.request_push_start(GROUND)
+    assert "ZZZ 12" in spoken.display
+    assert "один два" in spoken.speech
+
+
+def test_pilot_readback_does_not_use_controller_verb_razreshayu():
+    samples = [
+        RADIO.readback(AtcInstruction("startup", qnh=998)),
+        RADIO.readback(AtcInstruction("pushback")),
+        RADIO.readback(AtcInstruction("push_start", qnh=998)),
+        RADIO.readback(AtcInstruction("landing", runway="24L")),
+        RADIO.readback(AtcInstruction("approach", approach="ILS", runway="06R")),
+    ]
+    for phrase in samples:
+        assert "разрешаю" not in phrase.display.lower()
+        assert "разрешаю" not in phrase.speech.lower()
+        assert "разрешили" in phrase.display.lower()
+
+
+def test_heading_360_and_zero_stay_north():
+    for raw in (360, 0, 720):
+        ins = AtcInstruction("heading", heading=raw)
+        assert ins.heading == 360
+        phrase = RADIO.readback(ins)
+        assert "курс 360" in phrase.display
+        assert digits_to_words("360") in phrase.speech
+        assert "000" not in phrase.display
+        _has_all(phrase.display, instruction_keys(ins))
+
+
+def test_speed_display_agrees_with_russian_knots():
+    one = RADIO.readback(AtcInstruction("speed", speed_kt=1))
+    two = RADIO.readback(AtcInstruction("speed", speed_kt=22))
+    many = RADIO.readback(AtcInstruction("speed", speed_kt=210))
+    assert "скорость 1 узел" in one.display
+    assert "скорость один узел" in one.speech
+    assert "скорость 22 узла" in two.display
+    assert "скорость двадцать два узла" in two.speech
+    assert "скорость 210 узлов" in many.display
+
+
+def test_runway_sides_and_833_frequency_go_through_numbers_py():
+    taxi = RADIO.request_taxi(GROUND, runway="06R")
+    assert "06 правая" in taxi.display
+    assert runway_to_words("06R") in taxi.speech
+    left = RADIO.readback(AtcInstruction("landing", runway="24L"))
+    assert "24 левая" in left.display
+    assert runway_to_words("24L") in left.speech
+    hold = RADIO.readback(AtcInstruction("hold_short", runway="06R"))
+    assert "06 правая" in hold.display
+    contact = RADIO.readback(AtcInstruction("contact", station=RADAR, freq=118.005))
+    assert "118.005" in contact.display
+    assert freq_to_words(118.005) in contact.speech
+    assert "118.005" not in contact.speech
+    quarter = RADIO.readback(AtcInstruction("contact", freq=121.800))
+    assert "121.8" in quarter.display
+    assert freq_to_words(121.8) in quarter.speech
+
+
+def test_radar_check_in_keeps_current_and_target_apart():
+    climb = RADIO.check_in_radar(RADAR, level=70, climbing_to_fl=120)
+    parsed = parse(climb.display)
+    assert parsed.slots.get("level") == 70
+    assert parsed.slots.get("target_level") == 120
+    assert "прохожу" in climb.display
+
+
+def test_readback_covers_every_required_slot_together():
+    ins = AtcInstruction(
+        "taxi",
+        runway="24L",
+        taxiways=("A", "M4"),
+        hold_short_runway="06R",
+        give_way_to="SBI25",
+        qnh=1013,
+    )
+    phrase = RADIO.readback(ins)
+    _has_all(phrase.display, [
+        "рулю", "24", "левая", "Альфа", "Майк", "06", "правая", "ожида",
+        "Сибирь", "25", "QNH", "1013",
+    ])
+    _has_all(phrase.display, instruction_keys(ins))
+    air = RADIO.readback(AtcInstruction(
+        "descend",
+        altitude_ft=3000,
+        heading=40,
+        speed_kt=180,
+        hold_fix="LAKIB",
+        station=APPROACH,
+        freq=118.005,
+        qfe=748,
+        squawk="0711",
+    ))
+    _has_all(air.display, [
+        "снижаюсь", "3000", "курс", "040", "скорость", "180",
+        "ожидаю", "LAKIB", "Шереметьево-Подход", "118.005",
+        "QFE", "748", "ответчик", "0711",
+    ])
+    _has_all(air.speech, [
+        alt_to_words(3000),
+        digits_to_words("040"),
+        int_to_words(180),
+        freq_to_words(118.005),
+        int_to_words(748),
+        digits_to_words("0711"),
+    ])
+
+
+def test_enqueue_accepts_833_channel():
+    bus = RadioBus(clock=lambda: 0.0)
+    phrase = RADIO.readback(AtcInstruction("contact", freq=118.005))
+    tx = enqueue_ai_phrase(bus, 118.005, phrase, now=0.0)
+    assert tx.role == ROLE_AI
+    assert tx.text == phrase.display
+    started = bus.tick(now=0.0)
+    assert started and started[0].text == phrase.display

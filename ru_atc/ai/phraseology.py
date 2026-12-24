@@ -192,7 +192,9 @@ class AtcInstruction:
         if self.level is not None:
             self.level = int(self.level)
         if self.heading is not None:
-            self.heading = int(self.heading) % 360
+            # В эфире север — курс 360, не 000: 0 и 360 остаются 360.
+            wrapped = int(self.heading) % 360
+            self.heading = 360 if wrapped == 0 else wrapped
         if self.speed_kt is not None:
             self.speed_kt = int(self.speed_kt)
         if self.freq is not None:
@@ -235,10 +237,7 @@ def instruction_keys(ins: AtcInstruction) -> Tuple[str, ...]:
             keys.append("предварительн")
     if kind == "hold_short" or ins.hold_short_runway:
         keys.append("впп")
-        if kind == "hold_short":
-            keys.append("стоп")
-        else:
-            keys.append("ожида")
+        keys.append("ожида")
     if kind == "cross_runway":
         keys.extend(("пересека", "впп"))
     if kind == "give_way" or ins.give_way_to:
@@ -438,7 +437,11 @@ class AiPilotRadio:
     ) -> AiPhrase:
         parts = [greet] if greet else []
         parts.append("в наборе")
-        parts.extend(self._level_bits(altitude_ft, level, climbing_to_ft, climbing_to_fl, climb=True))
+        # «прохожу» отделяет текущую высоту от заданной: иначе «в наборе, 2000 футов»
+        # разбирается как цель набора.
+        parts.extend(self._level_bits(
+            altitude_ft, level, climbing_to_ft, climbing_to_fl, climb=True, passing=True,
+        ))
         return self._request("check_in_radar", station, ", ".join(p for p in parts if p))
 
     def check_in_approach(
@@ -495,19 +498,19 @@ class AiPilotRadio:
         kind = ins.kind
 
         if kind == "push_start":
-            d.append("буксировку и запуск разрешаю")
-            s.append("буксировку и запуск разрешаю")
+            d.append("буксировку и запуск разрешили")
+            s.append("буксировку и запуск разрешили")
         elif kind == "pushback":
-            d.append("буксировку разрешаю")
-            s.append("буксировку разрешаю")
+            d.append("буксировку разрешили")
+            s.append("буксировку разрешили")
         elif kind == "startup":
-            d.append("запуск разрешаю")
-            s.append("запуск разрешаю")
+            d.append("запуск разрешили")
+            s.append("запуск разрешили")
         elif kind == "taxi":
             self._taxi_clause(ins, d, s)
         elif kind == "hold_short":
             rwy = ins.hold_short_runway or ins.runway
-            d.append(f"стоп перед ВПП {{rwy:{rwy}}}" if rwy else "стоп перед ВПП")
+            d.append(f"ожидаю перед ВПП {{rwy:{rwy}}}" if rwy else "ожидаю перед ВПП")
             s.append(d[-1])
         elif kind == "cross_runway":
             rwy = ins.runway
@@ -534,8 +537,8 @@ class AiPilotRadio:
             if ins.runway:
                 d.append(f"ВПП {{rwy:{ins.runway}}}")
                 s.append(d[-1])
-            d.append("посадку разрешаю")
-            s.append("посадку разрешаю")
+            d.append("посадку разрешили")
+            s.append("посадку разрешили")
         elif kind == "go_around":
             d.append("ухожу на второй круг")
             s.append("ухожу на второй круг")
@@ -555,7 +558,7 @@ class AiPilotRadio:
                 d.append("скорость заданная")
                 s.append("скорость заданная")
             else:
-                d.append(f"скорость {ins.speed_kt} узлов")
+                d.append(f"скорость {ins.speed_kt} {_knots_word(ins.speed_kt)}")
                 s.append(f"скорость {{num:{ins.speed_kt}}} {_knots_word(ins.speed_kt)}")
         elif kind == "hold":
             if ins.hold_fix:
@@ -577,7 +580,7 @@ class AiPilotRadio:
             bit = f"заход {app}"
             if ins.runway:
                 bit += f" ВПП {{rwy:{ins.runway}}}"
-            bit += " разрешаю"
+            bit += " разрешили"
             d.append(bit)
             s.append(bit)
         elif kind == "contact":
@@ -612,7 +615,7 @@ class AiPilotRadio:
             d.append(f"курс {{hdg:{ins.heading}}}")
             s.append(d[-1])
         if kind != "speed" and ins.speed_kt is not None:
-            d.append(f"скорость {ins.speed_kt} узлов")
+            d.append(f"скорость {ins.speed_kt} {_knots_word(ins.speed_kt)}")
             s.append(f"скорость {{num:{ins.speed_kt}}} {_knots_word(ins.speed_kt)}")
         if kind != "hold" and ins.hold_fix:
             d.append(f"ожидаю {_fix_display(ins.hold_fix)}")
@@ -727,12 +730,14 @@ class AiPilotRadio:
         target_fl: Optional[int],
         *,
         climb: bool,
+        passing: bool = False,
     ) -> List[str]:
         bits: List[str] = []
+        prefix = "прохожу " if passing else ""
         if level is not None:
-            bits.append(f"{{fl:{int(level)}}}")
+            bits.append(f"{prefix}{{fl:{int(level)}}}")
         elif altitude_ft is not None:
-            bits.append(f"{{alt:{int(altitude_ft)}}}")
+            bits.append(f"{prefix}{{alt:{int(altitude_ft)}}}")
         if target_fl is not None:
             bits.append(
                 f"набираю {{fl:{int(target_fl)}}}" if climb else f"снижаюсь до {{fla:{int(target_fl)}}}"
