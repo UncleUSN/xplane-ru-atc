@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -26,6 +27,16 @@ GIVE_WAY_CLEAR_M = 160.0
 GIVE_WAY_LEAD_M = 80.0
 # Совпадение текущей точки с hold short маршрутизатора.
 HOLD_MATCH_M = 40.0
+_HOLD_NAME_SKIP = frozenset({"HOLD", "TAXI", "STAND", "PUSHBACK", "LINEUP", "START", "END"})
+_GROUND_PHASES = frozenset({
+    PilotPhase.PARKED,
+    PilotPhase.PUSHBACK,
+    PilotPhase.TAXI_OUT,
+    PilotPhase.TAXI_IN,
+    PilotPhase.LINEUP,
+    PilotPhase.ARRIVED,
+    PilotPhase.LANDING,
+})
 
 def _clean_runway(rwy: str) -> str:
     return str(rwy or "").strip().upper().replace(" ", "")
@@ -62,6 +73,8 @@ class GroundFlight:
     last_readback: Optional[AiPhrase] = None
     last_atc_display: str = ""
     last_atc_speech: str = ""
+    last_request_tx: Optional[RadioTransmission] = None
+    auto_issue: str = ""
     event_cursor: int = 0
 
     @property
@@ -94,6 +107,8 @@ class GroundAtc:
         self.now = float(clock_start)
         self.flights: Dict[str, GroundFlight] = {}
         self.atc_log: List[Tuple[str, str, str]] = []
+        self._lock = threading.RLock()
+        self._deferred: List[Tuple] = []
 
     def add(
         self,
@@ -104,13 +119,21 @@ class GroundAtc:
         runway: str = "",
     ) -> GroundFlight:
         """Поставить борт под управление. ``auto_clear`` снимается: без радио не едет."""
+        with self._lock:
+            return self._add(pilot, route=route, stand=stand, runway=runway)
+
+    def _add(self, pilot, *, route=None, stand: str = "", runway: str = "") -> GroundFlight:
         if pilot.plan.ident in self.flights:
             raise ValueError(f"борт {pilot.plan.ident} уже на связи")
         pilot.auto_clear = False
         if route is not None:
-            pilot.plan = with_taxi_routes(pilot.plan, departure=route)
-            if pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT):
-                pilot._arm_phase(pilot.phase)
+            try:
+                pilot.plan = with_taxi_routes(pilot.plan, departure=route)
+            except ValueError:
+                route = None
+            else:
+                if pilot.phase in (PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT):
+                    pilot._arm_phase(pilot.phase)
         radio = AiPilotRadio(pilot.plan.callsign, airline=pilot.plan.airline)
         flight = GroundFlight(
             pilot=pilot,
@@ -122,153 +145,212 @@ class GroundAtc:
         self.flights[pilot.plan.ident] = flight
         return flight
 
+    def remove(self, ident: str) -> None:
+        """Снять борт с руления. Уступившие ему больше не ждут исчезнувший борт."""
+        with self._lock:
+            self.flights.pop(ident, None)
+            self._deferred = [item for item in self._deferred if item[1] != ident]
+            self._release_give_way()
+
     def flight(self, ident: str) -> GroundFlight:
-        try:
-            return self.flights[ident]
-        except KeyError as exc:
-            raise KeyError(f"борт {ident} не на связи с рулением") from exc
+        with self._lock:
+            try:
+                return self.flights[ident]
+            except KeyError as exc:
+                raise KeyError(f"борт {ident} не на связи с рулением") from exc
 
     def tick(self, dt: float, *, step_pilots: bool = True) -> None:
         """Шаг бортов (если нужно), разбор событий, уступка и очередь эфира."""
         if dt < 0.0:
             raise ValueError("dt: отрицательный шаг не двигает борт")
-        self.now += float(dt)
-        if step_pilots:
-            for flight in self.flights.values():
-                if dt > 0.0:
-                    flight.pilot.step(dt)
-        self.observe()
-        self.bus.tick(self.now)
+        with self._lock:
+            self.now += float(dt)
+            if step_pilots:
+                for flight in self.flights.values():
+                    if dt > 0.0:
+                        flight.pilot.step(dt)
+            self._observe()
+            self.bus.tick(self.now)
+            self._flush_radio()
 
     def after_traffic(self, dt: float) -> None:
         """После ``TrafficManager.tick``: события, уступка и эфир. Борта уже шагнули."""
         if dt < 0.0:
             raise ValueError("dt: отрицательный шаг не двигает борт")
-        self.now += float(dt)
-        self.observe()
-        self.bus.tick(self.now)
+        with self._lock:
+            self.now += float(dt)
+            self._observe()
+            self.bus.tick(self.now)
+            self._flush_radio()
 
     def observe(self) -> None:
         """Разобрать новые события пилотов и отпустить уступивших, если путь свободен."""
+        with self._lock:
+            self._observe()
+
+    def drain_radio(self, *, step_s: float = 8.0, limit: int = 80) -> None:
+        """Доиграть очередь эфира. Кинематику не двигает."""
+        with self._lock:
+            for _ in range(limit):
+                self._flush_radio()
+                waiting_auto = any(flight.auto_issue for flight in self.flights.values())
+                if (
+                    not self.bus.pending()
+                    and not self.bus.active()
+                    and not self._deferred
+                    and not waiting_auto
+                ):
+                    return
+                self.now += float(step_s)
+                self.bus.tick(self.now)
+            self._flush_radio()
+
+    def issue_startup(self, ident: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            flight.startup_cleared = True
+            ins = AtcInstruction("startup", qnh=self.qnh)
+            self._speak_and_readback(
+                flight, ins, f"{{cs}}, запуск разрешаю, {{qnh:{self.qnh}}}",
+            )
+            flight.pending_request = ""
+            return ins
+
+    def issue_pushback(self, ident: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            flight.pushback_cleared = True
+            if flight.pilot.plan.pushback.points:
+                flight.pilot.grant(Clearance.PUSHBACK)
+            ins = AtcInstruction("pushback")
+            self._speak_and_readback(flight, ins, "{cs}, буксировку разрешаю")
+            flight.pending_request = ""
+            return ins
+
+    def issue_push_start(self, ident: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            flight.startup_cleared = True
+            flight.pushback_cleared = True
+            if flight.pilot.plan.pushback.points:
+                flight.pilot.grant(Clearance.PUSHBACK)
+            elif not flight.taxi_cleared:
+                # Без выталкивания стоянка уходит в руление только по разрешению руления.
+                pass
+            ins = AtcInstruction("push_start", qnh=self.qnh)
+            self._speak_and_readback(
+                flight, ins, f"{{cs}}, буксировку и запуск разрешаю, {{qnh:{self.qnh}}}",
+            )
+            flight.pending_request = ""
+            return ins
+
+    def issue_taxi(self, ident: str, route=None) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            if route is not None:
+                try:
+                    wired = with_taxi_routes(flight.pilot.plan, departure=route)
+                except ValueError:
+                    route = None
+                else:
+                    flight.route = route
+                    flight.pilot.plan = wired
+                    if flight.pilot.phase in (PilotPhase.TAXI_OUT, PilotPhase.PUSHBACK, PilotPhase.PARKED):
+                        flight.pilot._arm_phase(flight.pilot.phase)
+            flight.taxi_cleared = True
+            flight.pilot.grant(Clearance.TAXI)
+            taxi_route = flight.route
+            taxiways: Tuple[str, ...] = tuple(getattr(taxi_route, "taxiways", ()) or ())
+            hold = ""
+            holds = tuple(getattr(taxi_route, "hold_shorts", ()) or ())
+            crossing = next((item for item in holds if getattr(item, "role", "") == "crossing"), None)
+            if crossing is not None:
+                hold = _clean_runway(getattr(crossing, "runway", ""))
+            dest = flight.runway
+            phrase = str(getattr(taxi_route, "phrase", "") or "")
+            if phrase:
+                body = f"{{cs}}, {phrase}, {{qnh:{self.qnh}}}"
+            else:
+                body = (
+                    f"{{cs}}, рулите к предварительному старту ВПП {{rwy:{dest}}}, "
+                    f"{{qnh:{self.qnh}}}"
+                )
+            ins = AtcInstruction(
+                "taxi", runway=dest, taxiways=taxiways, hold_short_runway=hold, qnh=self.qnh,
+            )
+            self._speak_and_readback(flight, ins, body)
+            flight.pending_request = ""
+            return ins
+
+    def issue_hold_short(self, ident: str, runway: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            rwy = _clean_runway(runway)
+            flight.issued_hold = rwy
+            ins = AtcInstruction("hold_short", runway=rwy, hold_short_runway=rwy)
+            self._speak_and_readback(flight, ins, f"{{cs}}, стоп перед ВПП {{rwy:{rwy}}}")
+            return ins
+
+    def issue_cross(self, ident: str, runway: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            rwy = _clean_runway(runway)
+            flight.crossed.add(rwy)
+            ins = AtcInstruction("cross_runway", runway=rwy)
+            self._speak_and_readback(flight, ins, f"{{cs}}, пересекайте ВПП {{rwy:{rwy}}}")
+            self._maybe_release_crossing(flight)
+            return ins
+
+    def issue_give_way(self, ident: str, other: str) -> AtcInstruction:
+        with self._lock:
+            flight = self._flight(ident)
+            found = self._find_other(other, skip=flight.ident)
+            other_label = found.radio.callsign if found is not None else self._other_label(other)
+            if found is not None:
+                flight.give_way_to = other_label
+                flight.pilot.set_give_way(other_label, held=True)
+            else:
+                # Нет такого борта на рулении: указание звучит, вечного hold нет.
+                flight.give_way_to = ""
+                flight.pilot.set_give_way(held=False)
+            ins = AtcInstruction("give_way", give_way_to=other_label)
+            self._speak_and_readback(flight, ins, f"{{cs}}, уступите борту {other_label}")
+            return ins
+
+    def issue_standby(self, ident: str) -> str:
+        """Отказ без разрешения: борт остаётся ждать."""
+        with self._lock:
+            flight = self._flight(ident)
+            display, speech = self._render(flight, "{cs}, ожидайте")
+            if self._request_unfinished(flight):
+                self._deferred.append(("standby", flight.ident, display, speech))
+            else:
+                self._enqueue_atc(flight, display)
+                flight.last_atc_display = display
+                flight.last_atc_speech = speech
+            flight.pending_request = ""
+            return display
+
+    def radio_texts(self) -> List[str]:
+        return [tx.text for tx in self.bus.journal()]
+
+    def _flight(self, ident: str) -> GroundFlight:
+        try:
+            return self.flights[ident]
+        except KeyError as exc:
+            raise KeyError(f"борт {ident} не на связи с рулением") from exc
+
+    def _observe(self) -> None:
         self._release_give_way()
         for flight in list(self.flights.values()):
             self._observe_flight(flight)
             self._maybe_release_crossing(flight)
 
-    def drain_radio(self, *, step_s: float = 8.0, limit: int = 80) -> None:
-        """Доиграть очередь эфира. Кинематику не двигает."""
-        for _ in range(limit):
-            if not self.bus.pending() and not self.bus.active():
-                return
-            self.now += float(step_s)
+    def _flush_radio(self) -> None:
+        self._flush_auto()
+        self._flush_deferred()
+        if self.bus.pending() and not self.bus.active():
             self.bus.tick(self.now)
-
-    def issue_startup(self, ident: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        flight.startup_cleared = True
-        ins = AtcInstruction("startup", qnh=self.qnh)
-        self._speak_and_readback(
-            flight, ins, f"{{cs}}, запуск разрешаю, {{qnh:{self.qnh}}}",
-        )
-        flight.pending_request = ""
-        return ins
-
-    def issue_pushback(self, ident: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        flight.pushback_cleared = True
-        if flight.pilot.plan.pushback.points:
-            flight.pilot.grant(Clearance.PUSHBACK)
-        ins = AtcInstruction("pushback")
-        self._speak_and_readback(flight, ins, "{cs}, буксировку разрешаю")
-        flight.pending_request = ""
-        return ins
-
-    def issue_push_start(self, ident: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        flight.startup_cleared = True
-        flight.pushback_cleared = True
-        if flight.pilot.plan.pushback.points:
-            flight.pilot.grant(Clearance.PUSHBACK)
-        elif not flight.taxi_cleared:
-            # Без выталкивания стоянка уходит в руление только по разрешению руления.
-            pass
-        ins = AtcInstruction("push_start", qnh=self.qnh)
-        self._speak_and_readback(
-            flight, ins, f"{{cs}}, буксировку и запуск разрешаю, {{qnh:{self.qnh}}}",
-        )
-        flight.pending_request = ""
-        return ins
-
-    def issue_taxi(self, ident: str, route=None) -> AtcInstruction:
-        flight = self.flight(ident)
-        if route is not None:
-            flight.route = route
-            flight.pilot.plan = with_taxi_routes(flight.pilot.plan, departure=route)
-            if flight.pilot.phase in (PilotPhase.TAXI_OUT, PilotPhase.PUSHBACK, PilotPhase.PARKED):
-                flight.pilot._arm_phase(flight.pilot.phase)
-        flight.taxi_cleared = True
-        flight.pilot.grant(Clearance.TAXI)
-        taxi_route = flight.route
-        taxiways: Tuple[str, ...] = tuple(getattr(taxi_route, "taxiways", ()) or ())
-        hold = ""
-        holds = tuple(getattr(taxi_route, "hold_shorts", ()) or ())
-        crossing = next((item for item in holds if getattr(item, "role", "") == "crossing"), None)
-        if crossing is not None:
-            hold = _clean_runway(getattr(crossing, "runway", ""))
-        dest = flight.runway
-        phrase = str(getattr(taxi_route, "phrase", "") or "")
-        if phrase:
-            body = f"{{cs}}, {phrase}, {{qnh:{self.qnh}}}"
-        else:
-            body = (
-                f"{{cs}}, рулите к предварительному старту ВПП {{rwy:{dest}}}, "
-                f"{{qnh:{self.qnh}}}"
-            )
-        ins = AtcInstruction(
-            "taxi", runway=dest, taxiways=taxiways, hold_short_runway=hold, qnh=self.qnh,
-        )
-        self._speak_and_readback(flight, ins, body)
-        flight.pending_request = ""
-        return ins
-
-    def issue_hold_short(self, ident: str, runway: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        rwy = _clean_runway(runway)
-        flight.issued_hold = rwy
-        ins = AtcInstruction("hold_short", runway=rwy, hold_short_runway=rwy)
-        self._speak_and_readback(flight, ins, f"{{cs}}, стоп перед ВПП {{rwy:{rwy}}}")
-        return ins
-
-    def issue_cross(self, ident: str, runway: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        rwy = _clean_runway(runway)
-        flight.crossed.add(rwy)
-        ins = AtcInstruction("cross_runway", runway=rwy)
-        self._speak_and_readback(flight, ins, f"{{cs}}, пересекайте ВПП {{rwy:{rwy}}}")
-        self._maybe_release_crossing(flight)
-        return ins
-
-    def issue_give_way(self, ident: str, other: str) -> AtcInstruction:
-        flight = self.flight(ident)
-        other_label = self._other_label(other)
-        flight.give_way_to = other_label
-        flight.pilot.set_give_way(other_label, held=True)
-        ins = AtcInstruction("give_way", give_way_to=other_label)
-        self._speak_and_readback(flight, ins, f"{{cs}}, уступите борту {other_label}")
-        return ins
-
-    def issue_standby(self, ident: str) -> str:
-        """Отказ без разрешения: борт остаётся ждать."""
-        flight = self.flight(ident)
-        display, speech = self._render(flight, "{cs}, ожидайте")
-        self._enqueue_atc(flight, display)
-        flight.last_atc_display = display
-        flight.last_atc_speech = speech
-        flight.pending_request = ""
-        return display
-
-    def radio_texts(self) -> List[str]:
-        return [tx.text for tx in self.bus.journal()]
 
     def _observe_flight(self, flight: GroundFlight) -> None:
         events = flight.pilot.events
@@ -303,22 +385,22 @@ class GroundAtc:
             self._request_taxi(flight)
             return
         phrase = flight.radio.request(kind, station=self.station, stand=flight.stand)
-        self._enqueue_ai(flight, phrase)
+        flight.last_request_tx = self._enqueue_ai(flight, phrase)
         flight.pending_request = kind
         flight.last_request = phrase
         if self.auto_respond:
-            self.issue_push_start(flight.ident)
+            flight.auto_issue = "push_start"
 
     def _request_taxi(self, flight: GroundFlight) -> None:
         if flight.requested_taxi or flight.taxi_cleared:
             return
         flight.requested_taxi = True
         phrase = flight.radio.request_taxi(station=self.station, runway=flight.runway)
-        self._enqueue_ai(flight, phrase)
+        flight.last_request_tx = self._enqueue_ai(flight, phrase)
         flight.pending_request = "taxi"
         flight.last_request = phrase
         if self.auto_respond:
-            self.issue_taxi(flight.ident)
+            flight.auto_issue = "taxi"
 
     def _on_holding_short(self, flight: GroundFlight) -> None:
         hold = self._current_hold(flight)
@@ -329,7 +411,9 @@ class GroundAtc:
             role = str(getattr(hold, "role", "") or "")
         if not runway:
             target = flight.pilot.taxi_target()
-            runway = _clean_runway(getattr(target, "name", "") if target is not None else "")
+            name = _clean_runway(getattr(target, "name", "") if target is not None else "")
+            if name and name not in _HOLD_NAME_SKIP:
+                runway = name
         flight.hold_runway = runway
         flight.hold_role = role or (
             "destination" if flight.pilot.waiting_for is Clearance.LINEUP else "crossing"
@@ -375,12 +459,24 @@ class GroundAtc:
                 flight.give_way_to or flight.pilot.give_way_to, skip=flight.ident,
             )
             if other is None:
+                flight.pilot.set_give_way(held=False)
+                flight.give_way_to = ""
                 continue
+            if other.pilot.give_way_hold:
+                mate = self._find_other(
+                    other.give_way_to or other.pilot.give_way_to, skip=other.ident,
+                )
+                if mate is flight:
+                    flight.pilot.set_give_way(held=False)
+                    flight.give_way_to = ""
+                    continue
             if self._path_clear(flight.pilot, other.pilot):
                 flight.pilot.set_give_way(held=False)
                 flight.give_way_to = ""
 
     def _path_clear(self, yielder: Pilot, other: Pilot) -> bool:
+        if other.phase not in _GROUND_PHASES:
+            return True
         dist = meters(
             yielder.state.lat, yielder.state.lon, other.state.lat, other.state.lon,
         )
@@ -422,6 +518,13 @@ class GroundAtc:
         return spoken.label or " ".join(str(raw or "").split())
 
     def _speak_and_readback(self, flight: GroundFlight, ins: AtcInstruction, template: str) -> None:
+        flight.last_instruction = ins
+        if self._request_unfinished(flight):
+            self._deferred.append(("ins", flight.ident, ins, template))
+            return
+        self._emit_instruction(flight, ins, template)
+
+    def _emit_instruction(self, flight: GroundFlight, ins: AtcInstruction, template: str) -> None:
         display, speech = self._render(flight, template)
         self._enqueue_atc(flight, display)
         readback = flight.radio.readback(ins)
@@ -431,6 +534,47 @@ class GroundAtc:
         flight.last_atc_display = display
         flight.last_atc_speech = speech
         self.atc_log.append((flight.ident, ins.kind, display))
+
+    def _request_unfinished(self, flight: GroundFlight) -> bool:
+        tx = flight.last_request_tx
+        if tx is None:
+            return False
+        return any(item is tx for item in self.bus.pending()) or any(
+            item is tx for item in self.bus.active()
+        )
+
+    def _flush_auto(self) -> None:
+        if not self.auto_respond:
+            return
+        for flight in list(self.flights.values()):
+            kind = flight.auto_issue
+            if not kind or self._request_unfinished(flight):
+                continue
+            flight.auto_issue = ""
+            if kind == "push_start" and not flight.pushback_cleared:
+                self.issue_push_start(flight.ident)
+            elif kind == "taxi" and not flight.taxi_cleared:
+                self.issue_taxi(flight.ident)
+
+    def _flush_deferred(self) -> None:
+        kept: List[Tuple] = []
+        for item in self._deferred:
+            ident = item[1]
+            flight = self.flights.get(ident)
+            if flight is None:
+                continue
+            if self._request_unfinished(flight):
+                kept.append(item)
+                continue
+            if item[0] == "standby":
+                _kind, _ident, display, speech = item
+                self._enqueue_atc(flight, display)
+                flight.last_atc_display = display
+                flight.last_atc_speech = speech
+            else:
+                _kind, _ident, ins, template = item
+                self._emit_instruction(flight, ins, template)
+        self._deferred = kept
 
     def _render(self, flight: GroundFlight, template: str) -> Tuple[str, str]:
         ident = flight.radio.identity

@@ -462,6 +462,200 @@ def test_radio_exchange_order_on_ground_frequency():
     assert readback.contains_keys(("буксировк", "запуск", "Аэрофлот 1234"))
 
 
+def test_hold_shorts_keep_runway_names_from_router():
+    airport, route = _ulli_route()
+    plan = _plan(
+        airport, route, ident="ai-names", callsign="PBD6105", airline="PBD",
+        stand="1", runway="28R", mode_s=1401040,
+    )
+    names = [point.name for point in plan.taxi_out.hold_shorts]
+    assert "01L" in names
+    assert "28R" in names
+    assert "hold" not in names
+
+
+def test_request_is_not_repeated_while_waiting():
+    airport, route = _uuee_route()
+    plan = _plan(
+        airport, route, ident="ai-once", callsign="AFL1234", airline="AFL",
+        stand="1", runway="24C", mode_s=1401041,
+    )
+    pilot = _pilot(plan)
+    atc = _atc(auto=False)
+    atc.add(pilot, route=route, stand="1", runway="24C")
+    _advance(atc, 40)
+    texts = _texts(atc)
+    reqs = [item for item in texts if "разрешите буксировку и запуск" in _norm(item)]
+    assert len(reqs) == 1
+    atc.issue_standby("ai-once")
+    _advance(atc, 20)
+    texts = _texts(atc)
+    reqs = [item for item in texts if "разрешите буксировку и запуск" in _norm(item)]
+    assert len(reqs) == 1
+    assert pilot.phase is PilotPhase.PARKED
+
+
+def test_auto_respond_radio_order_is_request_then_clearance_then_readback():
+    airport, route = _uuee_route()
+    plan = _plan(
+        airport, route, ident="ai-order", callsign="AFL1234", airline="AFL",
+        stand="1", runway="24C", mode_s=1401042,
+    )
+    pilot = _pilot(plan)
+    atc = _atc(auto=True)
+    atc.add(pilot, route=route, stand="1", runway="24C")
+    _until(atc, lambda: atc.flight("ai-order").pushback_cleared, limit=40)
+    texts = _texts(atc)
+    req = next(i for i, text in enumerate(texts) if "разрешите буксировку и запуск" in _norm(text))
+    clear = next(i for i, text in enumerate(texts) if "буксировку и запуск разрешаю" in text)
+    readback = next(i for i, text in enumerate(texts) if "буксировку и запуск разрешили" in text)
+    assert req < clear < readback
+
+
+def test_empty_route_does_not_crash_taxi_clearance():
+    airport, route = _uuee_route()
+    plan = _plan(
+        airport, route, ident="ai-empty", callsign="AFL1234", airline="AFL",
+        stand="1", runway="24C", mode_s=1401043,
+    )
+    pilot = _pilot(plan)
+    atc = _atc(auto=False)
+    class Empty:
+        points = ()
+        hold_shorts = ()
+        taxiways = ()
+        phrase = ""
+    flight = atc.add(pilot, route=Empty(), stand="1", runway="24C")
+    assert flight.route is None
+    _until(atc, lambda: atc.flight("ai-empty").pending_request in {"push_start", "taxi"})
+    ins = atc.issue_taxi("ai-empty", route=Empty())
+    assert ins.kind == "taxi"
+    assert atc.flight("ai-empty").taxi_cleared
+    texts = _texts(atc)
+    assert any("рулите к предварительному старту" in _norm(item) for item in texts)
+
+
+def test_cross_wrong_runway_does_not_release_hold():
+    airport, route = _ulli_route()
+    plan = _plan(
+        airport, route, ident="ai-wrong", callsign="SBI25", airline="SBI",
+        stand="1", runway="28R", mode_s=1401044,
+    )
+    pilot = _pilot(plan)
+    atc = _atc(auto=True)
+    atc.freq = 121.7
+    atc.station = "Пулково-Руление"
+    atc.add(pilot, route=route, stand="1", runway="28R")
+    _until(atc, lambda: pilot._chase.holding, limit=500)
+    _until(atc, lambda: pilot.state.gs_kt < 1.5, limit=40)
+    atc.issue_cross("ai-wrong", "24C")
+    _advance(atc, 8)
+    assert pilot._chase.holding
+    assert pilot.waiting_for is Clearance.HOLD
+    atc.issue_cross("ai-wrong", "19R")
+    _until(atc, lambda: not pilot._chase.holding, limit=20)
+    assert pilot.phase is PilotPhase.TAXI_OUT
+
+
+def _give_way_pair():
+    plan_a = uuee_local_plan()
+    start = (plan_a.stand.lat, plan_a.stand.lon)
+    heading = 90.0
+    far_lat, far_lon = destination(start[0], start[1], heading, 0.55)
+    mid_lat, mid_lon = destination(start[0], start[1], heading, 0.22)
+    route = GroundRoute((
+        RoutePoint(start[0], start[1], "start"),
+        RoutePoint(mid_lat, mid_lon, "mid"),
+        RoutePoint(far_lat, far_lon, "end"),
+    ))
+    lead_lat, lead_lon = destination(start[0], start[1], heading, 0.08)
+    plan_b = replace(
+        plan_a,
+        ident="lead-b",
+        callsign="SBI25",
+        airline="SBI",
+        mode_s=1401051,
+        stand=Stand(lead_lat, lead_lon, heading, "B"),
+        pushback=GroundRoute(()),
+        taxi_out=GroundRoute((
+            RoutePoint(lead_lat, lead_lon, "b0"),
+            RoutePoint(far_lat, far_lon, "b1"),
+        )),
+        ready_s=0.0,
+    )
+    plan_a = replace(
+        plan_a,
+        ident="yield-a",
+        callsign="AFL1234",
+        airline="AFL",
+        mode_s=1401050,
+        stand=Stand(start[0], start[1], heading, "A"),
+        pushback=GroundRoute(()),
+        taxi_out=route,
+        ready_s=0.0,
+    )
+    pilot_a = Pilot(plan_a, _perf(), phase=PilotPhase.TAXI_OUT, auto_clear=False)
+    pilot_b = Pilot(plan_b, _perf(), phase=PilotPhase.TAXI_OUT, auto_clear=False)
+    pilot_a.grant(Clearance.TAXI)
+    pilot_b.grant(Clearance.TAXI)
+    atc = _atc(auto=False)
+    atc.add(pilot_a, runway="24C")
+    atc.add(pilot_b, runway="24C")
+    return atc, pilot_a, pilot_b
+
+
+def test_give_way_releases_when_named_traffic_disappears():
+    atc, pilot_a, pilot_b = _give_way_pair()
+    _advance(atc, 4)
+    atc.issue_give_way("yield-a", "Сибирь 25")
+    _until(atc, lambda: pilot_a.state.gs_kt < 1.5, limit=40)
+    assert pilot_a.give_way_hold
+    atc.remove("lead-b")
+    _until(atc, lambda: not pilot_a.give_way_hold, limit=10)
+    _advance(atc, 6)
+    assert pilot_a.state.gs_kt > 2.0
+    assert pilot_b.plan.ident not in atc.flights
+
+
+def test_give_way_unknown_or_self_does_not_deadlock():
+    atc, pilot_a, _pilot_b = _give_way_pair()
+    _advance(atc, 3)
+    atc.issue_give_way("yield-a", "UNKNOWN99")
+    _advance(atc, 6)
+    assert not pilot_a.give_way_hold
+    assert pilot_a.state.gs_kt > 2.0
+    atc.issue_give_way("yield-a", "AFL1234")
+    _advance(atc, 4)
+    assert not pilot_a.give_way_hold
+    texts = _texts(atc)
+    blob = " ".join(_norm(item) for item in texts)
+    assert "уступите борту" in blob
+
+
+def test_two_ai_aircraft_request_without_moving():
+    airport, route = _uuee_route()
+    first = _pilot(_plan(
+        airport, route, ident="ai-one", callsign="AFL1234", airline="AFL",
+        stand="1", runway="24C", mode_s=1401060,
+    ))
+    second = _pilot(_plan(
+        airport, route, ident="ai-two", callsign="SBI25", airline="SBI",
+        stand="1", runway="24C", mode_s=1401061,
+    ))
+    atc = _atc(auto=False)
+    atc.add(first, route=route, stand="1", runway="24C")
+    atc.add(second, route=route, stand="1", runway="24C")
+    _advance(atc, 12)
+    assert first.phase is PilotPhase.PARKED
+    assert second.phase is PilotPhase.PARKED
+    texts = _texts(atc)
+    blob = " ".join(texts)
+    assert "Аэрофлот 1234" in blob
+    assert "Сибирь 25" in blob
+    assert atc.flight("ai-one").pending_request == "push_start"
+    assert atc.flight("ai-two").pending_request == "push_start"
+
+
 def test_player_controller_cycle_still_clears_pushback(cfg, airspace):
     ctl = make_ctl(cfg, airspace)
     ground = sim(ctl, "ground")
