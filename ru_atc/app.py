@@ -18,6 +18,7 @@ from .config import load_config, prepare_runtime_caches, resolve_path
 from .controller import Controller
 from .events import Hint, PilotMessage, Transmission
 from .phases import PHASE_RU
+from .radio_bus import ROLE_AI, RadioBus, RadioTransmission
 
 log = logging.getLogger("ru_atc")
 
@@ -65,7 +66,12 @@ class App:
         self._version_notice: str | None = None
         self.airspace = Airspace.load(cfg["airports_file"], cfg["airspace_file"])
         self.ctl = Controller(cfg, self.airspace, random.Random())
+        from .ai.sequence import RunwaySequencer
+        self.sequencer = RunwaySequencer()
+        self.ctl.attach_sequencer(self.sequencer)
         self.source = make_source(cfg, self.ctl, self.airspace, demo)
+        self.radio = RadioBus(on_air=self._on_radio_air, on_enqueue=self._on_radio_enqueue)
+        self.ai_voice = None
         self.ui_q: "queue.Queue" = queue.Queue()
         self.lock = threading.Lock()
         self.voice_on = cfg["voice"].get("enabled", True) and not no_voice
@@ -121,7 +127,15 @@ class App:
         # 2) Синтез речи
         self.ui_q.put(("info", "Загрузка синтеза речи…"))
         try:
-            self.speaker = Speaker(make_tts(vc), vc, is_ptt_down=lambda: bool(self.ptt and self.ptt.down))
+            tts = make_tts(vc)
+            tts.synth_lock = threading.Lock()
+            tts.play_lock = threading.Lock()
+            ptt_down = lambda: bool(self.ptt and self.ptt.down)
+            self.speaker = Speaker(tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock)
+            from .voice.ai_radio import AiRadioVoice
+            self.ai_voice = AiRadioVoice(
+                tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock,
+            )
         except Exception as e:
             log.exception("Синтез речи")
             self.ui_q.put(("hint_text", f"Синтез речи не загрузился: {e}"))
@@ -147,6 +161,7 @@ class App:
         self.ui_q.put(("info", "Голос готов"))
 
     def _ptt_down(self):
+        self.radio.set_ptt(True)
         self.ui_q.put(("ptt", True))
         log.info("Тангента нажата")
         if self.recorder is None:
@@ -159,6 +174,7 @@ class App:
             self.ui_q.put(("hint_text", f"Микрофон недоступен: {e}"))
 
     def _ptt_up(self):
+        self.radio.set_ptt(False)
         self.ui_q.put(("ptt", False))
         if self.recorder is None:
             return
@@ -243,12 +259,40 @@ class App:
                 log.info("HINT: %s", e.text)
                 self.ui_q.put(("hint", e))
 
+    def _on_radio_enqueue(self, tx: RadioTransmission) -> None:
+        """Прогреть синтез AI, не задерживая постановку в очередь эфира."""
+        voice = self.ai_voice
+        if voice is None or tx.role != ROLE_AI:
+            return
+        voice.on_enqueue(tx)
+
+    def _on_radio_air(self, tx: RadioTransmission) -> None:
+        """Слышимая передача AI — в журнал эфира. Цикл игрок–диспетчер сюда не заходит."""
+        if tx.role != ROLE_AI or not tx.heard:
+            return
+        log.info("AI [%s %.3f]: %s", tx.callsign, tx.mhz, tx.text)
+        self.ui_q.put(("ai", tx))
+        voice = self.ai_voice
+        if voice is not None:
+            voice.on_air(tx)
+
+    def _tick_radio(self, s) -> None:
+        """Обновить COM игрока и продвинуть очередь эфира. Ответы диспетчера игроку не задерживает."""
+        self.radio.set_player_from_sim(s)
+        if self.ptt is not None:
+            self.radio.set_ptt(bool(self.ptt.down))
+        self.radio.tick()
+        voice = self.ai_voice
+        if voice is not None:
+            voice.prefetch_pending(self.radio)
+
     def loop(self, stop: threading.Event):
         while not stop.is_set():
             with self.lock:
                 s = self.source.snapshot()
                 evs = self.ctl.update(s)
             self._dispatch(evs)
+            self._tick_radio(s)
             self._apply_tune()
             if self.pilot_bot is not None and not (self.speaker and self.speaker.busy):
                 for txt in self.pilot_bot.step(s):
@@ -259,6 +303,8 @@ class App:
                 from .traffic.kinematics import Wind
                 pattern.set_wind(Wind.from_sim(s))
                 pattern.set_player(s)
+                self.ctl.observe_traffic(pattern.pilots())
+            self._refresh_sequence_nav()
             self._note_csl()
             self._note_tcas()
             self._note_version()
@@ -304,6 +350,31 @@ class App:
             log.warning("%s", text)
         self.ui_q.put(("version_warning", text or ""))
 
+    def _refresh_sequence_nav(self) -> None:
+        """Полосы и РД из кэша X-Plane. Без кэша очередь живёт по фазам и именам ВПП."""
+        nav = getattr(self.ctl, "nav", None)
+        seq = getattr(self, "sequencer", None)
+        if nav is None or seq is None:
+            return
+        icao = ""
+        try:
+            icao = str(self.ctl.dep.icao or "")
+        except Exception:
+            icao = ""
+        if not icao:
+            return
+        try:
+            from .ai.sequence import strips_from_cache_rows
+            network = nav.taxi_network(icao) if hasattr(nav, "taxi_network") else None
+            rows = nav.runways(icao) if hasattr(nav, "runways") else ()
+            if network is not None:
+                seq.set_taxi_network(network)
+            strips = strips_from_cache_rows(rows)
+            if strips:
+                seq.set_strips(strips)
+        except Exception:
+            log.exception("Очередь ВПП: навданные")
+
     def _load_navdata(self) -> None:
         from .navdata.service import prepare_navdata
 
@@ -318,6 +389,7 @@ class App:
             return
         with self.lock:
             notes = result.apply(self.airspace, self.ctl)
+            self._refresh_sequence_nav()
         for note in notes:
             self.ui_q.put(("info", note))
 
@@ -450,6 +522,10 @@ class App:
 
     def stop(self):
         self.stop_ev.set()
+        voice = self.ai_voice
+        self.ai_voice = None
+        if voice is not None:
+            voice.close()
         self._stop_scripted()
         self._stop_pattern()
         self.source.stop()
@@ -595,6 +671,8 @@ def run_console(app: App):
                 print(f"\n>>> [{payload.unit.callsign} {payload.unit.freq:.3f}] {payload.display}")
             elif kind == "pilot":
                 print(f"<<< ПИЛОТ: {payload.text}   [{payload.intent}]")
+            elif kind == "ai":
+                print(f">>> [{payload.callsign} {payload.mhz:.3f}] {payload.text}")
             elif kind == "hint":
                 print(f"  * {payload.text}")
             elif kind == "nav_progress":
