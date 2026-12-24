@@ -14,9 +14,10 @@
 Шасси, закрылки, спойлеры, реверс и огни в ``pose_fields()`` не входят.
 Их даёт фаза и высота, кадр протокола собирает менеджер. Плавный ход
 створок делает плагин: мозг шлёт цель 0…1.
-``ground_hold`` и ``go_around`` — крючки диспетчера. Дистанцию, занятый
+``ground_hold``, ``give_way`` и ``go_around`` — крючки диспетчера. Дистанцию, занятый
 узел и уход по занятости полосы ставит ``separation`` через
-``set_separation`` и ``go_around``.
+``set_separation`` и ``go_around``. Уступка названному борту держит
+``give_way_hold`` и не снимает чужое эшелонирование.
 Списки точек набора, крейсера, снижения и захода приходят из траектории
 CIFP (#30), если схема нашлась. Ограничение скорости точки режет
 расписание, но не поднимает его выше 250 узлов ниже FL100.
@@ -518,6 +519,8 @@ class Pilot:
         self.commands: list[tuple[PilotPhase, KinematicCommand]] = []
         self.ground_hold = False
         self.separation_hold = False
+        self.give_way_hold = False
+        self.give_way_to = ""
         self.follow_gs_kt: float | None = None
         self.lineup_forced = False
         self.liftoff_m: float | None = None
@@ -570,6 +573,11 @@ class Pilot:
         """Диспетчер останавливает борт на рулении. Фаза и курсор не двигаются."""
         self.ground_hold = bool(held)
 
+    def set_give_way(self, other: str = "", *, held: bool = True) -> None:
+        """Уступить названному борту. Пока ``held``, фаза стоит, курсор не прыгает."""
+        self.give_way_hold = bool(held)
+        self.give_way_to = " ".join(str(other or "").split()) if held else ""
+
     def set_separation(self, *, hold: bool, follow_gs_kt: float | None = None) -> None:
         """Эшелонирование: полная остановка или потолок путевой на рулении."""
         self.separation_hold = bool(hold)
@@ -596,7 +604,7 @@ class Pilot:
         return self._chase.current()
 
     def held_on_ground(self) -> bool:
-        return self.ground_hold or self.separation_hold
+        return self.ground_hold or self.separation_hold or self.give_way_hold
 
     def go_around(self) -> bool:
         """Уход с захода или с ещё не приземлённой посадки.
