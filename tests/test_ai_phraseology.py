@@ -119,6 +119,8 @@ REQUEST_CASES = [
      ["освободил", "24"]),
     ("go_around", {"station": TOWER}, "going_around",
      ["ухожу на второй круг"]),
+    ("request_landing", {"station": TOWER, "runway": "24C"}, "request_landing",
+     ["к посадке готов", "24"]),
 ]
 
 
@@ -198,6 +200,8 @@ READBACK_CASES = [
      ["ВПП", "24", "левая", "посадку разрешили"]),
     (AtcInstruction("go_around"),
      ["ухожу на второй круг"]),
+    (AtcInstruction("continue_approach", runway="24C"),
+     ["продолжаю заход", "24"]),
     (AtcInstruction("climb", level=120),
      ["набираю", "эшелон", "120"]),
     (AtcInstruction("climb", altitude_ft=6000),

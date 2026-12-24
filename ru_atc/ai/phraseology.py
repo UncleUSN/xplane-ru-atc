@@ -31,6 +31,7 @@ REQUEST_KINDS: Tuple[str, ...] = (
     "check_in_approach",
     "runway_vacated",
     "go_around",
+    "request_landing",
 )
 
 READBACK_KINDS: Tuple[str, ...] = (
@@ -45,6 +46,7 @@ READBACK_KINDS: Tuple[str, ...] = (
     "takeoff",
     "landing",
     "go_around",
+    "continue_approach",
     "climb",
     "descend",
     "heading",
@@ -68,6 +70,10 @@ _KIND_ALIASES = {
     "request_lineup": "ready_preliminary",
     "runway_vacated": "runway_vacated",
     "going_around": "go_around",
+    "ready_landing": "request_landing",
+    "request_landing": "request_landing",
+    "continue": "continue_approach",
+    "continue_approach": "continue_approach",
     "holdshort": "hold_short",
     "hold-short": "hold_short",
     "cross": "cross_runway",
@@ -255,6 +261,9 @@ def instruction_keys(ins: AtcInstruction) -> Tuple[str, ...]:
         keys.extend(("впп", "посадк"))
     if kind == "go_around":
         keys.append("второй круг")
+    if kind == "continue_approach":
+        keys.append("продолжа")
+        keys.append("заход")
     if kind == "climb":
         keys.append("набира")
     if kind == "descend":
@@ -347,10 +356,16 @@ class AiPilotRadio:
         self.renderer = Renderer(
             self.identity.spoken, self.identity.number, levels_digit_by_digit,
         )
+        self.freq: Optional[float] = None
 
     @property
     def callsign(self) -> str:
         return self.identity.label
+
+    def tune(self, freq: float) -> float:
+        """Переключить рабочую частоту борта. Следующая передача идёт уже на ней."""
+        self.freq = float(freq)
+        return self.freq
 
     def request(self, kind: str, **kwargs) -> AiPhrase:
         key = _norm_kind(kind)
@@ -367,6 +382,7 @@ class AiPilotRadio:
             "check_in_approach": self.check_in_approach,
             "runway_vacated": self.report_runway_vacated,
             "go_around": self.report_go_around,
+            "request_landing": self.request_landing,
         }
         if key not in builders:
             raise ValueError(f"неизвестный запрос AI: {kind}")
@@ -464,6 +480,12 @@ class AiPilotRadio:
             parts.append("на связи")
         return self._request("check_in_approach", station, ", ".join(p for p in parts if p))
 
+    def request_landing(self, station: str = "", runway: str = "") -> AiPhrase:
+        body = "к посадке готов"
+        if runway:
+            body += f", ВПП {{rwy:{_clean_runway(runway)}}}"
+        return self._request("request_landing", station, body)
+
     def report_runway_vacated(self, station: str = "", runway: str = "") -> AiPhrase:
         body = "полосу освободил"
         if runway:
@@ -542,6 +564,12 @@ class AiPilotRadio:
         elif kind == "go_around":
             d.append("ухожу на второй круг")
             s.append("ухожу на второй круг")
+        elif kind == "continue_approach":
+            if ins.runway:
+                d.append(f"продолжаю заход, ВПП {{rwy:{ins.runway}}}")
+            else:
+                d.append("продолжаю заход")
+            s.append(d[-1])
         elif kind == "climb":
             self._vertical_clause(ins, d, s, climb=True)
         elif kind == "descend":
