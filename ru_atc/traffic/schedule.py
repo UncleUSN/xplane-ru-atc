@@ -11,7 +11,13 @@
 Генератор детерминирован при фиксированном ``seed``: ``random.Random(seed)``.
 Плотность ``0`` даёт ноль рейсов, ``100`` — базовый профиль, ``200`` —
 удвоенную интенсивность. Значение вне ``0..200`` загрузчик конфига
-и генератор ограничивают диапазоном.
+и генератор ограничивают диапазоном. Дробный процент округляется
+до целого; любое строго положительное значение меньше половины
+процента даёт ``1``, чтобы трафик не выключался молча.
+
+Иностранный перевозчик не ставится на внутрироссийский рейс:
+оба конца должны быть российскими ICAO. Российская компания
+летает и внутри страны, и за рубеж.
 """
 from __future__ import annotations
 
@@ -24,7 +30,7 @@ from pathlib import Path
 import yaml
 
 from ..config import resolve_path
-from .airlines import BASE_AIRPORTS, AirlineCatalog, load_airlines
+from .airlines import BASE_AIRPORTS, AirlineCatalog, is_russian_carrier, load_airlines
 
 DAY_SEC = 86400.0
 DEFAULT_DENSITY_PERCENT = 100
@@ -50,6 +56,8 @@ _ROUTE_FIELDS = frozenset({
 })
 # Номера рейсов, которые уже в воздухе или на земле этого окна, не повторяются.
 _ACTIVE_PAD_SEC = 30 * 60
+# Соседние государства с ICAO на U. Калининград UMKK — Россия, остальной UM — Беларусь.
+_NON_RUSSIAN_U_PREFIXES = ("UA", "UB", "UC", "UD", "UG", "UK", "UT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +152,12 @@ def fallback_schedule_path() -> Path:
 
 
 def clamp_density_percent(value) -> int:
-    """Плотность в ``0..200``. Кривое значение — снова ``100``."""
+    """Плотность в ``0..200``. Кривое значение — снова ``100``.
+
+    Округление половин вверх: ``0.5`` → ``1``, не банковское ``0``.
+    Строго положительное значение ниже ``0.5`` тоже становится ``1``:
+    выключает трафик только явный ``0``.
+    """
     if isinstance(value, bool) or value is None:
         return DEFAULT_DENSITY_PERCENT
     try:
@@ -157,7 +170,25 @@ def clamp_density_percent(value) -> int:
         return MIN_DENSITY_PERCENT
     if number > MAX_DENSITY_PERCENT:
         return MAX_DENSITY_PERCENT
-    return int(round(number))
+    rounded = int(math.floor(number + 0.5))
+    if number > 0.0 and rounded == 0:
+        return 1
+    return rounded
+
+
+def is_russian_icao(code: str) -> bool:
+    """Российский аэродромный ICAO: буква U, без чужих префиксов ``UA``…``UT``."""
+    icao = str(code or "").strip().upper()
+    if not _ICAO.fullmatch(icao) or not icao.startswith("U"):
+        return False
+    if icao.startswith("UM") and icao != "UMKK":
+        return False
+    return not any(icao.startswith(prefix) for prefix in _NON_RUSSIAN_U_PREFIXES)
+
+
+def is_russian_cabotage(origin: str, destination: str) -> bool:
+    """Оба конца во внутрироссийском сообщении."""
+    return is_russian_icao(origin) and is_russian_icao(destination)
 
 
 def normalize_density_percent(value) -> int:
@@ -323,6 +354,7 @@ def read_schedule(
         raise ValueError(f"{icao}: направление повторяется")
     if icao != FALLBACK_ICAO and icao in others:
         raise ValueError(f"{icao}: маршрут сам на себя")
+    _check_route_regions(icao, routes)
     airlines = _weight_map(icao, "airlines", raw.get("airlines"), _AIRLINE)
     types = _types_map(icao, raw.get("types"), airlines)
     _check_catalog(icao, catalog, airlines, types, fallback=(icao == FALLBACK_ICAO))
@@ -395,6 +427,8 @@ class ScheduleGenerator:
         self.csl_names = tuple(csl_names or ())
         self._rng = random.Random(seed)
         self._active: list[tuple[str, float]] = []
+        self._time_base = 0.0
+        self._last_hour: int | None = None
 
     def reset(self, seed: int | None = None) -> None:
         """Сбросить ГПСЧ и занятые позывные. Без seed остаётся прежний."""
@@ -402,6 +436,8 @@ class ScheduleGenerator:
             self.seed = seed
         self._rng = random.Random(self.seed)
         self._active = []
+        self._time_base = 0.0
+        self._last_hour = None
 
     def intensity(
         self,
@@ -429,11 +465,16 @@ class ScheduleGenerator:
         if self.density_percent <= 0 or hours == 0:
             return ()
         found: list[ScheduledFlight] = []
-        hour = _hour(start_hour)
+        start = _hour(start_hour)
+        hour = start
         for _ in range(int(hours)):
             found.extend(self._generate_hour(hour))
             hour = (hour + 1) % 24
-        found.sort(key=lambda item: (item.scheduled_sec, item.callsign))
+        found.sort(key=lambda item: (
+            (item.scheduled_hour - start) % 24,
+            item.scheduled_sec,
+            item.callsign,
+        ))
         return tuple(found)
 
     def generate_day(self) -> tuple[ScheduledFlight, ...]:
@@ -455,6 +496,9 @@ class ScheduleGenerator:
         return self.generate_window(hour, hours=hours)
 
     def _generate_hour(self, hour: int) -> list[ScheduledFlight]:
+        if self._last_hour is not None and hour <= self._last_hour:
+            self._time_base += DAY_SEC
+        self._last_hour = hour
         plan = intensity_at(self.profile, hour, self.density_percent)
         count = _event_count(plan.movements_per_hour, self._rng)
         if count <= 0:
@@ -482,11 +526,12 @@ class ScheduleGenerator:
             return None
         airline = self.catalog.by_icao(airline_code)
         spoken = airline.spoken if airline is not None else airline_code
-        number = self._unique_number(airline_code, when, route.duration_min)
+        stamp = self._time_base + when
+        number = self._unique_number(airline_code, stamp, route.duration_min)
         if not number:
             return None
         callsign = f"{airline_code}{number}"
-        self._active.append((callsign, when + route.duration_min * 60.0 + _ACTIVE_PAD_SEC))
+        self._active.append((callsign, stamp + route.duration_min * 60.0 + _ACTIVE_PAD_SEC))
         match = self.catalog.pick_livery(
             airline_code, icao_type, csl_names=self.csl_names or None,
         )
@@ -524,7 +569,10 @@ class ScheduleGenerator:
     def _pick_airline_type(self, route: Route) -> tuple[str, str]:
         pool = []
         weights = []
+        cabotage = is_russian_cabotage(self.icao, route.other)
         for code, weight in self.profile.airlines:
+            if cabotage and not is_russian_carrier(code):
+                continue
             types = self._types_for(code, route)
             if not types:
                 continue
@@ -761,6 +809,19 @@ def _route(icao: str, item) -> Route:
         haul=haul,
         region=region,
     )
+
+
+def _check_route_regions(icao: str, routes: tuple[Route, ...]) -> None:
+    """Сверить разметку domestic/international с российскими ICAO."""
+    home_ru = icao == FALLBACK_ICAO or is_russian_icao(icao)
+    if not home_ru:
+        return
+    for route in routes:
+        other_ru = is_russian_icao(route.other)
+        if route.region == "domestic" and not other_ru:
+            raise ValueError(f"{icao}: domestic {route.other} не российский ICAO")
+        if route.region == "international" and other_ru:
+            raise ValueError(f"{icao}: international {route.other} внутри РФ")
 
 
 def _bearing(icao: str, other: str, field: str, value) -> float:

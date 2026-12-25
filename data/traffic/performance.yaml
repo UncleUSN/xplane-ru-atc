@@ -19,7 +19,7 @@
 #   AT72, снижение 250 узлов, а не 260 из базы: потолок приборной 250.
 #   AT76 (ATR 72-600) в базе отдельно не разложен, конверт тот же, что у AT72.
 #   Vmo семейства, где база его не даёт: A320 — 350, B737 — 340, B767 — 360,
-#   B777 — 330, A330 — 330, E-Jet — 320.
+#   B777 — 330, A330 — 330, A340 — 330, A310 — 360, CRJ — 335, E-Jet — 320.
 #
 # Руление, буксировка и радиус разворота на земле в базу не входят.
 # 20 узлов по РД и 10 на перроне — около 37 и 18 км/ч; у широкого корпуса
@@ -27,7 +27,8 @@
 # Разгон в воздухе (1–1,5 уз/с) — постоянная модели, не колонка базы.
 #
 # Коды ICAO — Doc 8643, типы центральной России: семейство A320 (в том числе
-# neo), B737 NG/MAX, B767/B777 Аэрофлота и чартеров, SSJ100, E-Jet S7, ATR ЮТэйр.
+# neo), B737 NG/MAX, B767/B777 Аэрофлота и чартеров, SSJ100, E-Jet S7, ATR ЮТэйр,
+# а также A310/A340 Махан и CRJ2 региональных компаний из airlines.yaml.
 
 types:
   A319:
@@ -130,6 +131,27 @@ types:
     takeoff_distance_m: 2150
     landing_distance_m: 1850
 
+  A310:
+    name: Airbus A310
+    kind: wide
+    max_ias_kt: 360
+    v2_kt: 160
+    vref_kt: 139
+    initial_climb_ias_kt: 190
+    climb_ias_kt: 260
+    climb_mach: 0.79
+    climb_fpm: 3000
+    cruise_tas_kt: 480
+    cruise_mach: 0.80
+    ceiling_ft: 40000
+    descent_ias_kt: 290
+    descent_mach: 0.79
+    descent_fpm: 1000
+    max_descent_fpm: 2000
+    terminal_ias_kt: 240
+    takeoff_distance_m: 2290
+    landing_distance_m: 1490
+
   A333:
     name: Airbus A330-300
     kind: wide
@@ -150,6 +172,28 @@ types:
     terminal_ias_kt: 220
     takeoff_distance_m: 2300
     landing_distance_m: 1700
+
+  A340:
+    name: Airbus A340-300
+    kind: wide
+    max_ias_kt: 330
+    min_turn_radius_m: 50
+    v2_kt: 145
+    vref_kt: 150
+    initial_climb_ias_kt: 175
+    climb_ias_kt: 290
+    climb_mach: 0.80
+    climb_fpm: 1500
+    cruise_tas_kt: 490
+    cruise_mach: 0.82
+    ceiling_ft: 41000
+    descent_ias_kt: 290
+    descent_mach: 0.81
+    descent_fpm: 1500
+    max_descent_fpm: 2000
+    terminal_ias_kt: 250
+    takeoff_distance_m: 2765
+    landing_distance_m: 1830
 
   B738:
     name: Boeing 737-800
@@ -262,6 +306,28 @@ types:
     terminal_ias_kt: 240
     takeoff_distance_m: 3000
     landing_distance_m: 1800
+
+  CRJ2:
+    name: Bombardier CRJ-200
+    kind: regional
+    max_ias_kt: 335
+    min_turn_radius_m: 22
+    v2_kt: 135
+    vref_kt: 140
+    initial_climb_ias_kt: 165
+    climb_ias_kt: 250
+    climb_mach: 0.68
+    climb_fpm: 2500
+    cruise_tas_kt: 420
+    cruise_mach: 0.74
+    ceiling_ft: 41000
+    descent_ias_kt: 250
+    descent_mach: 0.70
+    descent_fpm: 1500
+    max_descent_fpm: 3000
+    terminal_ias_kt: 250
+    takeoff_distance_m: 1527
+    landing_distance_m: 1423
 
   SU95:
     name: Sukhoi Superjet 100

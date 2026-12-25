@@ -86,6 +86,12 @@ _TYPE_EQUIPMENT = {
     "CRJ2": "jets",
     "AT72": "turboprops",
     "AT76": "turboprops",
+    "A310": "heavy",
+    "A333": "heavy",
+    "A340": "heavy",
+    "B763": "heavy",
+    "B772": "heavy",
+    "B77W": "heavy",
 }
 
 _HOLD_DEPARTURE = frozenset({PilotPhase.PARKED, PilotPhase.PUSHBACK})

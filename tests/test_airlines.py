@@ -146,7 +146,10 @@ def test_types_are_known_to_performance_or_listed_extras():
         extras.update(kind for kind in item.types if kind not in load_performance().icaos())
         for kind in item.types:
             assert kind in known, f"{item.icao} {kind}"
+            perf = load_performance().get(kind)
+            assert perf.fallback is False, f"{item.icao} {kind}"
     assert extras <= set(KNOWN_TYPES_WITHOUT_PERFORMANCE)
+    assert extras == set()
 
 
 def test_lookup_by_iata_and_alias():

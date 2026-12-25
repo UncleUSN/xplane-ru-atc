@@ -10,12 +10,15 @@ from ru_atc.traffic.pattern import uuee_local_plan
 from ru_atc.traffic.pilot import Pilot, PilotPhase, Stand
 from ru_atc.traffic.performance import load_performance
 from ru_atc.traffic.separation import TrafficContact
+from ru_atc.traffic.airlines import load_airlines
+from ru_atc.traffic.schedule import list_schedule_files, load_schedule
 from ru_atc.traffic.stands import (
     BASE_AIRPORTS,
     DEFAULT_CONFLICT_RADIUS_M,
     DEFAULT_PLAYER_RADIUS_M,
     StandAllocator,
     aircraft_equipment,
+    aircraft_fit,
     aircraft_width_code,
     as_pilot_stand,
     load_stand_overrides,
@@ -68,9 +71,16 @@ def test_width_and_equipment_from_performance():
     assert aircraft_width_code("B77W") == "E"
     assert aircraft_width_code("B763") == "D"
     assert aircraft_width_code("AT72") == "C"
+    assert aircraft_width_code("A340") == "E"
+    assert aircraft_width_code("A310") == "D"
+    assert aircraft_width_code("CRJ2") == "B"
     assert aircraft_equipment("A320") == "jets"
     assert aircraft_equipment("B77W") == "heavy"
+    assert aircraft_equipment("A340") == "heavy"
+    assert aircraft_equipment("A310") == "heavy"
+    assert aircraft_equipment("A333") == "heavy"
     assert aircraft_equipment("AT76") == "turboprops"
+    assert aircraft_equipment("CRJ2") == "jets"
 
 
 def test_yaml_files_are_valid_and_cover_four_airports():
@@ -341,6 +351,58 @@ def test_as_pilot_stand_keeps_heading_and_name():
     assert isinstance(converted, Stand)
     assert converted.name == "12"
     assert converted.heading_deg == pytest.approx(90.0)
+
+
+_FIT = {
+    "CRJ2": ("B", "jets"),
+    "E170": ("C", "jets"), "E190": ("C", "jets"), "E195": ("C", "jets"), "SU95": ("C", "jets"),
+    "A319": ("C", "jets"), "A320": ("C", "jets"), "A20N": ("C", "jets"),
+    "A321": ("C", "jets"), "A21N": ("C", "jets"),
+    "B738": ("C", "jets"), "B38M": ("C", "jets"),
+    "AT72": ("C", "turboprops"), "AT76": ("C", "turboprops"),
+    "A310": ("D", "heavy"), "B763": ("D", "heavy"),
+    "A333": ("E", "heavy"), "A340": ("E", "heavy"),
+    "B772": ("E", "heavy"), "B77W": ("E", "heavy"),
+}
+
+
+def _catalog_and_schedule_types():
+    types = set()
+    for item in load_airlines().all():
+        types.update(item.types)
+    for path in list_schedule_files():
+        profile = load_schedule("ULLI" if path.stem.lower() == "default" else path.stem)
+        if path.stem.lower() == "default":
+            profile = load_schedule("URSS")
+        for pairs in profile.types.values():
+            types.update(kind for kind, _weight in pairs)
+    return types
+
+
+def test_catalog_and_schedule_types_have_stand_class():
+    types = _catalog_and_schedule_types()
+    assert types
+    missing = sorted(kind for kind in types if kind not in _FIT)
+    assert missing == [], missing
+    for kind in sorted(types):
+        assert aircraft_fit(kind) == _FIT[kind], kind
+        perf = load_performance().get(kind)
+        assert perf.fallback is False, kind
+
+
+def test_ulli_a340_gets_heavy_stand_on_empty_apron():
+    allocator = StandAllocator.from_airport(_apt("ULLI"))
+    stand = allocator.pick(airline="IRM", icao_type="A340")
+    assert stand is not None
+    assert stand.width in {"E", "F"}
+    assert "heavy" in stand.equipment
+    a310 = allocator.pick(airline="IRM", icao_type="A310")
+    assert a310 is not None
+    for icao in BASE_AIRPORTS:
+        other = StandAllocator.from_airport(_apt(icao))
+        for kind in sorted(_catalog_and_schedule_types()):
+            picked = other.pick(airline="AFL", icao_type=kind)
+            assert picked is not None, (icao, kind, aircraft_fit(kind))
 
 
 def test_four_gateway_airports_assign_hub_carrier():

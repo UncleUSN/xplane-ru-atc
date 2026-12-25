@@ -6,6 +6,7 @@ import yaml
 
 from ru_atc.config import load_config
 from ru_atc.traffic.airlines import BASE_AIRPORTS, load_airlines
+from ru_atc.navdata.parse_apt import parse_apt_file
 from ru_atc.traffic.schedule import (
     DEFAULT_DENSITY_PERCENT,
     FALLBACK_ICAO,
@@ -15,11 +16,15 @@ from ru_atc.traffic.schedule import (
     generate_flights,
     hour_of_day,
     intensity_at,
+    is_russian_cabotage,
+    is_russian_icao,
     list_schedule_files,
     load_schedule,
     local_seconds,
     validate_schedules_dir,
 )
+from ru_atc.traffic.stands import StandAllocator, aircraft_fit
+from ru_atc.traffic.airlines import is_russian_carrier
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEDULES = ROOT / "data" / "traffic" / "schedules"
@@ -223,3 +228,126 @@ def test_mutual_moscow_petersburg_flights_appear():
     uuee = ScheduleGenerator("UUEE", seed=21, density_percent=100).generate_day()
     dest = {flight.origin if flight.kind == "arrival" else flight.destination for flight in uuee}
     assert "ULLI" in dest
+
+
+def test_density_percent_keeps_positive_fraction():
+    assert clamp_density_percent(0.4) == 1
+    assert clamp_density_percent(0.5) == 1
+    assert clamp_density_percent(0.6) == 1
+    assert clamp_density_percent(1.5) == 2
+    assert clamp_density_percent(50) == 50
+    tiny = ScheduleGenerator("UUEE", seed=7, density_percent=0.4).generate_day()
+    assert tiny
+    half = ScheduleGenerator("UUEE", seed=7, density_percent=50).generate_day()
+    full = ScheduleGenerator("UUEE", seed=7, density_percent=100).generate_day()
+    assert 0 < len(half) < len(full)
+    ratio = len(half) / len(full)
+    assert 0.35 <= ratio <= 0.65
+    empty = ScheduleGenerator("UUEE", seed=1).generate_window(8, hours=0)
+    assert empty == ()
+
+
+def test_foreign_carriers_do_not_fly_russian_cabotage():
+    assert is_russian_icao("UUEE")
+    assert is_russian_icao("UMKK")
+    assert is_russian_icao("URSS")
+    assert not is_russian_icao("UMMS")
+    assert not is_russian_icao("UTTT")
+    assert not is_russian_icao("LTFM")
+    assert is_russian_cabotage("UUEE", "USSS")
+    assert not is_russian_cabotage("UUEE", "OMDB")
+    catalog = load_airlines()
+    russian = {code for code in catalog.icaos() if is_russian_carrier(code)}
+    foreign = {code for code in catalog.icaos() if not is_russian_carrier(code)}
+    assert "AFL" in russian and "SDM" in russian
+    assert {"THY", "UAE", "QTR", "FDB", "IRM"} <= foreign
+    saw_foreign_international = False
+    saw_russian_domestic = False
+    saw_russian_international = False
+    for icao in (*BASE_AIRPORTS, "URSS", "USSS"):
+        for seed in range(6):
+            flights = ScheduleGenerator(icao, seed=seed, density_percent=100).generate_day()
+            assert flights
+            for flight in flights:
+                other = flight.destination if flight.kind == "departure" else flight.origin
+                if flight.airline in foreign:
+                    assert not is_russian_cabotage(flight.origin, flight.destination), (
+                        flight.airline, flight.origin, flight.destination, flight.region,
+                    )
+                    assert flight.region == "international"
+                    saw_foreign_international = True
+                if flight.airline in russian and flight.region == "domestic":
+                    saw_russian_domestic = True
+                    assert is_russian_icao(other) or not is_russian_icao(icao)
+                if flight.airline in russian and flight.region == "international":
+                    saw_russian_international = True
+    assert saw_foreign_international
+    assert saw_russian_domestic
+    assert saw_russian_international
+
+
+def test_window_crosses_midnight_in_order_and_keeps_callsigns_unique():
+    gen = ScheduleGenerator("UUEE", seed=4, density_percent=150)
+    flights = gen.generate_window(22, hours=5)
+    assert flights
+    hours = [item.scheduled_hour for item in flights]
+    assert 22 in hours and 23 in hours and 0 in hours
+    deltas = [((item.scheduled_hour - 22) % 24, item.scheduled_sec) for item in flights]
+    assert deltas == sorted(deltas)
+    active: dict[str, float] = {}
+    for flight in flights:
+        stamp = ((flight.scheduled_hour - 22) % 24) * 3600.0 + (flight.scheduled_sec % 3600.0)
+        expired = [code for code, until in active.items() if until <= stamp]
+        for code in expired:
+            del active[code]
+        assert flight.callsign not in active
+        active[flight.callsign] = stamp + flight.duration_min * 60.0
+    again = ScheduleGenerator("UUEE", seed=4, density_percent=150).generate_window(22, hours=5)
+    assert [_flight_key(item) for item in again] == [_flight_key(item) for item in flights]
+
+
+def test_unknown_airport_fallback_has_no_self_flights():
+    profile = load_schedule("URSS")
+    assert profile.fallback is True
+    flights = ScheduleGenerator("URSS", seed=9, density_percent=100).generate_day()
+    assert flights
+    for flight in flights:
+        assert flight.origin != flight.destination
+        assert "URSS" in {flight.origin, flight.destination}
+        other = flight.destination if flight.kind == "departure" else flight.origin
+        assert other != "URSS"
+
+
+def test_schedule_types_match_stand_class_and_ulli_a340():
+    types = set()
+    catalog = load_airlines()
+    for item in catalog.all():
+        types.update(item.types)
+    for path in list_schedule_files(SCHEDULES):
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for mapping in (raw.get("types") or {}).values():
+            types.update(mapping)
+    assert "A340" in types and "A310" in types and "CRJ2" in types
+    for kind in sorted(types):
+        width, equipment = aircraft_fit(kind)
+        assert width in "ABCDEF"
+        if kind in WIDE:
+            assert equipment == "heavy", kind
+        if kind in {"AT72", "AT76"}:
+            assert equipment == "turboprops"
+    apt = list(parse_apt_file(ROOT / "tests" / "fixtures" / "gateway" / "ulli_taxi.dat"))[0]
+    stand = StandAllocator.from_airport(apt).pick(airline="IRM", icao_type="A340")
+    assert stand is not None
+    assert "heavy" in stand.equipment
+
+
+def test_generated_installer_configs_keep_density_default():
+    example = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+    assert example["traffic"]["density_percent"] == 100
+    files = sorted((ROOT / "installer" / "generated").glob("config-*.yaml"))
+    assert files
+    for path in files:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert data["traffic"]["density_percent"] == 100, path.name
+        text = path.read_text(encoding="utf-8")
+        assert "density_percent: 100" in text
