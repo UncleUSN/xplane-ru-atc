@@ -1,0 +1,33 @@
+# Переопределения стоянок Домодедово (UUDD).
+# Хаб Сибирских авиалиний — телетрапы 1–19. Префиксы G/C/M — другие перроны
+# той же сцены шлюза. Нет номера в apt.dat — правило пропускается.
+
+icao: UUDD
+player_radius_m: 25
+
+terminals:
+  main:
+    ranges:
+      - [1, 19]
+  remote:
+    ranges:
+      - [33, 96]
+  pier_g:
+    prefixes: [G]
+  pier_c:
+    prefixes: [C]
+  pier_m:
+    prefixes: [M]
+  ga:
+    prefixes: [S]
+    names: [Ramp]
+
+rules:
+  - airlines: [SBI]
+    terminals: [main, remote]
+  - airlines: [SVR, UTA, NWS, AFL, SDM]
+    terminals: [main, remote]
+  - airlines: [AZO, RLU, TYA]
+    terminals: [pier_c, main]
+  - airlines: ["*"]
+    terminals: [main, remote, pier_g, pier_c, pier_m]

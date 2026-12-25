@@ -7,6 +7,9 @@ headless-прогон. С ``PluginLink`` первый тик шлёт ``spawn``,
 
 Перед шагом ``Separation`` смотрит все борта и самолёт игрока: на земле
 держит дистанцию и узлы, на финале уводит на второй круг.
+Если передан ``StandAllocator``, менеджер закрепляет стоянки плана,
+снимает бронь вылета после буксировки и учитывает позицию игрока.
+``TrafficSpawner`` после шага снимает ушедшие борта и ставит новые.
 """
 from __future__ import annotations
 
@@ -50,6 +53,8 @@ class TrafficManager:
         taxi_network=None,
         runways=None,
         taxi_router=None,
+        stand_allocator=None,
+        spawner=None,
     ) -> None:
         self.link = link
         self.wind = wind if wind is not None else Wind.calm()
@@ -62,6 +67,8 @@ class TrafficManager:
         self.separation = Separation(
             config, taxi_network=taxi_network, runways=runways or (), taxi_router=taxi_router,
         )
+        self.stands = stand_allocator
+        self.spawner = spawner
         self._player: TrafficContact | None = None
         self._pilots: dict[str, Pilot] = {}
         self._spawned: set[str] = set()
@@ -79,6 +86,8 @@ class TrafficManager:
         """Снимок самолёта игрока. ``None`` снимает участника."""
         with self._lock:
             self._player = None if state is None else player_from_sim(state)
+            self._sync_player_stands()
+            self._sync_spawner_sim(state)
 
     def set_player_contact(self, contact: TrafficContact | None) -> None:
         """Готовый снимок игрока для headless-теста."""
@@ -86,6 +95,8 @@ class TrafficManager:
             if contact is not None and not _player_present(contact):
                 contact = None
             self._player = contact
+            self._sync_player_stands()
+            self._sync_spawner_contact(contact)
 
     def set_taxi_network(self, taxi_network) -> None:
         with self._lock:
@@ -99,6 +110,8 @@ class TrafficManager:
                 raise ValueError(f"борт {pilot.plan.ident} уже есть")
             pilot.kinematics.wind = self.wind
             self._pilots[pilot.plan.ident] = pilot
+            if self.stands is not None:
+                self.stands.bind_pilot(pilot)
 
     def pilots(self) -> list[Pilot]:
         with self._lock:
@@ -124,12 +137,18 @@ class TrafficManager:
                     pilot.kinematics.wind = wind
                     if part > 0.0:
                         pilot.step(part)
+                    if self.stands is not None:
+                        self.stands.sync_pilot(pilot)
                     self._publish(pilot)
                 left -= part
             if step == 0.0:
                 self.separation.apply(pilots, self._player, 0.0)
                 for pilot in pilots:
+                    if self.stands is not None:
+                        self.stands.sync_pilot(pilot)
                     self._publish(pilot)
+        if self.spawner is not None:
+            self.spawner.after_tick(step)
 
     def remove(self, ident: str) -> None:
         with self._lock:
@@ -166,7 +185,45 @@ class TrafficManager:
         else:
             link.update(fields)
 
+    def attach_spawner(self, spawner) -> None:
+        """Подсистема появления и ухода. ``None`` снимает её с тика."""
+        with self._lock:
+            self.spawner = spawner
+
+    def _sync_spawner_sim(self, state) -> None:
+        spawner = self.spawner
+        if spawner is None:
+            return
+        player = self._player
+        if player is None:
+            spawner.set_player(None, None, on_ground=False)
+        else:
+            spawner.set_player(player.lat, player.lon, on_ground=player.on_ground)
+        local_time = getattr(state, "local_time_sec", None) if state is not None else None
+        if local_time is not None:
+            spawner.set_local_time(local_time)
+
+    def _sync_spawner_contact(self, contact: TrafficContact | None) -> None:
+        spawner = self.spawner
+        if spawner is None:
+            return
+        if contact is None:
+            spawner.set_player(None, None, on_ground=False)
+            return
+        spawner.set_player(contact.lat, contact.lon, on_ground=contact.on_ground)
+
+    def _sync_player_stands(self) -> None:
+        if self.stands is None:
+            return
+        player = self._player
+        if player is None:
+            self.stands.set_player(None, None, on_ground=False)
+            return
+        self.stands.set_player(player.lat, player.lon, on_ground=player.on_ground)
+
     def _drop(self, ident: str) -> None:
+        if self.stands is not None:
+            self.stands.release(ident)
         self._pilots.pop(ident, None)
         if ident not in self._spawned:
             return

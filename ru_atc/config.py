@@ -197,7 +197,15 @@ def load_config(path: str | None = None) -> Dict[str, Any]:
     traffic = cfg.get("traffic")
     if isinstance(traffic, dict):
         from .traffic.separation import normalize_final_separation_km
+        from .traffic.schedule import normalize_density_percent
         traffic["final_separation_km"] = normalize_final_separation_km(
             traffic.get("final_separation_km"),
+        )
+        traffic["density_percent"] = normalize_density_percent(
+            traffic.get("density_percent"),
+        )
+        from .traffic.spawner import clamp_max_aircraft
+        traffic["max_aircraft"] = clamp_max_aircraft(
+            traffic.get("max_aircraft"),
         )
     return cfg

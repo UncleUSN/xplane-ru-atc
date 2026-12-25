@@ -1,0 +1,282 @@
+# Офлайн-профиль расписания Домодедово (UUDD).
+# Не живое расписание: правдоподобные веса для генератора (#43).
+# Часы — местное время, UTC+3.
+
+icao: UUDD
+name: Домодедово
+timezone: Europe/Moscow
+utc_offset_hours: 3
+base_movements_per_hour: 26
+
+hourly:
+  0: 0.26
+  1: 0.18
+  2: 0.14
+  3: 0.12
+  4: 0.16
+  5: 0.32
+  6: 0.70
+  7: 1.04
+  8: 1.24
+  9: 1.18
+  10: 1.02
+  11: 0.94
+  12: 0.90
+  13: 0.94
+  14: 0.98
+  15: 1.06
+  16: 1.14
+  17: 1.22
+  18: 1.26
+  19: 1.16
+  20: 0.96
+  21: 0.74
+  22: 0.48
+  23: 0.34
+
+flow:
+  departure_share: 0.50
+  hourly:
+    0: 0.45
+    1: 0.42
+    2: 0.40
+    3: 0.42
+    4: 0.48
+    5: 0.58
+    6: 0.64
+    7: 0.66
+    8: 0.62
+    9: 0.55
+    10: 0.50
+    11: 0.48
+    12: 0.48
+    13: 0.50
+    14: 0.50
+    15: 0.48
+    16: 0.44
+    17: 0.40
+    18: 0.38
+    19: 0.40
+    20: 0.44
+    21: 0.48
+    22: 0.50
+    23: 0.47
+
+routes:
+  - other: UUEE
+    weight: 6
+    duration_min: 35
+    inbound_bearing_deg: 335
+    outbound_bearing_deg: 340
+    haul: short
+    region: domestic
+  - other: ULLI
+    weight: 16
+    duration_min: 85
+    inbound_bearing_deg: 322
+    outbound_bearing_deg: 326
+    haul: short
+    region: domestic
+  - other: UUWW
+    weight: 5
+    duration_min: 30
+    inbound_bearing_deg: 275
+    outbound_bearing_deg: 270
+    haul: short
+    region: domestic
+  - other: URSS
+    weight: 14
+    duration_min: 145
+    inbound_bearing_deg: 172
+    outbound_bearing_deg: 176
+    haul: medium
+    region: domestic
+  - other: URKK
+    weight: 9
+    duration_min: 130
+    inbound_bearing_deg: 178
+    outbound_bearing_deg: 182
+    haul: medium
+    region: domestic
+  - other: USSS
+    weight: 12
+    duration_min: 140
+    inbound_bearing_deg: 76
+    outbound_bearing_deg: 80
+    haul: medium
+    region: domestic
+  - other: UNNT
+    weight: 10
+    duration_min: 230
+    inbound_bearing_deg: 70
+    outbound_bearing_deg: 74
+    haul: medium
+    region: domestic
+  - other: UWKD
+    weight: 8
+    duration_min: 90
+    inbound_bearing_deg: 92
+    outbound_bearing_deg: 96
+    haul: short
+    region: domestic
+  - other: UWWW
+    weight: 6
+    duration_min: 100
+    inbound_bearing_deg: 102
+    outbound_bearing_deg: 106
+    haul: short
+    region: domestic
+  - other: UWUU
+    weight: 6
+    duration_min: 115
+    inbound_bearing_deg: 86
+    outbound_bearing_deg: 90
+    haul: medium
+    region: domestic
+  - other: UMKK
+    weight: 6
+    duration_min: 115
+    inbound_bearing_deg: 288
+    outbound_bearing_deg: 292
+    haul: short
+    region: domestic
+  - other: USTR
+    weight: 6
+    duration_min: 150
+    inbound_bearing_deg: 68
+    outbound_bearing_deg: 72
+    haul: medium
+    region: domestic
+  - other: USRR
+    weight: 5
+    duration_min: 165
+    inbound_bearing_deg: 60
+    outbound_bearing_deg: 64
+    haul: medium
+    region: domestic
+  - other: UIII
+    weight: 5
+    duration_min: 320
+    inbound_bearing_deg: 66
+    outbound_bearing_deg: 70
+    haul: long
+    region: domestic
+  - other: UHHH
+    weight: 3
+    duration_min: 440
+    inbound_bearing_deg: 54
+    outbound_bearing_deg: 58
+    haul: long
+    region: domestic
+  - other: LTFM
+    weight: 8
+    duration_min: 175
+    inbound_bearing_deg: 200
+    outbound_bearing_deg: 204
+    haul: medium
+    region: international
+  - other: OMDB
+    weight: 8
+    duration_min: 320
+    inbound_bearing_deg: 160
+    outbound_bearing_deg: 164
+    haul: long
+    region: international
+  - other: UTTT
+    weight: 7
+    duration_min: 230
+    inbound_bearing_deg: 130
+    outbound_bearing_deg: 134
+    haul: medium
+    region: international
+  - other: UTDD
+    weight: 5
+    duration_min: 240
+    inbound_bearing_deg: 124
+    outbound_bearing_deg: 128
+    haul: medium
+    region: international
+  - other: UBBB
+    weight: 5
+    duration_min: 175
+    inbound_bearing_deg: 150
+    outbound_bearing_deg: 154
+    haul: medium
+    region: international
+  - other: UMMS
+    weight: 4
+    duration_min: 80
+    inbound_bearing_deg: 270
+    outbound_bearing_deg: 274
+    haul: short
+    region: international
+  - other: HECA
+    weight: 4
+    duration_min: 280
+    inbound_bearing_deg: 190
+    outbound_bearing_deg: 194
+    haul: long
+    region: international
+  - other: ZBAA
+    weight: 3
+    duration_min: 430
+    inbound_bearing_deg: 84
+    outbound_bearing_deg: 88
+    haul: long
+    region: international
+
+airlines:
+  SBI: 100
+  RWZ: 70
+  SVR: 40
+  AZV: 40
+  LLM: 36
+  TYA: 30
+  UAE: 18
+  RLU: 16
+  UZB: 16
+  UTA: 14
+  ABG: 14
+  IAE: 16
+  THY: 12
+  SMR: 12
+  SDM: 10
+  NWS: 10
+  FDB: 10
+  SYL: 10
+  DRU: 10
+  BRU: 10
+  IZA: 10
+  AFL: 8
+  PBD: 8
+  AHY: 8
+  MSR: 8
+  SSF: 8
+
+types:
+  SBI: {A319: 12, A320: 28, A321: 22, A20N: 10, A21N: 8, E170: 10, B738: 10}
+  RWZ: {B738: 40, A321: 25, SU95: 20, B77W: 15}
+  SVR: {A319: 18, A320: 40, A321: 28, A20N: 14}
+  AZV: {B738: 40, B763: 30, B772: 30}
+  LLM: {A320: 40, A321: 40, CRJ2: 20}
+  TYA: {B738: 70, AT76: 30}
+  UAE: {B77W: 70, B772: 30}
+  RLU: {CRJ2: 45, E190: 55}
+  UZB: {A320: 40, B738: 35, B763: 25}
+  UTA: {B738: 60, AT72: 20, AT76: 20}
+  ABG: {B738: 60, B763: 40}
+  IAE: {CRJ2: 100}
+  THY: {A320: 22, A321: 28, A333: 18, B738: 20, B77W: 12}
+  SMR: {B738: 100}
+  SDM: {A319: 18, A320: 28, B738: 24, B77W: 10, SU95: 20}
+  NWS: {A321: 28, A333: 16, B738: 30, B772: 12, B77W: 14}
+  FDB: {B738: 70, B38M: 30}
+  SYL: {B738: 60, SU95: 40}
+  DRU: {B738: 55, SU95: 45}
+  BRU: {B738: 50, E195: 30, CRJ2: 20}
+  IZA: {CRJ2: 100}
+  AFL: {A320: 28, A321: 22, A20N: 12, A21N: 10, A333: 8, B738: 12, B77W: 8}
+  PBD: {B738: 100}
+  AHY: {A319: 25, A320: 45, B738: 30}
+  MSR: {B738: 40, A320: 35, B77W: 25}
+  SSF: {CRJ2: 100}
