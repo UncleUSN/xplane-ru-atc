@@ -678,8 +678,24 @@ CREATE INDEX IF NOT EXISTS ix_ramp ON ramp_starts(airport);
 """
 
 
+def _sqlite_in_chunk(db: sqlite3.Connection, cap: int = 500) -> int:
+    """Размер пачки для ``IN (...)``. Старый SQLite держит лимит 999 переменных."""
+    limit = cap
+    getter = getattr(db, "getlimit", None)
+    if callable(getter):
+        try:
+            limit = min(cap, int(getter(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        except (sqlite3.Error, TypeError, ValueError):
+            limit = cap
+    return max(1, limit)
+
+
 def _ensure_apt_indexes(db: sqlite3.Connection) -> None:
-    db.executescript(_APT_INDEX_SQL)
+    # execute, не executescript: последний сначала делает COMMIT и рвёт транзакцию сборки.
+    for statement in _APT_INDEX_SQL.split(";"):
+        sql = statement.strip()
+        if sql:
+            db.execute(sql)
 
 
 def _store_airport(db: sqlite3.Connection, apt, replace: bool = True) -> None:
@@ -761,26 +777,33 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
         if item.role in ("earth_nav", "user_nav"):
             rows = []
             for nav in parse_nav_file(item.path):
+                row = (nav.ident, nav.name, nav.code, nav.lat, nav.lon, nav.elev_ft,
+                       nav.freq_mhz, nav.freq_khz, nav.range_nm, nav.bearing_true,
+                       nav.airport, nav.region, nav.runway, layer)
                 if layer == "user":
                     # earth_nav уже вставлен без индекса по ключу: без него каждый
                     # DELETE user_nav сканирует всю таблицу маяков.
+                    # INSERT сразу после DELETE: повтор ключа в том же user_nav.dat
+                    # иначе не стёрся бы — пачка пишется только в конце файла.
                     if not user_nav_indexed:
                         db.execute(
                             "CREATE INDEX IF NOT EXISTS ix_nav_user ON navaids(ident, region, code)")
                         user_nav_indexed = True
                     db.execute("DELETE FROM navaids WHERE ident=? AND region=? AND code=?",
                                (nav.ident, nav.region, nav.code))
-                rows.append((nav.ident, nav.name, nav.code, nav.lat, nav.lon, nav.elev_ft,
-                             nav.freq_mhz, nav.freq_khz, nav.range_nm, nav.bearing_true,
-                             nav.airport, nav.region, nav.runway, layer))
+                    db.execute(nav_sql, row)
+                else:
+                    rows.append(row)
                 remember(nav.ident, nav.region, nav.lat, nav.lon)
                 done += 1
                 if done % 50000 == 0:
                     progress(f"{item.path.name}: {done}", 0.05 + min(0.2, done / 500000))
-            _executemany(db, nav_sql, rows)
+            if layer != "user":
+                _executemany(db, nav_sql, rows)
         else:
             rows = []
             for fix in parse_fix_file(item.path):
+                row = (fix.ident, fix.name, fix.lat, fix.lon, fix.airport, fix.region, layer)
                 if layer == "user":
                     if not user_fix_indexed:
                         db.execute(
@@ -789,12 +812,15 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
                     db.execute(
                         "DELETE FROM fixes WHERE ident=? AND region=? AND airport=?",
                         (fix.ident, fix.region, fix.airport))
-                rows.append((fix.ident, fix.name, fix.lat, fix.lon, fix.airport, fix.region, layer))
+                    db.execute(fix_sql, row)
+                else:
+                    rows.append(row)
                 remember(fix.ident, fix.region, fix.lat, fix.lon)
                 done += 1
                 if done % 50000 == 0:
                     progress(f"{item.path.name}: {done}", 0.25 + min(0.2, done / 800000))
-            _executemany(db, fix_sql, rows)
+            if layer != "user":
+                _executemany(db, fix_sql, rows)
         log.info("прочитан %s (%s)", item.path, item.role)
     progress("Читаю трассы", 0.5)
     awy_sql = """INSERT INTO airways (name, level, direction, fix1, region1, lat1, lon1,
@@ -835,8 +861,13 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
         airports = sorted({leg.airport for leg in legs})
         if airports:
             db.execute("CREATE INDEX IF NOT EXISTS ix_proc ON procedures(airport)")
-            marks = ",".join("?" for _ in airports)
-            db.execute(f"DELETE FROM procedures WHERE airport IN ({marks})", airports)
+            # FAACIFP18 обычно покрывает больше 999 аэродромов, а SQLITE_MAX_VARIABLE_NUMBER
+            # на старых сборках SQLite равен 999: один IN (...) тогда падает.
+            chunk = _sqlite_in_chunk(db)
+            for start in range(0, len(airports), chunk):
+                part = airports[start:start + chunk]
+                marks = ",".join("?" for _ in part)
+                db.execute(f"DELETE FROM procedures WHERE airport IN ({marks})", part)
             _executemany(db, proc_sql, (
                 (leg.airport, leg.kind, leg.ident, leg.route_type, leg.transition, leg.runway,
                  leg.seq, leg.fix, leg.path_term, "faa") for leg in legs))
@@ -873,7 +904,8 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
             apt_done += 1
             in_file += 1
             if apt_done % 1000 == 0:
-                progress(f"apt.dat: {apt_done}", apt_progress_fraction(index, in_file, False))
+                progress(f"Читаю аэродромы apt.dat: {apt_done}",
+                         apt_progress_fraction(index, in_file, False))
         progress(f"apt.dat {index}/{apt_total}", apt_progress_fraction(index, in_file, True))
         # Следующий файл — обычно Custom Scenery поверх Global Airports.
         if index < len(sources.apt_files):
