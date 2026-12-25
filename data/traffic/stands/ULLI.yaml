@@ -1,0 +1,29 @@
+# Переопределения стоянок Пулково (ULLI).
+# Терминал 1 — гейты 101–156 и ближний перрон. 300-е — вторая линия,
+# 400–600 — дальние и деловые. Хаб — «Россия»; Аэрофлот тоже к терминалу 1.
+
+icao: ULLI
+player_radius_m: 50
+
+terminals:
+  T1:
+    ranges:
+      - [101, 156]
+      - [252, 263]
+  T1_west:
+    ranges:
+      - [301, 319]
+  remote:
+    ranges:
+      - [379, 424]
+      - [500, 509]
+      - [600, 612]
+      - [702, 710]
+
+rules:
+  - airlines: [SDM, AFL, AUL, NWS, SVR, UTA, SBI, PBD]
+    terminals: [T1, T1_west]
+  - airlines: [RWZ]
+    terminals: [T1, remote]
+  - airlines: [THY, UAE, FDB, QTR, ETD, UZB, AHY, BRU]
+    terminals: [T1, T1_west]

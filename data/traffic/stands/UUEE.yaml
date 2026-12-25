@@ -1,0 +1,40 @@
+# Переопределения стоянок Шереметьево (UUEE).
+# Номера — как в apt.dat шлюза X-Plane (пакет 89298, 217 стоянок).
+# Если в конкретном apt.dat номера нет, группа просто пустеет, разбор не падает.
+#
+# Северный комплекс: терминал B (внутренние, в том числе группа «Аэрофлот»)
+# и терминал C (международные). Южный: терминал D (Победа, Смартавиа)
+# и терминал F. Аэрофлот в жизни садится к B и C — правило ниже это закрепляет,
+# даже если в apt.dat у стоянки нет кода AFL в ряде 1301.
+
+icao: UUEE
+player_radius_m: 50
+
+terminals:
+  B:
+    ranges:
+      - [113, 130]
+      - [162, 189]
+  C:
+    ranges:
+      - [132, 150]
+  D:
+    ranges:
+      - [1, 48]
+  F:
+    ranges:
+      - [50, 72]
+
+rules:
+  - airlines: [AFL]
+    terminals: [B, C]
+  - airlines: [SDM]
+    terminals: [B]
+  - airlines: [NWS]
+    terminals: [B, C]
+  - airlines: [LLM, SSF]
+    terminals: [B]
+  - airlines: [PBD, AUL]
+    terminals: [D]
+  - airlines: [THY, UAE, FDB, QTR, ASL, BRU, UZB, AHY, CCA, CSN, CES, ETD, PGT]
+    terminals: [C]
