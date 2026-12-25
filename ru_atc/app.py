@@ -61,6 +61,8 @@ class App:
         self.plugin_link = None
         self.scripted = None
         self.pattern = None
+        self.live = None
+        self._live_failed = False
         self._csl_warned = False
         self._tcas_notice: str | None = None
         self._version_notice: str | None = None
@@ -304,6 +306,8 @@ class App:
                 pattern.set_wind(Wind.from_sim(s))
                 pattern.set_player(s)
                 self.ctl.observe_traffic(pattern.pilots())
+            else:
+                self._tick_live_traffic(s)
             self._refresh_sequence_nav()
             self._note_csl()
             self._note_tcas()
@@ -427,6 +431,7 @@ class App:
             self._start_pattern()
         elif self.traffic_poc:
             self._start_scripted()
+        # Живая сессия стартует в цикле после первого снимка с координатами.
         self.stop_ev = threading.Event()
         threading.Thread(target=self.loop, args=(self.stop_ev,), daemon=True).start()
         threading.Thread(target=self.init_voice, daemon=True).start()
@@ -435,6 +440,7 @@ class App:
     def start_traffic_poc(self) -> None:
         """Включить сокет плагина и заново проиграть сценарий UUEE."""
         self._stop_pattern()
+        self._stop_live_traffic()
         self.traffic_pattern = False
         self.traffic_poc = True
         traffic = self.cfg.get("traffic")
@@ -478,6 +484,7 @@ class App:
     def start_traffic_pattern(self) -> None:
         """Включить сокет и вести рейс UUEE→UUEE по фазам, без скрипта точек."""
         self._stop_scripted()
+        self._stop_live_traffic()
         self.traffic_poc = False
         self.traffic_pattern = True
         traffic = self.cfg.get("traffic")
@@ -520,6 +527,93 @@ class App:
         if manager is not None:
             manager.close()
 
+    def _tick_live_traffic(self, state) -> None:
+        """Живая сессия аэропорта: позиция игрока, время сима и очередь ВПП."""
+        if self.live is None:
+            self._maybe_start_live_traffic(state)
+        manager = self.live
+        if manager is None:
+            return
+        from .traffic.kinematics import Wind
+        manager.set_wind(Wind.from_sim(state))
+        manager.set_player(state)
+        self.ctl.observe_traffic(manager.pilots())
+
+    def _live_state_ready(self, state) -> bool:
+        """Первый снимок годится, когда есть связь и координаты игрока."""
+        if state is None or not getattr(state, "connected", False):
+            return False
+        lat = getattr(state, "lat", None)
+        lon = getattr(state, "lon", None)
+        if lat is None or lon is None:
+            return False
+        try:
+            float(lat)
+            float(lon)
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    def _maybe_start_live_traffic(self, state=None) -> None:
+        """Свой трафик аэропорта вылета, когда сокет открыт и есть apt.dat."""
+        if self.live is not None or self._live_failed:
+            return
+        if self.traffic_poc or self.traffic_pattern:
+            return
+        traffic = self.cfg.get("traffic") or {}
+        if not traffic.get("enabled") or self.plugin_link is None:
+            return
+        if not self._live_state_ready(state):
+            return
+        icao = str((self.cfg.get("flight_plan") or {}).get("departure") or "").strip().upper()
+        if not icao:
+            return
+        manager = None
+        try:
+            from .traffic.manager import TrafficManager
+            from .traffic.spawner import TrafficSpawner, airport_from_nav, load_cifp_for
+            nav = getattr(self.ctl, "nav", None)
+            airport = airport_from_nav(nav, icao)
+            if airport is None or not airport.stands:
+                return
+            manager = TrafficManager(
+                self.plugin_link, traffic=traffic,
+                taxi_network=nav.taxi_network(icao) if nav is not None else None,
+            )
+            seed = traffic.get("seed")
+            try:
+                seed = None if seed is None else int(seed)
+            except (TypeError, ValueError):
+                seed = None
+            spawner = TrafficSpawner.for_airport(
+                manager, airport, traffic=traffic, seed=seed, cfg=self.cfg,
+                cifp=load_cifp_for(icao, self.cfg), auto_clear=True,
+            )
+            manager.attach_spawner(spawner)
+            player_lat = float(state.lat)
+            player_lon = float(state.lon)
+            on_ground = bool(getattr(state, "on_ground", True))
+            local_time = getattr(state, "local_time_sec", None)
+            spawner.start_session(
+                player_lat=player_lat, player_lon=player_lon,
+                player_on_ground=on_ground, local_time_sec=local_time,
+            )
+            manager.start()
+            self.live = manager
+            log.info("Трафик %s: сессия, бортов %s", icao, len(manager.pilots()))
+        except Exception:
+            log.exception("Трафик: живая сессия не запущена")
+            self._live_failed = True
+            self.live = None
+            if manager is not None:
+                manager.close()
+
+    def _stop_live_traffic(self) -> None:
+        manager = self.live
+        self.live = None
+        if manager is not None:
+            manager.close()
+
     def stop(self):
         self.stop_ev.set()
         voice = self.ai_voice
@@ -528,6 +622,7 @@ class App:
             voice.close()
         self._stop_scripted()
         self._stop_pattern()
+        self._stop_live_traffic()
         self.source.stop()
         if self.fp_provider:
             self.fp_provider.stop()

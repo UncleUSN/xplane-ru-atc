@@ -204,4 +204,8 @@ def load_config(path: str | None = None) -> Dict[str, Any]:
         traffic["density_percent"] = normalize_density_percent(
             traffic.get("density_percent"),
         )
+        from .traffic.spawner import clamp_max_aircraft
+        traffic["max_aircraft"] = clamp_max_aircraft(
+            traffic.get("max_aircraft"),
+        )
     return cfg
