@@ -7,6 +7,8 @@ headless-прогон. С ``PluginLink`` первый тик шлёт ``spawn``,
 
 Перед шагом ``Separation`` смотрит все борта и самолёт игрока: на земле
 держит дистанцию и узлы, на финале уводит на второй круг.
+Если передан ``StandAllocator``, менеджер закрепляет стоянки плана,
+снимает бронь вылета после буксировки и учитывает позицию игрока.
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ class TrafficManager:
         taxi_network=None,
         runways=None,
         taxi_router=None,
+        stand_allocator=None,
     ) -> None:
         self.link = link
         self.wind = wind if wind is not None else Wind.calm()
@@ -62,6 +65,7 @@ class TrafficManager:
         self.separation = Separation(
             config, taxi_network=taxi_network, runways=runways or (), taxi_router=taxi_router,
         )
+        self.stands = stand_allocator
         self._player: TrafficContact | None = None
         self._pilots: dict[str, Pilot] = {}
         self._spawned: set[str] = set()
@@ -79,6 +83,7 @@ class TrafficManager:
         """Снимок самолёта игрока. ``None`` снимает участника."""
         with self._lock:
             self._player = None if state is None else player_from_sim(state)
+            self._sync_player_stands()
 
     def set_player_contact(self, contact: TrafficContact | None) -> None:
         """Готовый снимок игрока для headless-теста."""
@@ -86,6 +91,7 @@ class TrafficManager:
             if contact is not None and not _player_present(contact):
                 contact = None
             self._player = contact
+            self._sync_player_stands()
 
     def set_taxi_network(self, taxi_network) -> None:
         with self._lock:
@@ -99,6 +105,8 @@ class TrafficManager:
                 raise ValueError(f"борт {pilot.plan.ident} уже есть")
             pilot.kinematics.wind = self.wind
             self._pilots[pilot.plan.ident] = pilot
+            if self.stands is not None:
+                self.stands.bind_pilot(pilot)
 
     def pilots(self) -> list[Pilot]:
         with self._lock:
@@ -124,11 +132,15 @@ class TrafficManager:
                     pilot.kinematics.wind = wind
                     if part > 0.0:
                         pilot.step(part)
+                    if self.stands is not None:
+                        self.stands.sync_pilot(pilot)
                     self._publish(pilot)
                 left -= part
             if step == 0.0:
                 self.separation.apply(pilots, self._player, 0.0)
                 for pilot in pilots:
+                    if self.stands is not None:
+                        self.stands.sync_pilot(pilot)
                     self._publish(pilot)
 
     def remove(self, ident: str) -> None:
@@ -166,7 +178,18 @@ class TrafficManager:
         else:
             link.update(fields)
 
+    def _sync_player_stands(self) -> None:
+        if self.stands is None:
+            return
+        player = self._player
+        if player is None:
+            self.stands.set_player(None, None, on_ground=False)
+            return
+        self.stands.set_player(player.lat, player.lon, on_ground=player.on_ground)
+
     def _drop(self, ident: str) -> None:
+        if self.stands is not None:
+            self.stands.release(ident)
         self._pilots.pop(ident, None)
         if ident not in self._spawned:
             return
