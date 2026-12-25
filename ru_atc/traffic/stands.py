@@ -317,9 +317,11 @@ class StandAllocator:
         return stand
 
     def assign_departure(self, ident: str, *, airline: str = "", icao_type: str = "",
-                         occupy: bool = True) -> AptStand | None:
+                         occupy: bool = True, accept=None) -> AptStand | None:
         """Стартовая стоянка вылета. ``None`` — свободной подходящей нет."""
-        stand = self.pick(airline=airline, icao_type=icao_type, ignore=ident)
+        stand = self.pick(
+            airline=airline, icao_type=icao_type, ignore=ident, accept=accept,
+        )
         if stand is None:
             return None
         if occupy:
@@ -327,17 +329,20 @@ class StandAllocator:
         return stand
 
     def pick(self, *, airline: str = "", icao_type: str = "",
-             ignore: str = "") -> AptStand | None:
+             ignore: str = "", accept=None) -> AptStand | None:
         """Свободная стоянка без брони. Порядок: YAML, 1301, общие, запас.
 
         Если кода компании нет ни на одной стоянке аэродрома, чужие коды 1301
         не понижают гейт: он идёт в общий пул вместе со стоянками без кодов.
+        ``accept`` — дополнительный фильтр (например, дальняя от игрока).
         """
         airline_code = _airline_code(airline)
         width, equipment = aircraft_fit(icao_type)
         pools = self._candidate_pools(airline_code, icao_type)
         for pool in pools:
-            chosen = self._best(pool, width, equipment, ignore=ignore)
+            chosen = self._best(
+                pool, width, equipment, ignore=ignore, accept=accept,
+            )
             if chosen is not None:
                 return chosen
         return None
@@ -464,7 +469,7 @@ class StandAllocator:
         return specific or wildcard
 
     def _best(self, indexes: list[int], width: str, equipment: str,
-              *, ignore: str) -> AptStand | None:
+              *, ignore: str, accept=None) -> AptStand | None:
         ranked: list[tuple] = []
         for index in indexes:
             stand = self.stands[index]
@@ -473,6 +478,8 @@ class StandAllocator:
             if not width_fits(stand.width, width):
                 continue
             if equipment and not equipment_fits(stand.equipment, equipment):
+                continue
+            if accept is not None and not accept(stand):
                 continue
             ranked.append((_rank(stand, width), index))
         if not ranked:

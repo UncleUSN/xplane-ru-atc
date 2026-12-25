@@ -431,8 +431,7 @@ class App:
             self._start_pattern()
         elif self.traffic_poc:
             self._start_scripted()
-        else:
-            self._maybe_start_live_traffic()
+        # Живая сессия стартует в цикле после первого снимка с координатами.
         self.stop_ev = threading.Event()
         threading.Thread(target=self.loop, args=(self.stop_ev,), daemon=True).start()
         threading.Thread(target=self.init_voice, daemon=True).start()
@@ -540,6 +539,21 @@ class App:
         manager.set_player(state)
         self.ctl.observe_traffic(manager.pilots())
 
+    def _live_state_ready(self, state) -> bool:
+        """Первый снимок годится, когда есть связь и координаты игрока."""
+        if state is None or not getattr(state, "connected", False):
+            return False
+        lat = getattr(state, "lat", None)
+        lon = getattr(state, "lon", None)
+        if lat is None or lon is None:
+            return False
+        try:
+            float(lat)
+            float(lon)
+        except (TypeError, ValueError):
+            return False
+        return True
+
     def _maybe_start_live_traffic(self, state=None) -> None:
         """Свой трафик аэропорта вылета, когда сокет открыт и есть apt.dat."""
         if self.live is not None or self._live_failed:
@@ -548,6 +562,8 @@ class App:
             return
         traffic = self.cfg.get("traffic") or {}
         if not traffic.get("enabled") or self.plugin_link is None:
+            return
+        if not self._live_state_ready(state):
             return
         icao = str((self.cfg.get("flight_plan") or {}).get("departure") or "").strip().upper()
         if not icao:
@@ -574,14 +590,10 @@ class App:
                 cifp=load_cifp_for(icao, self.cfg), auto_clear=True,
             )
             manager.attach_spawner(spawner)
-            player_lat = player_lon = None
-            local_time = None
-            on_ground = True
-            if state is not None and getattr(state, "connected", False):
-                player_lat = getattr(state, "lat", None)
-                player_lon = getattr(state, "lon", None)
-                on_ground = bool(getattr(state, "on_ground", True))
-                local_time = getattr(state, "local_time_sec", None)
+            player_lat = float(state.lat)
+            player_lon = float(state.lon)
+            on_ground = bool(getattr(state, "on_ground", True))
+            local_time = getattr(state, "local_time_sec", None)
             spawner.start_session(
                 player_lat=player_lat, player_lon=player_lon,
                 player_on_ground=on_ground, local_time_sec=local_time,

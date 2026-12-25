@@ -1,21 +1,27 @@
 """Появление и уход бортов: предзаселение, STAR, лимит и seed."""
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
 
 from ru_atc.airspace import destination, haversine_km
 from ru_atc.config import load_config
-from ru_atc.navdata.parse_apt import parse_apt_file
+from ru_atc.model import SimState
+from ru_atc.navdata.parse_apt import equipment_fits, parse_apt_file, width_fits
 from ru_atc.navdata.trajectory import load_bundled_airport
 from ru_atc.traffic.manager import TrafficManager
 from ru_atc.traffic.pilot import PilotPhase
+from ru_atc.traffic.schedule import ScheduleGenerator
 from ru_atc.traffic.spawner import (
+    AI_CLEAR_KM,
     DEFAULT_MAX_AIRCRAFT,
+    DESPAWN_PLAYER_KM,
     PLAYER_CLEAR_KM,
     TrafficSpawner,
     clamp_max_aircraft,
     load_cifp_for,
 )
+from ru_atc.traffic.stands import aircraft_fit
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "tests" / "fixtures" / "gateway"
@@ -96,6 +102,8 @@ def test_clamp_max_aircraft_and_config_defaults(tmp_path):
     assert "max_aircraft" in wiki
     data = (ROOT / "docs" / "wiki" / "Данные.md").read_text(encoding="utf-8")
     assert "max_aircraft" in data
+    example_text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    assert "seed:" in example_text
     files = sorted((ROOT / "installer" / "generated").glob("config-*.yaml"))
     assert files
     for item in files:
@@ -103,6 +111,7 @@ def test_clamp_max_aircraft_and_config_defaults(tmp_path):
         loaded = yaml.safe_load(text)
         assert loaded["traffic"]["max_aircraft"] == 12, item.name
         assert "max_aircraft: 12" in text
+        assert "seed:" in text
 
 
 def test_density_zero_creates_no_aircraft():
@@ -219,7 +228,7 @@ def test_no_spawn_next_to_player_in_the_air():
     for index, left in enumerate(airborne):
         for right in airborne[index + 1:]:
             gap = haversine_km(left.state.lat, left.state.lon, right.state.lat, right.state.lon)
-            assert gap >= 2.5
+            assert gap >= AI_CLEAR_KM
     manager.close()
 
 
@@ -397,3 +406,281 @@ def test_load_cifp_for_uuee_uses_bundled_star():
     legs, _fixes, runways = loaded
     assert any(leg.kind == "star" for leg in legs)
     assert ("UUEE", "24C") in runways or ("UUEE", "06L") in runways
+
+
+def _kind(spawner, pilot):
+    track = spawner._tracks.get(pilot.plan.ident)
+    return None if track is None else track.kind
+
+
+def _arrivals(manager, spawner):
+    return [
+        pilot for pilot in manager.pilots()
+        if _kind(spawner, pilot) == "arrival"
+        or pilot.phase in (PilotPhase.DESCENT, PilotPhase.APPROACH)
+    ]
+
+
+def test_peak_density_keeps_arrivals_and_static_stands():
+    manager, spawner, _apt = _session(density=200, seed=11, max_aircraft=12)
+    _start(spawner, local_time=8 * 3600.0)
+    kinds = {_kind(spawner, pilot) for pilot in manager.pilots()}
+    phases = {pilot.phase for pilot in manager.pilots()}
+    assert "arrival" in kinds, "в пик при 200% на STAR должны остаться прилёты"
+    assert "departure" in kinds
+    assert PilotPhase.ARRIVED in phases or "static" in kinds
+    assert len(manager.pilots()) <= 12
+    manager.close()
+
+    mid, mid_spawner, _apt = _session(density=100, seed=11, max_aircraft=12)
+    _start(mid_spawner, local_time=8 * 3600.0)
+    assert any(_kind(mid_spawner, pilot) == "static" for pilot in mid.pilots()), (
+        "при 100% на стоянках должны быть борта после прилёта"
+    )
+    mid.close()
+
+
+def test_arrival_lands_and_releases_stand_unless_player_near():
+    manager, spawner, _apt = _session(density=100, seed=21, max_aircraft=6)
+    _start(spawner)
+    arrivals = _arrivals(manager, spawner)
+    if not arrivals:
+        spawner.set_local_time(DAY_0900 + 1800.0)
+        for _ in range(5):
+            manager.tick(1.0)
+        arrivals = _arrivals(manager, spawner)
+    assert arrivals, "для полного цикла нужен прилёт"
+    ident = arrivals[0].plan.ident
+    arrived = None
+    for _ in range(2500):
+        manager.tick(1.0)
+        current = next((pilot for pilot in manager.pilots() if pilot.plan.ident == ident), None)
+        if current is None:
+            break
+        if current.phase is PilotPhase.ARRIVED:
+            arrived = current
+            break
+        if current.phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN, PilotPhase.ARRIVED):
+            assert current.state.on_ground or current.phase is PilotPhase.LANDING
+    assert arrived is not None, "прилёт должен сесть и встать на стоянку"
+    assert arrived.state.on_ground
+    stand = spawner.stands.find(
+        arrived.plan.arrival_stand.name,
+        arrived.plan.arrival_stand.lat,
+        arrived.plan.arrival_stand.lon,
+    )
+    spawner.stand_dwell_s = 2.0
+    spawner._tracks[ident].parked_s = 5.0
+    manager.tick(1.0)
+    assert ident not in {pilot.plan.ident for pilot in manager.pilots()}
+    if stand is not None:
+        assert spawner.stands.holder(stand) in (None, "player")
+    manager.close()
+
+    near_m, near, _apt = _session(density=100, seed=21, max_aircraft=6)
+    _start(near)
+    arrivals = _arrivals(near_m, near)
+    ident = arrivals[0].plan.ident
+    arrived = None
+    for _ in range(2500):
+        near_m.tick(1.0)
+        current = next((pilot for pilot in near_m.pilots() if pilot.plan.ident == ident), None)
+        if current is not None and current.phase is PilotPhase.ARRIVED:
+            arrived = current
+            break
+    assert arrived is not None
+    near.set_player(arrived.state.lat, arrived.state.lon, on_ground=True)
+    near.stand_dwell_s = 1.0
+    near._tracks[ident].parked_s = 10.0
+    near_m.tick(1.0)
+    live = {pilot.plan.ident: pilot for pilot in near_m.pilots()}
+    assert ident in live, "рядом с игроком прилетевший борт стоянку не освобождает"
+    stand = near.stands.find(
+        arrived.plan.arrival_stand.name,
+        arrived.plan.arrival_stand.lat,
+        arrived.plan.arrival_stand.lon,
+    )
+    if stand is not None:
+        holder = near.stands.holder(stand)
+        assert holder in (ident, "player")
+        others = [
+            pilot.plan.ident for pilot in near_m.pilots()
+            if pilot.plan.ident != ident
+            and haversine_km(
+                stand.lat, stand.lon, pilot.state.lat, pilot.state.lon,
+            ) < 0.02
+        ]
+        assert others == []
+    near_m.close()
+
+
+def test_climb_within_12km_and_arrivals_survive_departure_pressure():
+    manager, spawner, apt = _session(density=100, seed=21, max_aircraft=8)
+    _start(spawner, player=(apt.lat, apt.lon), on_ground=True)
+    climb = next(pilot for pilot in manager.pilots() if pilot.state.on_ground)
+    climb_lat, climb_lon = destination(apt.lat, apt.lon, 80.0, 8.05)
+    climb.phase = PilotPhase.CLIMB
+    climb.state.lat = climb_lat
+    climb.state.lon = climb_lon
+    climb.state.on_ground = False
+    climb.state.alt_ft = 4000.0
+    climb_id = climb.plan.ident
+    arrivals = _arrivals(manager, spawner)
+    if not arrivals:
+        spawner.set_local_time(DAY_0900 + 1200.0)
+        manager.tick(1.0)
+        arrivals = _arrivals(manager, spawner)
+    arrival_ids = {pilot.plan.ident for pilot in arrivals}
+    assert arrival_ids, "нужны прилёты, чтобы проверить баланс"
+    # Добиваем лимит и давим новыми вылетами.
+    spawner.max_aircraft = max(len(manager.pilots()), 4)
+    spawner.set_local_time(DAY_0900 + 4000.0)
+    for _ in range(8):
+        manager.tick(1.0)
+        live = {pilot.plan.ident: pilot for pilot in manager.pilots()}
+        assert climb_id in live, "CLIMB в 8 км от игрока нельзя снимать"
+        dist = haversine_km(apt.lat, apt.lon, live[climb_id].state.lat, live[climb_id].state.lon)
+        assert dist < DESPAWN_PLAYER_KM
+        for ident in arrival_ids:
+            if ident in live:
+                assert live[ident].phase in (
+                    PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.LANDING,
+                    PilotPhase.TAXI_IN, PilotPhase.ARRIVED,
+                )
+        assert arrival_ids & set(live), "новые вылеты не должны съесть все прилёты"
+        assert len(manager.pilots()) <= spawner.max_aircraft
+    manager.close()
+
+
+def test_live_session_waits_for_player_state(monkeypatch):
+    from ru_atc.app import App
+
+    apt = _airport()
+    cfg = load_config("/nonexistent/config.yaml")
+    cfg["traffic"]["enabled"] = True
+    cfg["flight_plan"]["departure"] = "UUEE"
+    app = App(cfg, demo=True, no_voice=True)
+
+    class _Link:
+        def spawn(self, fields):
+            return None
+
+        def update(self, fields):
+            return None
+
+        def remove(self, ident):
+            return None
+
+        def poll(self):
+            return None
+
+    class _Nav:
+        def taxi_network(self, icao):
+            return None
+
+    app.plugin_link = _Link()
+    app.ctl.nav = _Nav()
+    monkeypatch.setattr(
+        "ru_atc.traffic.spawner.airport_from_nav",
+        lambda nav, icao: apt,
+    )
+    app._maybe_start_live_traffic()
+    assert app.live is None
+    cold = SimState()
+    cold.connected = False
+    cold.lat, cold.lon = PLAYER_FAR
+    app._maybe_start_live_traffic(cold)
+    assert app.live is None
+    ready = SimState()
+    ready.connected = True
+    ready.lat, ready.lon = PLAYER_FAR
+    ready.on_ground = True
+    ready.local_time_sec = DAY_0900
+    app._maybe_start_live_traffic(ready)
+    assert app.live is not None
+    spawner = app.live.spawner
+    assert spawner._player_lat == PLAYER_FAR[0]
+    assert spawner._player_lon == PLAYER_FAR[1]
+    assert abs(spawner._local_time_sec - DAY_0900) < 1.0
+    for pilot in app.live.pilots():
+        if pilot.state.on_ground:
+            dist_m = haversine_km(PLAYER_FAR[0], PLAYER_FAR[1], pilot.state.lat, pilot.state.lon) * 1000.0
+            assert dist_m > 1.0
+    app.live.close()
+    app.live = None
+
+
+def test_far_departure_stand_matches_size_and_type():
+    apt = _airport()
+    manager, spawner, _apt = _session(density=100, seed=5, airport=apt, max_aircraft=10)
+    first = spawner.stands.pick(airline="AFL", icao_type="A333")
+    assert first is not None
+    _start(spawner, player=(first.lat, first.lon), on_ground=True)
+    sample = next(
+        flight for flight in ScheduleGenerator("UUEE", seed=1).generate_hour(9)
+        if flight.kind == "departure"
+    )
+    wide = replace(sample, icao_type="A333", ident="widefar", callsign="AFL9001", airline="AFL")
+    stand = spawner._pick_departure_stand(wide, prefer_far=True)
+    assert stand is not None
+    width, equipment = aircraft_fit("A333")
+    assert width_fits(stand.width, width)
+    assert equipment_fits(stand.equipment, equipment)
+    operations = (stand.operations or "").strip().lower()
+    assert operations not in {"cargo", "general_aviation", "military"}
+    assert (stand.ramp_type or "").strip().lower() in {"gate", "tie-down", "tie_down", "misc"}
+    manager.close()
+
+
+def test_arrival_does_not_spawn_on_player_at_star_entry():
+    apt = _airport()
+    cifp = load_bundled_airport("UUEE")
+    manager, spawner, _apt = _session(density=100, seed=21, cifp=cifp, max_aircraft=8)
+    runway = None
+    _start(spawner)
+    runway = spawner._pick_runway(arrival=True)
+    descent, *_rest = spawner._cifp_arrival(runway, 250.0)
+    manager.close()
+    assert descent, "у UUEE должна быть входная точка STAR"
+    entry = descent[0]
+    manager, spawner, _apt = _session(density=100, seed=21, cifp=cifp, max_aircraft=8)
+    _start(spawner, player=(entry.lat, entry.lon), on_ground=False)
+    airborne = [pilot for pilot in manager.pilots() if not pilot.state.on_ground]
+    assert airborne, "прилёт должен выбрать другую точку, а не пропасть совсем"
+    for pilot in airborne:
+        dist = haversine_km(entry.lat, entry.lon, pilot.state.lat, pilot.state.lon)
+        assert dist >= PLAYER_CLEAR_KM
+        assert haversine_km(entry.lat, entry.lon, pilot.state.lat, pilot.state.lon) > 0.2
+    for index, left in enumerate(airborne):
+        for right in airborne[index + 1:]:
+            gap = haversine_km(left.state.lat, left.state.lon, right.state.lat, right.state.lon)
+            assert gap >= AI_CLEAR_KM
+    manager.close()
+
+
+def test_pending_and_seen_are_pruned_in_long_session():
+    manager, spawner, _apt = _session(density=100, seed=4, max_aircraft=6)
+    _start(spawner)
+    sample = next(iter(spawner._pending), None)
+    if sample is None:
+        sample = ScheduleGenerator("UUEE", seed=4).generate_hour(9)[0]
+    stale = replace(sample, ident="stale1", callsign="AFL0001", scheduled_sec=DAY_0900 - 4.0 * 3600.0)
+    spawner._pending.append(stale)
+    spawner._seen.add(spawner._flight_key(stale))
+    before_pending = len(spawner._pending)
+    before_seen = len(spawner._seen)
+    spawner._prune_schedule()
+    assert stale not in spawner._pending
+    assert spawner._flight_key(stale) not in spawner._seen
+    assert len(spawner._pending) < before_pending
+    assert len(spawner._seen) < before_seen
+    manager.close()
+
+
+def test_example_config_documents_optional_seed():
+    text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    assert "seed:" in text
+    example = yaml.safe_load(text)
+    assert example["traffic"]["max_aircraft"] == 12
+    wiki = (ROOT / "docs" / "wiki" / "Настройка.md").read_text(encoding="utf-8")
+    assert "seed" in wiki

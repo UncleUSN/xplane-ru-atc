@@ -15,9 +15,11 @@
 аэродрома и от игрока. Прилетевший после стоянки освобождает место,
 когда игрок не рядом.
 
-Жёсткий потолок — ``traffic.max_aircraft``. При упоре дальние борта
-за пределом видимости уступают ближайшим к игроку. Борт на ВПП, на
-прямой и прямо перед игроком не снимается.
+Жёсткий потолок — ``traffic.max_aircraft``. При упоре снимаются только
+борта строго за зоной видимости игрока (не ближе 12 км) и дальше нового
+борта. Вылет на земле не вытесняет прилёт в снижении или заходе: если
+свободного слота нет, спавн откладывается. Борт на ВПП, на прямой, в
+заходе и рядом с игроком не снимается.
 """
 from __future__ import annotations
 
@@ -64,6 +66,12 @@ AI_CLEAR_KM = 3.0
 # Вылет снимается, когда ушёл и от поля, и от игрока.
 DESPAWN_AIRPORT_KM = 28.0
 DESPAWN_PLAYER_KM = 12.0
+# Вытеснение не ближе порога ухода: иначе CLIMB на 8 км снимался бы на глазах.
+EVICT_PLAYER_KM = DESPAWN_PLAYER_KM
+# Просроченный рейс больше не держим в очереди длинной сессии.
+PENDING_STALE_S = 1800.0
+SEEN_KEEP_S = 3.0 * 3600.0
+DAY_SEC = 86400.0
 # Запасной подход без STAR: первая точка далеко от порога.
 FALLBACK_SPAWN_KM = 36.0
 FALLBACK_STEP_KM = 4.0
@@ -93,6 +101,12 @@ _ACTIVE_NEAR = frozenset({
     PilotPhase.LANDING,
     PilotPhase.TAXI_IN,
     PilotPhase.APPROACH,
+})
+_INBOUND_PHASES = frozenset({
+    PilotPhase.DESCENT,
+    PilotPhase.APPROACH,
+    PilotPhase.LANDING,
+    PilotPhase.TAXI_IN,
 })
 
 
@@ -161,6 +175,7 @@ class TrafficSpawner:
     _player_on_ground: bool = True
     _hour_loaded: int | None = None
     _modes: set[int] = field(default_factory=set)
+    _due_arrival_wait: int = 0
 
     def __post_init__(self) -> None:
         self.max_aircraft = clamp_max_aircraft(self.max_aircraft)
@@ -245,6 +260,7 @@ class TrafficSpawner:
         self._ensure_schedule()
         self._prefill_stands()
         self._spawn_due(include_inbound=True)
+        self._prune_schedule()
         return tuple(self.manager.pilots())
 
     def after_tick(self, dt: float) -> None:
@@ -260,6 +276,7 @@ class TrafficSpawner:
         self._ensure_schedule()
         self._spawn_due(include_inbound=False)
         self._enforce_limit()
+        self._prune_schedule()
 
     def snapshot_idents(self) -> tuple[str, ...]:
         return tuple(sorted(pilot.plan.ident for pilot in self.manager.pilots()))
@@ -270,13 +287,96 @@ class TrafficSpawner:
             return
         window = self.schedule.generate_window(hour, hours=2)
         for flight in window:
-            key = f"{flight.kind}:{flight.callsign}:{int(flight.scheduled_sec)}"
+            key = self._flight_key(flight)
             if key in self._seen:
                 continue
             self._seen.add(key)
             self._pending.append(flight)
         self._pending.sort(key=lambda item: (item.scheduled_sec, item.callsign))
         self._hour_loaded = hour
+        self._prune_schedule()
+
+    def _inbound_reserve(self) -> int:
+        """Слоты под прилёты на STAR, чтобы пик не забивался одними вылетами."""
+        if self.max_aircraft < 4:
+            return 0
+        return max(1, self.max_aircraft // 4)
+
+    def _live_inbound_count(self) -> int:
+        count = 0
+        for pilot in self.manager.pilots():
+            track = self._tracks.get(pilot.plan.ident)
+            if track is not None and track.kind == "arrival":
+                count += 1
+        return count
+
+    def _waiting_arrivals(self) -> int:
+        extra = int(getattr(self, "_due_arrival_wait", 0) or 0)
+        return extra + sum(1 for item in self._pending if item.kind == "arrival")
+
+    def _hold_slot_for_arrival(self) -> bool:
+        """Вылет не занимает последние слоты, пока ждут прилёты на подходе."""
+        reserve = self._inbound_reserve()
+        if reserve <= 0:
+            return False
+        waiting = self._waiting_arrivals()
+        if waiting <= 0:
+            return False
+        live = self._live_inbound_count()
+        if live >= reserve:
+            return False
+        free = self.max_aircraft - self._count()
+        need = min(reserve - live, waiting)
+        return free <= need
+
+    def _visibility_km(self) -> float:
+        return max(float(self.player_clear_km), EVICT_PLAYER_KM)
+
+    def _day_delta(self, scheduled_sec: float) -> float:
+        delta = float(scheduled_sec) - float(self._local_time_sec)
+        half = DAY_SEC / 2.0
+        while delta > half:
+            delta -= DAY_SEC
+        while delta < -half:
+            delta += DAY_SEC
+        return delta
+
+    def _prune_schedule(self) -> None:
+        """Убрать просроченные рейсы и старые ключи, чтобы очередь не росла."""
+        kept: list[ScheduledFlight] = []
+        pending_keys: set[str] = set()
+        for flight in self._pending:
+            if self._day_delta(flight.scheduled_sec) < -PENDING_STALE_S:
+                continue
+            kept.append(flight)
+            pending_keys.add(self._flight_key(flight))
+        self._pending = kept
+        live_keys = set()
+        for track in self._tracks.values():
+            if track.flight is not None:
+                live_keys.add(self._flight_key(track.flight))
+        kept_seen: set[str] = set()
+        for key in self._seen:
+            if key in pending_keys or key in live_keys:
+                kept_seen.add(key)
+                continue
+            stamp = self._key_time(key)
+            if stamp is None:
+                continue
+            if self._day_delta(stamp) >= -SEEN_KEEP_S:
+                kept_seen.add(key)
+        self._seen = kept_seen
+
+    @staticmethod
+    def _flight_key(flight: ScheduledFlight) -> str:
+        return f"{flight.kind}:{flight.callsign}:{int(flight.scheduled_sec)}"
+
+    @staticmethod
+    def _key_time(key: str) -> float | None:
+        try:
+            return float(str(key).rsplit(":", 1)[-1])
+        except (TypeError, ValueError):
+            return None
 
     def _prefill_stands(self) -> None:
         intensity = self.schedule.intensity(local_time_sec=self._local_time_sec)
@@ -286,23 +386,35 @@ class TrafficSpawner:
             target = int(round(intensity.movements_per_hour * 0.30))
             target = max(1, target)
         # Часть слотов оставляем прилётам на STAR и новым вылетам.
-        stand_cap = max(1, int(self.max_aircraft * 0.6))
+        inbound_reserve = self._inbound_reserve()
+        stand_cap = max(1, self.max_aircraft - inbound_reserve)
         target = min(target, stand_cap, max(0, len(self.airport.stands)))
         departures = [item for item in self._pending if item.kind == "departure"]
         arrivals = [item for item in self._pending if item.kind == "arrival"]
+        if target >= 2:
+            static_need = max(1, target // 3)
+        else:
+            static_need = 0
+        departure_need = max(0, target - static_need)
         placed = 0
+        placed_dep = 0
         # Сначала готовящиеся к вылету, затем статичные после прилёта.
         for flight in departures:
-            if placed >= target:
+            if placed_dep >= departure_need or placed >= target:
                 break
             if self._spawn_departure(flight, prefer_far=False, parked=True):
                 placed += 1
+                placed_dep += 1
                 self._drop_pending(flight)
-        static_need = max(0, target - placed)
         hour = int(self._local_time_sec // 3600) % 24
         static_pool = arrivals or list(self.schedule.generate_hour(hour))
         index = 0
-        while placed < target and static_need > 0 and index < max(8, static_need * 3):
+        placed_static = 0
+        while (
+            placed < target
+            and placed_static < static_need
+            and index < max(8, static_need * 3)
+        ):
             flight = static_pool[index % len(static_pool)] if static_pool else None
             index += 1
             if flight is None:
@@ -311,7 +423,16 @@ class TrafficSpawner:
                            callsign=_static_callsign(flight, index, self._rng))
             if self._spawn_static(fake):
                 placed += 1
-                static_need -= 1
+                placed_static += 1
+        # Если статичных не хватило — добрать вылетами, не залезая в резерв STAR.
+        if placed < target:
+            leftover = [item for item in self._pending if item.kind == "departure"]
+            for flight in leftover:
+                if placed >= target:
+                    break
+                if self._spawn_departure(flight, prefer_far=False, parked=True):
+                    placed += 1
+                    self._drop_pending(flight)
 
     def _spawn_due(self, *, include_inbound: bool) -> None:
         now = self._local_time_sec
@@ -326,42 +447,59 @@ class TrafficSpawner:
             else:
                 kept.append(flight)
         self._pending = kept
-        for flight in due:
-            spawned = False
-            if flight.kind == "arrival":
-                spawned = self._spawn_arrival(flight)
-            else:
-                spawned = self._spawn_departure(flight, prefer_far=True, parked=True)
-            if not spawned:
-                self._pending.append(flight)
+        due.sort(key=lambda item: (
+            0 if item.kind == "arrival" else 1, item.scheduled_sec, item.callsign,
+        ))
+        self._due_arrival_wait = sum(1 for item in due if item.kind == "arrival")
+        try:
+            for flight in due:
+                spawned = False
+                if flight.kind == "arrival":
+                    self._due_arrival_wait = max(0, self._due_arrival_wait - 1)
+                    spawned = self._spawn_arrival(flight)
+                else:
+                    spawned = self._spawn_departure(flight, prefer_far=True, parked=True)
+                if not spawned:
+                    self._pending.append(flight)
+        finally:
+            self._due_arrival_wait = 0
         self._pending.sort(key=lambda item: (item.scheduled_sec, item.callsign))
 
     def _spawn_arrival(self, flight: ScheduledFlight) -> bool:
-        if not self._admit(flight, airborne=True):
+        ident = _ident_of(flight)
+        if ident in {pilot.plan.ident for pilot in self.manager.pilots()}:
             return False
         plan_bits = self._arrival_geometry(flight)
         if plan_bits is None:
             return False
+        start = plan_bits["spawn"]
+        if not self._air_spawn_clear(start[0], start[1]):
+            return False
         stand = self.stands.assign_arrival(
-            flight.ident, airline=flight.airline, icao_type=flight.icao_type, reserve=True,
+            ident, airline=flight.airline, icao_type=flight.icao_type, reserve=True,
         )
         if stand is None:
             return False
         plan = self._build_plan(flight, dep_stand=stand, arr_stand=stand, **plan_bits)
         if plan is None:
-            self.stands.release(flight.ident)
+            self.stands.release(ident)
             return False
-        start = plan_bits["spawn"]
-        if not self._air_spawn_clear(start[0], start[1]):
-            self.stands.release(flight.ident)
+        if not self._admit(flight, airborne=True, spawn=start):
+            self.stands.release(ident)
             return False
         return self._add_pilot(plan, PilotPhase.DESCENT, flight, kind="arrival")
 
     def _spawn_departure(self, flight: ScheduledFlight, *, prefer_far: bool, parked: bool) -> bool:
-        if not self._admit(flight, airborne=False):
+        ident = _ident_of(flight)
+        if ident in {pilot.plan.ident for pilot in self.manager.pilots()}:
+            return False
+        if self._count() < self.max_aircraft and self._hold_slot_for_arrival():
             return False
         stand = self._pick_departure_stand(flight, prefer_far=prefer_far)
         if stand is None:
+            return False
+        if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
             return False
         arrival = stand
         plan = self._build_plan(
@@ -369,12 +507,14 @@ class TrafficSpawner:
             **self._departure_geometry(flight),
         )
         if plan is None:
-            self.stands.release(flight.ident)
+            self.stands.release(ident)
             return False
-        if not self._stand_clear_of_player(stand):
-            self.stands.release(flight.ident)
+        if not self._admit(
+            flight, airborne=False, spawn=(stand.lat, stand.lon, 0.0),
+        ):
+            self.stands.release(ident)
             return False
-        phase = PilotPhase.PARKED if parked else PilotPhase.PARKED
+        phase = PilotPhase.PARKED
         return self._add_pilot(plan, phase, flight, kind="departure")
 
     def _spawn_static(self, flight: ScheduledFlight) -> bool:
@@ -421,28 +561,46 @@ class TrafficSpawner:
         self._tracks[plan.ident] = _Track(plan.ident, kind, flight, static=static)
         return True
 
-    def _admit(self, flight: ScheduledFlight, *, airborne: bool) -> bool:
+    def _admit(
+        self,
+        flight: ScheduledFlight,
+        *,
+        airborne: bool,
+        spawn: tuple[float, float, float] | tuple[float, float] | None = None,
+    ) -> bool:
         ident = _ident_of(flight)
         live = {pilot.plan.ident for pilot in self.manager.pilots()}
         if ident in live:
             return False
         if self._count() < self.max_aircraft:
+            if not airborne and self._hold_slot_for_arrival():
+                return False
             return True
-        victim = self._farthest_disposable()
+        incoming_kind = "arrival" if airborne else "departure"
+        spawn_lat = spawn_lon = None
+        if spawn is not None:
+            spawn_lat, spawn_lon = float(spawn[0]), float(spawn[1])
+        elif airborne:
+            guess = self._guess_arrival_point(flight)
+            if guess is not None:
+                spawn_lat, spawn_lon = guess
+        victim = self._farthest_disposable(
+            incoming_kind=incoming_kind,
+            incoming_lat=spawn_lat,
+            incoming_lon=spawn_lon,
+        )
         if victim is None:
             return False
-        if airborne:
+        if airborne and spawn_lat is not None and self._player_lat is not None:
             # Новый дальний прилёт не вытесняет более близкий борт.
-            spawn = self._guess_arrival_point(flight)
-            if spawn is not None and self._player_lat is not None:
-                new_d = haversine_km(self._player_lat, self._player_lon, spawn[0], spawn[1])
-                old = self._pilot(victim)
-                if old is not None:
-                    old_d = haversine_km(
-                        self._player_lat, self._player_lon, old.state.lat, old.state.lon,
-                    )
-                    if new_d >= old_d:
-                        return False
+            new_d = haversine_km(self._player_lat, self._player_lon, spawn_lat, spawn_lon)
+            old = self._pilot(victim)
+            if old is not None:
+                old_d = haversine_km(
+                    self._player_lat, self._player_lon, old.state.lat, old.state.lon,
+                )
+                if new_d >= old_d:
+                    return False
         self.manager.remove(victim)
         self._tracks.pop(victim, None)
         return self._count() < self.max_aircraft
@@ -508,8 +666,13 @@ class TrafficSpawner:
         if self._player_lat is None:
             return False
         dist = haversine_km(self._player_lat, self._player_lon, pilot.state.lat, pilot.state.lon)
-        if dist <= self.player_clear_km:
+        if dist <= self._visibility_km():
             return True
+        if pilot.phase in _ACTIVE_NEAR and dist <= self._visibility_km():
+            return True
+        if pilot.phase in (PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN, PilotPhase.PUSHBACK):
+            if dist <= self._visibility_km():
+                return True
         return False
 
     def _on_runway_or_final(self, pilot: Pilot) -> bool:
@@ -525,30 +688,64 @@ class TrafficSpawner:
                 return True
         return False
 
-    def _farthest_disposable(self) -> str | None:
-        ranked: list[tuple[float, int, str]] = []
+    def _inbound_aircraft(self, pilot: Pilot) -> bool:
+        track = self._tracks.get(pilot.plan.ident)
+        if track is not None and track.kind == "arrival":
+            return True
+        return pilot.phase in _INBOUND_PHASES
+
+    def _farthest_disposable(
+        self,
+        *,
+        incoming_kind: str | None = None,
+        incoming_lat: float | None = None,
+        incoming_lon: float | None = None,
+    ) -> str | None:
+        ranked: list[tuple[int, float, int, str]] = []
+        vis = self._visibility_km()
+        new_d = None
+        if (
+            self._player_lat is not None
+            and incoming_lat is not None
+            and incoming_lon is not None
+        ):
+            new_d = haversine_km(
+                self._player_lat, self._player_lon, incoming_lat, incoming_lon,
+            )
+        airport_lat, airport_lon = self._airport_point()
         for pilot in self.manager.pilots():
             if self._protected(pilot):
                 continue
-            if pilot.phase in _ACTIVE_NEAR and self._near_player(
-                pilot.state.lat, pilot.state.lon, self.player_clear_km,
-            ):
-                continue
             if self._player_lat is None:
-                dist = haversine_km(*self._airport_point(), pilot.state.lat, pilot.state.lon)
+                dist = haversine_km(airport_lat, airport_lon, pilot.state.lat, pilot.state.lon)
             else:
                 dist = haversine_km(
                     self._player_lat, self._player_lon, pilot.state.lat, pilot.state.lon,
                 )
-            if dist < self.player_clear_km:
+            # Строго за порогом видимости: иначе снимали бы CLIMB на 8 км.
+            if dist <= vis:
                 continue
-            # Дальше и менее активный — раньше на снятие.
+            if new_d is not None and dist <= new_d:
+                continue
+            inbound = self._inbound_aircraft(pilot)
+            if incoming_kind == "departure" and inbound:
+                continue
+            track = self._tracks.get(pilot.plan.ident)
+            kind = track.kind if track is not None else ""
+            if incoming_kind == "arrival" and kind == "departure":
+                dist_airport = haversine_km(
+                    airport_lat, airport_lon, pilot.state.lat, pilot.state.lon,
+                )
+                if dist_airport < DESPAWN_AIRPORT_KM:
+                    continue
+            # Сначала дальние не-прилёты, затем при необходимости дальний прилёт.
+            inbound_rank = 1 if inbound else 0
             busy = 1 if pilot.phase in _ACTIVE_NEAR else 0
-            ranked.append((dist, -busy, pilot.plan.ident))
+            ranked.append((inbound_rank, dist, busy, pilot.plan.ident))
         if not ranked:
             return None
-        ranked.sort(reverse=True)
-        return ranked[0][2]
+        ranked.sort(key=lambda item: (item[0], -item[1], item[2], item[3]))
+        return ranked[0][3]
 
     def _pick_departure_stand(self, flight: ScheduledFlight, *, prefer_far: bool) -> AptStand | None:
         ident = _ident_of(flight)
@@ -566,23 +763,12 @@ class TrafficSpawner:
             return stand
         # Ближняя стоянка занята игроком по смыслу зоны — ищем дальше.
         self.stands.release(ident)
-        width, equipment = aircraft_fit(flight.icao_type)
-        far = []
-        for item in self.stands.stands:
-            if not self.stands.is_free(item):
-                continue
-            if not self._stand_far_enough(item):
-                continue
-            far.append(item)
-        far.sort(key=lambda item: -haversine_km(
-            self._player_lat, self._player_lon, item.lat, item.lon,
-        ))
-        for item in far:
-            try:
-                self.stands.occupy(ident, item, reserved=False)
-                return item
-            except ValueError:
-                continue
+        stand = self.stands.assign_departure(
+            ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
+            accept=self._stand_far_enough,
+        )
+        if stand is not None:
+            return stand
         # Нет дальней — обычный выбор, лишь бы не стоянка игрока.
         stand = self.stands.assign_departure(
             ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
