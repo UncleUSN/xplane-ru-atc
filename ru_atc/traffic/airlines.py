@@ -26,8 +26,15 @@ REQUIRED_AIRLINES = (
     "THY", "UAE", "FDB", "QTR", "ASL", "BRU", "UZB", "AHY",
     "CCA", "CSN", "CES", "ETD", "PGT",
 )
-# Типы без строки в performance.yaml: кинематика берёт запасной конверт A320.
-KNOWN_TYPES_WITHOUT_PERFORMANCE = ("CRJ2", "A310", "A340")
+# Все типы из airlines.yaml есть в performance.yaml. Кортеж оставлен
+# для тестов: неизвестный CSL по-прежнему берёт запасной конверт A320.
+KNOWN_TYPES_WITHOUT_PERFORMANCE: tuple[str, ...] = ()
+
+
+def is_russian_carrier(code: str) -> bool:
+    """Российский перевозчик: код есть в таблице радиопозывных фразеологии."""
+    key = str(code or "").strip().upper()
+    return key in DEFAULT_AIRLINES
 _ICAO_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 _AIRLINE_FIELDS = (
     "iata", "name", "spoken", "aliases", "types", "hubs", "airports", "liveries",

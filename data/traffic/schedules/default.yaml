@@ -1,0 +1,173 @@
+# Запасной офлайн-профиль для аэропорта без своего файла.
+# ICAO в запросе подставляется при загрузке: рейсы идут в этот аэродром
+# и из него, а не в вымышленный DEFAULT. Часовой пояс по умолчанию UTC+3.
+# Компании — из airlines.yaml; на чужом поле они не обязаны быть в airports.
+
+icao: DEFAULT
+name: Запасной профиль
+timezone: Europe/Moscow
+utc_offset_hours: 3
+base_movements_per_hour: 12
+
+hourly:
+  0: 0.20
+  1: 0.14
+  2: 0.10
+  3: 0.10
+  4: 0.14
+  5: 0.28
+  6: 0.64
+  7: 1.00
+  8: 1.20
+  9: 1.14
+  10: 1.00
+  11: 0.92
+  12: 0.90
+  13: 0.94
+  14: 0.98
+  15: 1.06
+  16: 1.12
+  17: 1.20
+  18: 1.24
+  19: 1.12
+  20: 0.92
+  21: 0.70
+  22: 0.44
+  23: 0.30
+
+flow:
+  departure_share: 0.50
+  hourly:
+    0: 0.46
+    1: 0.42
+    2: 0.40
+    3: 0.42
+    4: 0.48
+    5: 0.58
+    6: 0.64
+    7: 0.66
+    8: 0.62
+    9: 0.55
+    10: 0.50
+    11: 0.48
+    12: 0.48
+    13: 0.50
+    14: 0.50
+    15: 0.48
+    16: 0.44
+    17: 0.40
+    18: 0.38
+    19: 0.40
+    20: 0.44
+    21: 0.48
+    22: 0.50
+    23: 0.47
+
+routes:
+  - other: UUEE
+    weight: 22
+    duration_min: 120
+    inbound_bearing_deg: 350
+    outbound_bearing_deg: 355
+    haul: medium
+    region: domestic
+  - other: UUDD
+    weight: 12
+    duration_min: 120
+    inbound_bearing_deg: 345
+    outbound_bearing_deg: 348
+    haul: medium
+    region: domestic
+  - other: UUWW
+    weight: 10
+    duration_min: 120
+    inbound_bearing_deg: 340
+    outbound_bearing_deg: 344
+    haul: medium
+    region: domestic
+  - other: ULLI
+    weight: 14
+    duration_min: 140
+    inbound_bearing_deg: 330
+    outbound_bearing_deg: 334
+    haul: medium
+    region: domestic
+  - other: URSS
+    weight: 8
+    duration_min: 130
+    inbound_bearing_deg: 170
+    outbound_bearing_deg: 174
+    haul: medium
+    region: domestic
+  - other: USSS
+    weight: 8
+    duration_min: 140
+    inbound_bearing_deg: 70
+    outbound_bearing_deg: 74
+    haul: medium
+    region: domestic
+  - other: UNNT
+    weight: 6
+    duration_min: 220
+    inbound_bearing_deg: 75
+    outbound_bearing_deg: 78
+    haul: medium
+    region: domestic
+  - other: URKK
+    weight: 6
+    duration_min: 125
+    inbound_bearing_deg: 175
+    outbound_bearing_deg: 178
+    haul: medium
+    region: domestic
+  - other: LTFM
+    weight: 6
+    duration_min: 180
+    inbound_bearing_deg: 200
+    outbound_bearing_deg: 204
+    haul: medium
+    region: international
+  - other: OMDB
+    weight: 4
+    duration_min: 320
+    inbound_bearing_deg: 155
+    outbound_bearing_deg: 158
+    haul: long
+    region: international
+  - other: UMMS
+    weight: 4
+    duration_min: 90
+    inbound_bearing_deg: 280
+    outbound_bearing_deg: 284
+    haul: short
+    region: international
+
+airlines:
+  AFL: 40
+  SDM: 36
+  SBI: 34
+  PBD: 28
+  SVR: 26
+  UTA: 22
+  NWS: 16
+  RWZ: 14
+  AUL: 12
+  THY: 10
+  BRU: 8
+  UZB: 8
+  FDB: 8
+
+types:
+  AFL: {A320: 28, A321: 22, A20N: 12, A21N: 10, A333: 8, B738: 12, B77W: 8}
+  SDM: {A319: 18, A320: 28, B738: 24, B77W: 10, SU95: 20}
+  SBI: {A319: 12, A320: 28, A321: 22, A20N: 10, A21N: 8, E170: 10, B738: 10}
+  PBD: {B738: 100}
+  SVR: {A319: 18, A320: 40, A321: 28, A20N: 14}
+  UTA: {B738: 60, AT72: 20, AT76: 20}
+  NWS: {A321: 28, A333: 16, B738: 30, B772: 12, B77W: 14}
+  RWZ: {B738: 40, A321: 25, SU95: 20, B77W: 15}
+  AUL: {B738: 100}
+  THY: {A320: 22, A321: 28, A333: 18, B738: 20, B77W: 12}
+  BRU: {B738: 50, E195: 30, CRJ2: 20}
+  UZB: {A320: 40, B738: 35, B763: 25}
+  FDB: {B738: 70, B38M: 30}

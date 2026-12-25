@@ -1,0 +1,222 @@
+# Офлайн-профиль расписания Внуково (UUWW).
+# Не живое расписание: правдоподобные веса для генератора (#43).
+# Часы — местное время, UTC+3.
+
+icao: UUWW
+name: Внуково
+timezone: Europe/Moscow
+utc_offset_hours: 3
+base_movements_per_hour: 18
+
+hourly:
+  0: 0.22
+  1: 0.16
+  2: 0.12
+  3: 0.10
+  4: 0.14
+  5: 0.30
+  6: 0.68
+  7: 1.02
+  8: 1.22
+  9: 1.16
+  10: 1.00
+  11: 0.92
+  12: 0.90
+  13: 0.94
+  14: 0.98
+  15: 1.06
+  16: 1.14
+  17: 1.20
+  18: 1.24
+  19: 1.14
+  20: 0.94
+  21: 0.72
+  22: 0.46
+  23: 0.32
+
+flow:
+  departure_share: 0.50
+  hourly:
+    0: 0.46
+    1: 0.42
+    2: 0.40
+    3: 0.42
+    4: 0.50
+    5: 0.60
+    6: 0.65
+    7: 0.66
+    8: 0.62
+    9: 0.55
+    10: 0.50
+    11: 0.48
+    12: 0.48
+    13: 0.50
+    14: 0.50
+    15: 0.48
+    16: 0.44
+    17: 0.40
+    18: 0.38
+    19: 0.40
+    20: 0.44
+    21: 0.48
+    22: 0.50
+    23: 0.48
+
+routes:
+  - other: UUEE
+    weight: 5
+    duration_min: 30
+    inbound_bearing_deg: 30
+    outbound_bearing_deg: 25
+    haul: short
+    region: domestic
+  - other: UUDD
+    weight: 5
+    duration_min: 30
+    inbound_bearing_deg: 95
+    outbound_bearing_deg: 90
+    haul: short
+    region: domestic
+  - other: ULLI
+    weight: 16
+    duration_min: 80
+    inbound_bearing_deg: 320
+    outbound_bearing_deg: 324
+    haul: short
+    region: domestic
+  - other: URSS
+    weight: 14
+    duration_min: 145
+    inbound_bearing_deg: 170
+    outbound_bearing_deg: 174
+    haul: medium
+    region: domestic
+  - other: URKK
+    weight: 8
+    duration_min: 130
+    inbound_bearing_deg: 176
+    outbound_bearing_deg: 180
+    haul: medium
+    region: domestic
+  - other: URMM
+    weight: 7
+    duration_min: 140
+    inbound_bearing_deg: 164
+    outbound_bearing_deg: 168
+    haul: medium
+    region: domestic
+  - other: USSS
+    weight: 8
+    duration_min: 140
+    inbound_bearing_deg: 78
+    outbound_bearing_deg: 82
+    haul: medium
+    region: domestic
+  - other: UWKD
+    weight: 7
+    duration_min: 90
+    inbound_bearing_deg: 94
+    outbound_bearing_deg: 98
+    haul: short
+    region: domestic
+  - other: UMKK
+    weight: 6
+    duration_min: 110
+    inbound_bearing_deg: 286
+    outbound_bearing_deg: 290
+    haul: short
+    region: domestic
+  - other: UWUU
+    weight: 5
+    duration_min: 120
+    inbound_bearing_deg: 88
+    outbound_bearing_deg: 92
+    haul: medium
+    region: domestic
+  - other: USTR
+    weight: 5
+    duration_min: 150
+    inbound_bearing_deg: 70
+    outbound_bearing_deg: 74
+    haul: medium
+    region: domestic
+  - other: UNNT
+    weight: 5
+    duration_min: 230
+    inbound_bearing_deg: 72
+    outbound_bearing_deg: 76
+    haul: medium
+    region: domestic
+  - other: LTFM
+    weight: 8
+    duration_min: 175
+    inbound_bearing_deg: 198
+    outbound_bearing_deg: 202
+    haul: medium
+    region: international
+  - other: OMDB
+    weight: 5
+    duration_min: 320
+    inbound_bearing_deg: 158
+    outbound_bearing_deg: 162
+    haul: long
+    region: international
+  - other: UTTT
+    weight: 4
+    duration_min: 230
+    inbound_bearing_deg: 128
+    outbound_bearing_deg: 132
+    haul: medium
+    region: international
+  - other: UMMS
+    weight: 4
+    duration_min: 75
+    inbound_bearing_deg: 268
+    outbound_bearing_deg: 272
+    haul: short
+    region: international
+  - other: UBBB
+    weight: 3
+    duration_min: 175
+    inbound_bearing_deg: 148
+    outbound_bearing_deg: 152
+    haul: medium
+    region: international
+
+airlines:
+  PBD: 100
+  UTA: 90
+  AZV: 36
+  RLU: 34
+  GZP: 28
+  AZO: 18
+  RWZ: 16
+  THY: 16
+  SVR: 12
+  ABG: 12
+  FDB: 12
+  PGT: 8
+  SDM: 8
+  SBI: 8
+  SYL: 8
+  UVT: 8
+  AFL: 6
+
+types:
+  PBD: {B738: 100}
+  UTA: {B738: 60, AT72: 20, AT76: 20}
+  AZV: {B738: 40, B763: 30, B772: 30}
+  RLU: {CRJ2: 45, E190: 55}
+  GZP: {B738: 55, SU95: 45}
+  AZO: {SU95: 100}
+  RWZ: {B738: 40, A321: 25, SU95: 20, B77W: 15}
+  THY: {A320: 22, A321: 28, A333: 18, B738: 20, B77W: 12}
+  SVR: {A319: 18, A320: 40, A321: 28, A20N: 14}
+  ABG: {B738: 60, B763: 40}
+  FDB: {B738: 70, B38M: 30}
+  PGT: {B738: 60, A320: 40}
+  SDM: {A319: 18, A320: 28, B738: 24, B77W: 10, SU95: 20}
+  SBI: {A319: 12, A320: 28, A321: 22, A20N: 10, A21N: 8, E170: 10, B738: 10}
+  SYL: {B738: 60, SU95: 40}
+  UVT: {AT72: 55, CRJ2: 45}
+  AFL: {A320: 28, A321: 22, A20N: 12, A21N: 10, A333: 8, B738: 12, B77W: 8}

@@ -1,0 +1,260 @@
+# Офлайн-профиль расписания Пулково (ULLI).
+# Не живое расписание: правдоподобные веса для генератора (#43).
+# Часы — местное время, UTC+3.
+
+icao: ULLI
+name: Пулково
+timezone: Europe/Moscow
+utc_offset_hours: 3
+base_movements_per_hour: 22
+
+hourly:
+  0: 0.24
+  1: 0.16
+  2: 0.12
+  3: 0.12
+  4: 0.16
+  5: 0.32
+  6: 0.70
+  7: 1.04
+  8: 1.24
+  9: 1.18
+  10: 1.02
+  11: 0.94
+  12: 0.92
+  13: 0.96
+  14: 1.00
+  15: 1.08
+  16: 1.16
+  17: 1.22
+  18: 1.26
+  19: 1.16
+  20: 0.96
+  21: 0.74
+  22: 0.48
+  23: 0.34
+
+flow:
+  departure_share: 0.50
+  hourly:
+    0: 0.45
+    1: 0.42
+    2: 0.40
+    3: 0.42
+    4: 0.48
+    5: 0.58
+    6: 0.64
+    7: 0.66
+    8: 0.62
+    9: 0.55
+    10: 0.50
+    11: 0.48
+    12: 0.48
+    13: 0.50
+    14: 0.50
+    15: 0.48
+    16: 0.44
+    17: 0.40
+    18: 0.38
+    19: 0.40
+    20: 0.44
+    21: 0.48
+    22: 0.50
+    23: 0.47
+
+routes:
+  - other: UUEE
+    weight: 24
+    duration_min: 80
+    inbound_bearing_deg: 142
+    outbound_bearing_deg: 138
+    haul: short
+    region: domestic
+  - other: UUDD
+    weight: 14
+    duration_min: 85
+    inbound_bearing_deg: 148
+    outbound_bearing_deg: 144
+    haul: short
+    region: domestic
+  - other: UUWW
+    weight: 12
+    duration_min: 80
+    inbound_bearing_deg: 145
+    outbound_bearing_deg: 140
+    haul: short
+    region: domestic
+  - other: URSS
+    weight: 12
+    duration_min: 195
+    inbound_bearing_deg: 168
+    outbound_bearing_deg: 172
+    haul: medium
+    region: domestic
+  - other: URKK
+    weight: 7
+    duration_min: 180
+    inbound_bearing_deg: 172
+    outbound_bearing_deg: 176
+    haul: medium
+    region: domestic
+  - other: USSS
+    weight: 8
+    duration_min: 165
+    inbound_bearing_deg: 95
+    outbound_bearing_deg: 98
+    haul: medium
+    region: domestic
+  - other: UMKK
+    weight: 8
+    duration_min: 90
+    inbound_bearing_deg: 230
+    outbound_bearing_deg: 234
+    haul: short
+    region: domestic
+  - other: UWKD
+    weight: 6
+    duration_min: 130
+    inbound_bearing_deg: 112
+    outbound_bearing_deg: 116
+    haul: medium
+    region: domestic
+  - other: UNNT
+    weight: 5
+    duration_min: 250
+    inbound_bearing_deg: 82
+    outbound_bearing_deg: 86
+    haul: medium
+    region: domestic
+  - other: USTR
+    weight: 4
+    duration_min: 175
+    inbound_bearing_deg: 78
+    outbound_bearing_deg: 82
+    haul: medium
+    region: domestic
+  - other: LTFM
+    weight: 8
+    duration_min: 210
+    inbound_bearing_deg: 188
+    outbound_bearing_deg: 192
+    haul: medium
+    region: international
+  - other: OMDB
+    weight: 6
+    duration_min: 360
+    inbound_bearing_deg: 155
+    outbound_bearing_deg: 158
+    haul: long
+    region: international
+  - other: OTHH
+    weight: 4
+    duration_min: 370
+    inbound_bearing_deg: 158
+    outbound_bearing_deg: 162
+    haul: long
+    region: international
+  - other: UMMS
+    weight: 5
+    duration_min: 80
+    inbound_bearing_deg: 195
+    outbound_bearing_deg: 198
+    haul: short
+    region: international
+  - other: UBBB
+    weight: 4
+    duration_min: 220
+    inbound_bearing_deg: 145
+    outbound_bearing_deg: 148
+    haul: medium
+    region: international
+  - other: UTTT
+    weight: 4
+    duration_min: 270
+    inbound_bearing_deg: 125
+    outbound_bearing_deg: 128
+    haul: medium
+    region: international
+  - other: LYBE
+    weight: 3
+    duration_min: 175
+    inbound_bearing_deg: 215
+    outbound_bearing_deg: 218
+    haul: medium
+    region: international
+  - other: ZBAA
+    weight: 3
+    duration_min: 470
+    inbound_bearing_deg: 78
+    outbound_bearing_deg: 82
+    haul: long
+    region: international
+  - other: ZSPD
+    weight: 3
+    duration_min: 540
+    inbound_bearing_deg: 74
+    outbound_bearing_deg: 78
+    haul: long
+    region: international
+
+airlines:
+  SDM: 100
+  AFL: 35
+  SVR: 32
+  PBD: 30
+  SBI: 28
+  AUL: 28
+  SHU: 24
+  THY: 22
+  UTA: 22
+  NWS: 18
+  FDB: 16
+  AZO: 16
+  UAE: 14
+  BRU: 14
+  RWZ: 14
+  AZV: 12
+  SSF: 12
+  QTR: 10
+  UZB: 10
+  AHY: 10
+  PGT: 10
+  KZR: 10
+  KAR: 10
+  ASL: 8
+  CSN: 8
+  CES: 8
+  ETD: 6
+  IRM: 6
+  CHH: 6
+
+types:
+  SDM: {A319: 18, A320: 28, B738: 24, B77W: 10, SU95: 20}
+  AFL: {A320: 28, A321: 22, A20N: 12, A21N: 10, A333: 8, B738: 12, B77W: 8}
+  SVR: {A319: 18, A320: 40, A321: 28, A20N: 14}
+  PBD: {B738: 100}
+  SBI: {A319: 12, A320: 28, A321: 22, A20N: 10, A21N: 8, E170: 10, B738: 10}
+  AUL: {B738: 100}
+  SHU: {A319: 45, SU95: 55}
+  THY: {A320: 22, A321: 28, A333: 18, B738: 20, B77W: 12}
+  UTA: {B738: 60, AT72: 20, AT76: 20}
+  NWS: {A321: 28, A333: 16, B738: 30, B772: 12, B77W: 14}
+  FDB: {B738: 70, B38M: 30}
+  AZO: {SU95: 100}
+  UAE: {B77W: 70, B772: 30}
+  BRU: {B738: 50, E195: 30, CRJ2: 20}
+  RWZ: {B738: 40, A321: 25, SU95: 20, B77W: 15}
+  AZV: {B738: 40, B763: 30, B772: 30}
+  SSF: {CRJ2: 100}
+  QTR: {A333: 40, B77W: 60}
+  UZB: {A320: 40, B738: 35, B763: 25}
+  AHY: {A319: 25, A320: 45, B738: 30}
+  PGT: {B738: 60, A320: 40}
+  KZR: {A320: 40, A321: 40, B763: 20}
+  KAR: {B772: 55, E190: 45}
+  ASL: {A319: 40, A320: 60}
+  CSN: {A333: 35, B77W: 40, A320: 25}
+  CES: {A333: 40, A320: 25, B77W: 35}
+  ETD: {B77W: 100}
+  IRM: {A310: 55, A340: 45}
+  CHH: {A333: 60, B738: 40}
