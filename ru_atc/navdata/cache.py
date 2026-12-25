@@ -660,15 +660,40 @@ def _executemany(db: sqlite3.Connection, sql: str, rows: Iterable[tuple], chunk:
     return total
 
 
-def _store_airport(db: sqlite3.Connection, apt) -> None:
+_APT_CHILD_TABLES = (
+    "runways", "frequencies", "taxi_nodes", "taxi_edges", "taxi_zones", "ramp_starts",
+)
+
+# Индексы по аэродрому. Во время первой массовой вставки Global Airports их нет:
+# иначе каждый INSERT обновлял бы дерево. Перед перекрытием Custom Scenery они нужны,
+# чтобы DELETE шёл по ICAO, а не полным проходом таблицы.
+_APT_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS ix_ap ON airports(icao);
+CREATE INDEX IF NOT EXISTS ix_rwy ON runways(airport);
+CREATE INDEX IF NOT EXISTS ix_freq ON frequencies(airport);
+CREATE INDEX IF NOT EXISTS ix_taxi_node ON taxi_nodes(airport);
+CREATE INDEX IF NOT EXISTS ix_taxi_edge ON taxi_edges(airport);
+CREATE INDEX IF NOT EXISTS ix_taxi_zone ON taxi_zones(airport, edge_id);
+CREATE INDEX IF NOT EXISTS ix_ramp ON ramp_starts(airport);
+"""
+
+
+def _ensure_apt_indexes(db: sqlite3.Connection) -> None:
+    db.executescript(_APT_INDEX_SQL)
+
+
+def _store_airport(db: sqlite3.Connection, apt, replace: bool = True) -> None:
     """Запись аэродрома целиком. Повторный ICAO стирает прежние ВПП, частоты, граф и стоянки.
 
     Так пакет выше в scenery_packs.ini перекрывает Global Airports: не поле за полем,
     а всю запись, включая сеть руления. Пустой граф в верхнем пакете тоже заменяет нижний.
+    ``replace=False`` — первая запись этого ICAO: строк ещё нет, DELETE не нужен.
+    Прямой вызов с двумя аргументами по-прежнему сначала стирает старые ряды.
     """
     icao = apt.icao
-    for table in ("runways", "frequencies", "taxi_nodes", "taxi_edges", "taxi_zones", "ramp_starts"):
-        db.execute(f"DELETE FROM {table} WHERE airport=?", (icao,))
+    if replace:
+        for table in _APT_CHILD_TABLES:
+            db.execute(f"DELETE FROM {table} WHERE airport=?", (icao,))
     db.execute(
         """INSERT OR REPLACE INTO airports (icao, name, lat, lon, elev_ft, transition_alt_ft, source)
            VALUES (?,?,?,?,?,?,?)""",
@@ -729,12 +754,20 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
     order = {"earth_nav": 0, "earth_fix": 1, "user_nav": 2, "user_fix": 3}
     files.sort(key=lambda item: order.get(item.role, 9))
     done = 0
+    user_nav_indexed = False
+    user_fix_indexed = False
     for item in files:
         layer = item.layer
         if item.role in ("earth_nav", "user_nav"):
             rows = []
             for nav in parse_nav_file(item.path):
                 if layer == "user":
+                    # earth_nav уже вставлен без индекса по ключу: без него каждый
+                    # DELETE user_nav сканирует всю таблицу маяков.
+                    if not user_nav_indexed:
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS ix_nav_user ON navaids(ident, region, code)")
+                        user_nav_indexed = True
                     db.execute("DELETE FROM navaids WHERE ident=? AND region=? AND code=?",
                                (nav.ident, nav.region, nav.code))
                 rows.append((nav.ident, nav.name, nav.code, nav.lat, nav.lon, nav.elev_ft,
@@ -749,6 +782,10 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
             rows = []
             for fix in parse_fix_file(item.path):
                 if layer == "user":
+                    if not user_fix_indexed:
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS ix_fix_user ON fixes(ident, region, airport)")
+                        user_fix_indexed = True
                     db.execute(
                         "DELETE FROM fixes WHERE ident=? AND region=? AND airport=?",
                         (fix.ident, fix.region, fix.airport))
@@ -797,6 +834,7 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
         legs = list(parse_cifp_file(sources.faa_cifp))
         airports = sorted({leg.airport for leg in legs})
         if airports:
+            db.execute("CREATE INDEX IF NOT EXISTS ix_proc ON procedures(airport)")
             marks = ",".join("?" for _ in airports)
             db.execute(f"DELETE FROM procedures WHERE airport IN ({marks})", airports)
             _executemany(db, proc_sql, (
@@ -804,10 +842,42 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
                  leg.seq, leg.fix, leg.path_term, "faa") for leg in legs))
     progress("Читаю аэродромы apt.dat", 0.8)
     apt_total = max(1, len(sources.apt_files))
+    seen_icaos: set[str] = set()
+    apt_indexes_ready = False
+    apt_done = 0
+
+    def ensure_apt_indexes() -> None:
+        nonlocal apt_indexes_ready
+        if apt_indexes_ready:
+            return
+        _ensure_apt_indexes(db)
+        apt_indexes_ready = True
+
+    def apt_progress_fraction(file_index: int, in_file: int, finished: bool) -> float:
+        # Фаза apt.dat занимает 0.80..0.91. Число аэродромов в файле заранее неизвестно,
+        # поэтому внутри файла доля подходит к концу слота, но не перескакивает его.
+        span = 0.11
+        if finished:
+            return 0.80 + span * file_index / apt_total
+        intra = min(0.95, in_file / (in_file + 4000.0))
+        return 0.80 + span * ((file_index - 1) + intra) / apt_total
+
     for index, item in enumerate(sources.apt_files, 1):
+        in_file = 0
         for apt in parse_apt_file(item.path, source=item.role):
-            _store_airport(db, apt)
-        progress(f"apt.dat {index}/{apt_total}", 0.8 + 0.1 * index / apt_total)
+            replace = apt.icao in seen_icaos
+            if replace:
+                ensure_apt_indexes()
+            _store_airport(db, apt, replace=replace)
+            seen_icaos.add(apt.icao)
+            apt_done += 1
+            in_file += 1
+            if apt_done % 1000 == 0:
+                progress(f"apt.dat: {apt_done}", apt_progress_fraction(index, in_file, False))
+        progress(f"apt.dat {index}/{apt_total}", apt_progress_fraction(index, in_file, True))
+        # Следующий файл — обычно Custom Scenery поверх Global Airports.
+        if index < len(sources.apt_files):
+            ensure_apt_indexes()
     progress("Читаю atc.dat", 0.92)
     _load_controllers(db, sources)
     progress("Читаю зоны airspace.txt", 0.96)
@@ -822,18 +892,18 @@ def build_cache(db: sqlite3.Connection, sources: SourceSet, progress: Progress =
                  zone.ceiling_ft, json.dumps(zone.polygon), zone.geom, 1 if zone.is_center() else 0,
                  item.layer))
     db.executescript("""
-        CREATE INDEX ix_fix_lat ON fixes(lat);
-        CREATE INDEX ix_nav_lat ON navaids(lat);
-        CREATE INDEX ix_nav_ap ON navaids(airport);
-        CREATE INDEX ix_awy_lat ON airways(lat1);
-        CREATE INDEX ix_ap ON airports(icao);
-        CREATE INDEX ix_proc ON procedures(airport);
-        CREATE INDEX ix_freq ON frequencies(airport);
-        CREATE INDEX ix_rwy ON runways(airport);
-        CREATE INDEX ix_taxi_node ON taxi_nodes(airport);
-        CREATE INDEX ix_taxi_edge ON taxi_edges(airport);
-        CREATE INDEX ix_taxi_zone ON taxi_zones(airport, edge_id);
-        CREATE INDEX ix_ramp ON ramp_starts(airport);
+        CREATE INDEX IF NOT EXISTS ix_fix_lat ON fixes(lat);
+        CREATE INDEX IF NOT EXISTS ix_nav_lat ON navaids(lat);
+        CREATE INDEX IF NOT EXISTS ix_nav_ap ON navaids(airport);
+        CREATE INDEX IF NOT EXISTS ix_awy_lat ON airways(lat1);
+        CREATE INDEX IF NOT EXISTS ix_ap ON airports(icao);
+        CREATE INDEX IF NOT EXISTS ix_proc ON procedures(airport);
+        CREATE INDEX IF NOT EXISTS ix_freq ON frequencies(airport);
+        CREATE INDEX IF NOT EXISTS ix_rwy ON runways(airport);
+        CREATE INDEX IF NOT EXISTS ix_taxi_node ON taxi_nodes(airport);
+        CREATE INDEX IF NOT EXISTS ix_taxi_edge ON taxi_edges(airport);
+        CREATE INDEX IF NOT EXISTS ix_taxi_zone ON taxi_zones(airport, edge_id);
+        CREATE INDEX IF NOT EXISTS ix_ramp ON ramp_starts(airport);
     """)
     db.execute("INSERT INTO meta (key, value) VALUES ('schema', ?)", (SCHEMA,))
     db.commit()
@@ -851,13 +921,22 @@ def _load_controllers(db: sqlite3.Connection, sources: SourceSet) -> None:
     for item in sources.files:
         if item.role == "atc_regions":
             ordered.append((item, True))
+    seen_ctrl_keys: set[tuple[str, str]] = set()
+    ctrl_index_ready = False
     for item, toplevel in ordered:
         for ctrl in parse_atc_file(item.path, toplevel=toplevel):
             if not ctrl.freqs:
                 continue
             if ctrl.facility_id:
-                db.execute("DELETE FROM controllers WHERE facility_id=? AND role=?",
-                           (ctrl.facility_id, ctrl.role))
+                key = (ctrl.facility_id, ctrl.role)
+                if key in seen_ctrl_keys:
+                    if not ctrl_index_ready:
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS ix_ctrl_fac_role "
+                            "ON controllers(facility_id, role)")
+                        ctrl_index_ready = True
+                    db.execute("DELETE FROM controllers WHERE facility_id=? AND role=?", key)
+                seen_ctrl_keys.add(key)
             polys = ctrl.polygons or [type("P", (), {"floor_ft": 0, "ceiling_ft": 99999, "points": []})()]
             # Контроллер без полигона (вышка) всё равно нужен: частота перекрывает apt.dat.
             if not ctrl.polygons:
