@@ -10,6 +10,13 @@
 Вылет держит стартовую, пока не закончит буксировку и не уйдёт в руление.
 Игрок на стоянке или рядом с ней занимает её так же, как AI: чужой борт
 туда не ставится и не появляется.
+
+В шлюзовом apt.dat у гейтов часто стоят шаблонные коды 1301 (BAW, AFR, KLM)
+без российских компаний. Если запрошенной авиакомпании нет ни на одной
+стоянке аэродрома, такие коды не отправляют борт в запас: стоянка
+выбирается как общая, с приоритетом наименьшего подходящего класса.
+Близкие и MARS-позиции одной стоянки взаимно блокируются. Пассажирский
+лайнер не ставится на грузовой перрон и площадки общего назначения.
 """
 from __future__ import annotations
 
@@ -31,12 +38,17 @@ log = logging.getLogger(__name__)
 
 BASE_AIRPORTS = ("UUEE", "UUDD", "UUWW", "ULLI")
 PLAYER_IDENT = "player"
-DEFAULT_PLAYER_RADIUS_M = 50.0
+DEFAULT_PLAYER_RADIUS_M = 25.0
+# Соседние независимые гейты обычно в 32–48 м. Пары MARS и вторые позиции
+# одной стоянки на реальном apt.dat лежат в 2–24 м.
+DEFAULT_CONFLICT_RADIUS_M = 25.0
 # Ключ стоянки: имя в apt.dat не уникально (у UUDD две «90» и три «Ramp»).
 _WIDTH_ORDER = "ABCDEF"
 _RAMP_RANK = {"gate": 0, "tie-down": 1, "tie_down": 1, "misc": 2, "hangar": 3}
 _PASSENGER_RAMPS = frozenset({"gate", "tie-down", "tie_down", "misc"})
 _SKIP_OPERATIONS = frozenset({"cargo", "general_aviation", "military"})
+_CARGO_NAME = re.compile(r"cargo", re.IGNORECASE)
+_WILDCARD_AIRLINE = "*"
 _ICAO = re.compile(r"^[A-Z0-9]{3,7}$")
 _AIRLINE = re.compile(r"^[A-Z0-9]{3}$")
 _TYPE = re.compile(r"^[A-Z0-9]{2,4}$")
@@ -151,10 +163,12 @@ class StandAllocator:
     stands: tuple[AptStand, ...]
     overrides: AirportStandOverrides | None = None
     player_radius_m: float = DEFAULT_PLAYER_RADIUS_M
+    conflict_radius_m: float = DEFAULT_CONFLICT_RADIUS_M
     _holds: dict[int, _Hold] = field(default_factory=dict)
     _by_ident: dict[str, set[int]] = field(default_factory=dict)
     _player: tuple[float, float] | None = None
     _resolved: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    _conflicts: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.icao = (self.icao or "").strip().upper()
@@ -173,6 +187,7 @@ class StandAllocator:
                     "%s: в apt.dat нет стоянок терминалов %s — группы пропущены",
                     self.icao, ", ".join(missing),
                 )
+        self._conflicts = self._build_conflicts()
 
     @classmethod
     def from_airport(cls, airport, overrides: AirportStandOverrides | None = None,
@@ -239,7 +254,7 @@ class StandAllocator:
             return hold.ident
         if self.player_blocks(self.stands[index]):
             return PLAYER_IDENT
-        return None
+        return self._conflict_holder(index)
 
     def is_free(self, stand: AptStand | int, *, ignore: str = "") -> bool:
         index = stand if isinstance(stand, int) else self._index_of(stand)
@@ -247,6 +262,8 @@ class StandAllocator:
         if hold is not None and hold.ident != ignore:
             return False
         if ignore != PLAYER_IDENT and self.player_blocks(self.stands[index]):
+            return False
+        if self._conflict_holder(index, ignore=ignore) is not None:
             return False
         return True
 
@@ -305,7 +322,11 @@ class StandAllocator:
 
     def pick(self, *, airline: str = "", icao_type: str = "",
              ignore: str = "") -> AptStand | None:
-        """Свободная стоянка без брони. Порядок: YAML, 1301, общие, запас."""
+        """Свободная стоянка без брони. Порядок: YAML, 1301, общие, запас.
+
+        Если кода компании нет ни на одной стоянке аэродрома, чужие коды 1301
+        не понижают гейт: он идёт в общий пул вместе со стоянками без кодов.
+        """
         airline_code = _airline_code(airline)
         width, equipment = aircraft_fit(icao_type)
         pools = self._candidate_pools(airline_code, icao_type)
@@ -386,42 +407,55 @@ class StandAllocator:
         common: list[int] = []
         fallback: list[int] = []
         rule_indexes = self._rule_indexes(airline, icao_type)
+        # Шаблонные BAW/AFR/KLM без российской компании не должны запирать
+        # гейты класса C в низком fallback, пока «общие» — только D/E/F и Cargo.
+        honor_codes = self._airport_has_airline_code(airline)
+        passenger: list[int] = []
         for index, stand in enumerate(self.stands):
             if not self._usable(stand, passenger=True):
                 continue
+            passenger.append(index)
             if index in rule_indexes:
                 preferred.append(index)
                 continue
-            if airline and stand.airlines and airline in stand.airlines:
+            if honor_codes and airline and stand.airlines and airline in stand.airlines:
                 coded.append(index)
                 continue
-            if not stand.airlines:
+            if not stand.airlines or not honor_codes:
                 common.append(index)
                 continue
             fallback.append(index)
-        # Профильные кончились — сначала чужие с кодом 1301, потом любые годные,
-        # включая ангар, если пассажирских больше нет.
-        any_fit = [
-            index for index, stand in enumerate(self.stands)
-            if self._usable(stand, passenger=False)
-        ]
-        return [preferred, coded, common, fallback, any_fit]
+        # Пассажирскому лайнеру не отдаём Cargo, GA и ангар: лучше None.
+        return [preferred, coded, common, fallback, passenger]
+
+    def _airport_has_airline_code(self, airline: str) -> bool:
+        if not airline:
+            return False
+        return any(airline in stand.airlines for stand in self.stands)
 
     def _rule_indexes(self, airline: str, icao_type: str) -> set[int]:
         if self.overrides is None or not airline:
             return set()
         kind = str(icao_type or "").strip().upper()
-        found: set[int] = set()
+        specific: set[int] = set()
+        wildcard: set[int] = set()
         for rule in self.overrides.rules:
-            if airline not in rule.airlines:
+            matched_specific = airline in rule.airlines
+            matched_wildcard = _WILDCARD_AIRLINE in rule.airlines
+            if not matched_specific and not matched_wildcard:
                 continue
             if rule.types and kind not in rule.types:
                 continue
+            found: set[int] = set()
             for terminal in rule.terminals:
                 found.update(self._resolved.get(terminal, ()))
             if rule.stands is not None:
                 found.update(self._match_group(rule.stands))
-        return found
+            if matched_specific:
+                specific.update(found)
+            elif matched_wildcard:
+                wildcard.update(found)
+        return specific or wildcard
 
     def _best(self, indexes: list[int], width: str, equipment: str,
               *, ignore: str) -> AptStand | None:
@@ -448,6 +482,9 @@ class StandAllocator:
             return False
         operations = (stand.operations or "").strip().lower()
         if passenger and operations in _SKIP_OPERATIONS:
+            return False
+        # В UUWW у стоянок «Cargo» в шлюзовом apt.dat ошибочно стоит airline.
+        if passenger and _CARGO_NAME.search(stand.name or ""):
             return False
         if self.overrides and operations and operations in self.overrides.exclude_operations:
             return False
@@ -499,6 +536,28 @@ class StandAllocator:
             owned.discard(index)
             if not owned:
                 self._by_ident.pop(hold.ident, None)
+
+    def _build_conflicts(self) -> dict[int, tuple[int, ...]]:
+        radius = float(self.conflict_radius_m)
+        found: dict[int, list[int]] = {index: [] for index in range(len(self.stands))}
+        for left in range(len(self.stands)):
+            a = self.stands[left]
+            for right in range(left + 1, len(self.stands)):
+                b = self.stands[right]
+                if _meters(a.lat, a.lon, b.lat, b.lon) <= radius:
+                    found[left].append(right)
+                    found[right].append(left)
+        return {index: tuple(neighbors) for index, neighbors in found.items()}
+
+    def _conflict_holder(self, index: int, *, ignore: str = "") -> str | None:
+        """Кто держит близкую MARS-позицию. Свой же борт на соседе тоже блок."""
+        for other in self._conflicts.get(index, ()):
+            hold = self._holds.get(other)
+            if hold is not None:
+                return hold.ident
+            if ignore != PLAYER_IDENT and self.player_blocks(self.stands[other]):
+                return PLAYER_IDENT
+        return None
 
 
 _CACHE: dict[str, AirportStandOverrides | None] = {}
@@ -801,6 +860,8 @@ def _ranges(icao: str, field: str, raw) -> tuple[tuple[int, int], ...]:
 
 def _airline_token(icao: str, value: str) -> str:
     code = str(value or "").strip().upper()
+    if code == _WILDCARD_AIRLINE:
+        return code
     if not _AIRLINE.fullmatch(code):
         raise ValueError(f"{icao}: код авиакомпании {value!r} — 3 символа")
     return code

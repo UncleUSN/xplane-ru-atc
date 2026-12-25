@@ -12,6 +12,8 @@ from ru_atc.traffic.performance import load_performance
 from ru_atc.traffic.separation import TrafficContact
 from ru_atc.traffic.stands import (
     BASE_AIRPORTS,
+    DEFAULT_CONFLICT_RADIUS_M,
+    DEFAULT_PLAYER_RADIUS_M,
     StandAllocator,
     aircraft_equipment,
     aircraft_width_code,
@@ -19,11 +21,13 @@ from ru_atc.traffic.stands import (
     load_stand_overrides,
     read_stand_overrides,
     validate_stand_overrides_dir,
+    _meters,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 STANDS = ROOT / "data" / "traffic" / "stands"
 GATEWAY = ROOT / "tests" / "fixtures" / "gateway"
+TEMPLATE_1301 = ("BAW", "AFR", "KLM", "DLH", "VIR", "SAS", "AZA", "IBE", "SVA")
 
 SNIPPET = """
 1 630 0 0 UUEE Sheremetyevo
@@ -153,8 +157,9 @@ def test_override_beats_apt_airline_then_common():
     plain = StandAllocator.from_stands("UUEE", stands, None, load_overrides=False)
     sbi = plain.pick(airline="SBI", icao_type="A320")
     assert sbi is not None
-    assert sbi.name in {"Narrow C", "Common"}
-    assert "AFL" not in sbi.airlines
+    # У SBI нет кода 1301 на аэродроме: стоянка AFL не запирается в fallback.
+    assert sbi.name in {"Narrow C", "Common", "AFL only"}
+    assert sbi.width in {"C", ""}
 
     # Ручное имя важнее 1301: AFL садится на Narrow C, хотя код AFL у другой стоянки.
     forced = replace(
@@ -267,9 +272,13 @@ def test_player_on_stand_blocks_ai_assignment_and_spawn():
 def test_player_radius_marks_nearby_stand_busy():
     stands = [_stand("12", 55.96248302, 37.40004380)]
     allocator = StandAllocator.from_stands("UUEE", stands, None, load_overrides=False)
-    # ~30 м к востоку — внутри радиуса 50 м.
-    allocator.set_player(55.96248302, 37.40004380 + 0.0004, on_ground=True)
+    assert allocator.player_radius_m == DEFAULT_PLAYER_RADIUS_M
+    # ~15 м к востоку — внутри радиуса 25 м.
+    allocator.set_player(55.96248302, 37.40004380 + 0.00024, on_ground=True)
     assert allocator.pick(airline="AFL", icao_type="A320") is None
+    # ~40 м к востоку — соседний независимый гейт уже свободен.
+    allocator.set_player(55.96248302, 37.40004380 + 0.00064, on_ground=True)
+    assert allocator.pick(airline="AFL", icao_type="A320") is not None
     allocator.set_player(55.97000000, 37.42000000, on_ground=True)
     assert allocator.pick(airline="AFL", icao_type="A320") is not None
 
@@ -345,6 +354,198 @@ def test_four_gateway_airports_assign_hub_carrier():
         if icao == "UUWW":
             assert stand.name == "Terminal A"
         if icao == "ULLI":
-            assert allocator.terminal_of(stand) in {"T1", "T1_west"}
+            assert allocator.terminal_of(stand) in {"T1", "T1_east"}
         if icao == "UUDD":
             assert allocator.terminal_of(stand) in {"main", "remote"}
+
+
+def _with_template_1301(stands, *, operations=("airline", "none", "")):
+    coded = []
+    for stand in stands:
+        ops = (stand.operations or "").strip().lower()
+        if stand.ramp_type in {"gate", "tie-down", "tie_down"} and ops in operations:
+            coded.append(replace(stand, airlines=TEMPLATE_1301))
+        else:
+            coded.append(stand)
+    return tuple(coded)
+
+
+def test_yaml_radius_and_ulli_east_group():
+    for icao in BASE_AIRPORTS:
+        item = load_stand_overrides(icao)
+        assert item is not None
+        assert item.player_radius_m == DEFAULT_PLAYER_RADIUS_M
+        assert any("*" in rule.airlines for rule in item.rules)
+    ulli = load_stand_overrides("ULLI")
+    assert "T1_east" in ulli.terminals
+    assert "T1_west" not in ulli.terminals
+    apt = _apt("ULLI")
+    t1 = [stand for stand in apt.stands if stand.name[:3].isdigit() and 101 <= int(stand.name[:3]) <= 156]
+    east = [stand for stand in apt.stands if stand.name[:3].isdigit() and 301 <= int(stand.name[:3]) <= 319]
+    assert t1 and east
+    assert sum(stand.lon for stand in east) / len(east) > sum(stand.lon for stand in t1) / len(t1)
+
+
+def test_template_1301_codes_keep_narrowbody_on_class_c_gate():
+    stands = [
+        _stand("C-gate", 55.9700, 37.4100, width="C", ramp="gate", airlines=TEMPLATE_1301),
+        _stand("E-open", 55.9720, 37.4120, width="E", ramp="tie-down",
+               equipment=("heavy", "jets")),
+        _stand("Wide F", 55.9740, 37.4140, width="F", ramp="gate",
+               equipment=("heavy",), airlines=TEMPLATE_1301),
+    ]
+    allocator = StandAllocator.from_stands("UUEE", stands, None, load_overrides=False)
+    picked = allocator.pick(airline="SBI", icao_type="A320")
+    assert picked is not None
+    assert picked.name == "C-gate"
+    assert picked.width == "C"
+
+
+def test_template_1301_on_gateway_does_not_send_unlisted_airline_to_wide_or_cargo():
+    cases = {
+        "UUEE": ("SBI", "SVR", "UTA", "AZO", "RWZ"),
+        "UUDD": ("RWZ", "PBD", "THY"),
+        "UUWW": ("AFL", "SBI", "SVR"),
+        "ULLI": ("AZO",),
+    }
+    for icao, airlines in cases.items():
+        apt = _apt(icao)
+        stands = _with_template_1301(apt.stands)
+        overrides = load_stand_overrides(icao)
+        allocator = StandAllocator.from_stands(icao, stands, overrides, load_overrides=False)
+        for airline in airlines:
+            stand = allocator.pick(airline=airline, icao_type="A320")
+            assert stand is not None, (icao, airline)
+            assert stand.width in {"C", "B", ""}, (icao, airline, stand.name, stand.width)
+            assert stand.ramp_type == "gate", (icao, airline, stand.name, stand.ramp_type)
+            assert "cargo" not in stand.name.lower()
+            assert (stand.operations or "") not in {"cargo", "general_aviation"}
+            if icao == "UUWW":
+                assert stand.name == "Terminal A"
+            if icao == "UUEE":
+                assert allocator.terminal_of(stand) in {"B", "C", "D", "F"}
+
+
+def test_matching_1301_code_still_beats_common_when_airline_is_listed():
+    stands = [
+        _stand("AFL only", 55.970, 37.410, airlines=("AFL",)),
+        _stand("Common C", 55.971, 37.411),
+        _stand("Template", 55.972, 37.412, airlines=TEMPLATE_1301),
+    ]
+    allocator = StandAllocator.from_stands("UUEE", stands, None, load_overrides=False)
+    afl = allocator.pick(airline="AFL", icao_type="A320")
+    assert afl is not None and afl.name == "AFL only"
+    sbi = allocator.pick(airline="SBI", icao_type="A320")
+    assert sbi is not None
+    assert sbi.name in {"AFL only", "Common C", "Template"}
+
+
+def test_mars_neighbors_are_mutually_exclusive():
+    apt = _apt("UUEE")
+    stands = {stand.name: stand for stand in apt.stands}
+    left, right = stands["132"], stands["132A"]
+    assert _meters(left.lat, left.lon, right.lat, right.lon) < DEFAULT_CONFLICT_RADIUS_M
+    allocator = StandAllocator.from_airport(apt)
+
+    occupied = allocator.assign_departure("dep1", airline="AFL", icao_type="A320")
+    assert occupied is not None
+    allocator.release("dep1")
+    allocator.occupy("dep1", left, reserved=False)
+    assert allocator.is_free(right) is False
+    assert allocator.holder(right) == "dep1"
+    with pytest.raises(ValueError, match="занята"):
+        allocator.occupy("dep2", right)
+    allocator.release("dep1")
+    assert allocator.is_free(right) is True
+
+    allocator.reserve("arr1", left)
+    assert allocator.is_free(right) is False
+    other = allocator.assign_arrival("arr2", airline="AFL", icao_type="A320")
+    assert other is not None
+    assert other.name != "132A"
+    assert _meters(other.lat, other.lon, left.lat, left.lon) > DEFAULT_CONFLICT_RADIUS_M
+    allocator.release("arr1")
+    allocator.release("arr2")
+
+    allocator.set_player(left.lat, left.lon, on_ground=True)
+    assert allocator.holder(left) == "player"
+    assert allocator.is_free(right) is False
+    assert allocator.holder(right) == "player"
+    picked = allocator.pick(airline="AFL", icao_type="A320")
+    assert picked is None or picked.name not in {"132", "132A"}
+
+
+def test_mars_pairs_on_real_gateway_geometry():
+    pairs = {
+        "UUEE": (("132", "132A"), ("134", "134A"), ("139", "139A")),
+        "UUDD": (("12", "12A"), ("18", "18B"), ("60", "60A")),
+        "ULLI": (("101", "101B"),),
+    }
+    for icao, names in pairs.items():
+        apt = _apt(icao)
+        by_name = {}
+        for stand in apt.stands:
+            by_name.setdefault(stand.name, stand)
+        allocator = StandAllocator.from_airport(apt)
+        for left_name, right_name in names:
+            left, right = by_name[left_name], by_name[right_name]
+            assert _meters(left.lat, left.lon, right.lat, right.lon) <= DEFAULT_CONFLICT_RADIUS_M
+            allocator.occupy("hold", left)
+            assert allocator.is_free(right) is False, (icao, left_name, right_name)
+            allocator.release("hold")
+            allocator.reserve("arr", right)
+            assert allocator.is_free(left) is False, (icao, left_name, right_name)
+            allocator.release("arr")
+
+
+def test_player_radius_does_not_block_independent_neighbor_gate():
+    assert DEFAULT_PLAYER_RADIUS_M <= 25.0
+    uuee = _apt("UUEE")
+    stands = {stand.name: stand for stand in uuee.stands}
+    gate_113, gate_114 = stands["113"], stands["114"]
+    distance = _meters(gate_113.lat, gate_113.lon, gate_114.lat, gate_114.lon)
+    assert 40.0 < distance < 55.0
+    allocator = StandAllocator.from_airport(uuee)
+    assert allocator.player_radius_m == DEFAULT_PLAYER_RADIUS_M
+    allocator.set_player(gate_113.lat, gate_113.lon, on_ground=True)
+    assert allocator.player_blocks(gate_113) is True
+    assert allocator.player_blocks(gate_114) is False
+    assert allocator.is_free(gate_114) is True
+
+    uudd = _apt("UUDD")
+    stands = {stand.name: stand for stand in uudd.stands}
+    gate_1, gate_2 = stands["1"], stands["2"]
+    allocator = StandAllocator.from_airport(uudd)
+    allocator.set_player(gate_1.lat, gate_1.lon, on_ground=True)
+    assert allocator.player_blocks(gate_2) is False
+    assert allocator.is_free(gate_2) is True
+
+
+def test_passenger_airliner_does_not_get_cargo_or_ga():
+    stands = [
+        _stand("Cargo", 55.60602, 37.27707, width="C", ramp="gate", operations="airline"),
+        _stand("GA1", 55.59858, 37.25254, width="B", ramp="tie-down",
+               operations="general_aviation", equipment=("jets", "turboprops", "props")),
+        _stand("Freight", 55.60700, 37.27800, width="C", ramp="gate", operations="cargo"),
+    ]
+    allocator = StandAllocator.from_stands("UUWW", stands, None, load_overrides=False)
+    assert allocator.pick(airline="AFL", icao_type="A320") is None
+    assert allocator.assign_arrival("afl1", airline="SBI", icao_type="A320") is None
+
+    apt = _apt("UUWW")
+    live = StandAllocator.from_airport(apt)
+    taken = []
+    while True:
+        stand = live.pick(airline="PBD", icao_type="A320")
+        if stand is None:
+            break
+        assert stand.name != "Cargo"
+        assert (stand.operations or "") != "general_aviation"
+        live.occupy(f"pbd{len(taken)}", stand)
+        taken.append(stand)
+        if len(taken) > 40:
+            break
+    leftover = live.pick(airline="AFL", icao_type="A320")
+    assert leftover is None or leftover.name != "Cargo"
+    cargo = next(stand for stand in apt.stands if stand.name == "Cargo")
+    assert live.is_free(cargo) is True

@@ -3,7 +3,7 @@
 # той же сцены шлюза. Нет номера в apt.dat — правило пропускается.
 
 icao: UUDD
-player_radius_m: 50
+player_radius_m: 25
 
 terminals:
   main:
@@ -29,3 +29,5 @@ rules:
     terminals: [main, remote]
   - airlines: [AZO, RLU, TYA]
     terminals: [pier_c, main]
+  - airlines: ["*"]
+    terminals: [main, remote, pier_g, pier_c, pier_m]

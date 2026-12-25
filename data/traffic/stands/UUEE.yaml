@@ -8,7 +8,7 @@
 # даже если в apt.dat у стоянки нет кода AFL в ряде 1301.
 
 icao: UUEE
-player_radius_m: 50
+player_radius_m: 25
 
 terminals:
   B:
@@ -38,3 +38,6 @@ rules:
     terminals: [D]
   - airlines: [THY, UAE, FDB, QTR, ASL, BRU, UZB, AHY, CCA, CSN, CES, ETD, PGT]
     terminals: [C]
+  # Остальные пассажирские компании — к пассажирским терминалам, не на Cargo/GA.
+  - airlines: ["*"]
+    terminals: [B, C, D, F]

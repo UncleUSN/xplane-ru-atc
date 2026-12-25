@@ -1,10 +1,10 @@
 # Переопределения стоянок Внуково (UUWW).
 # В apt.dat шлюза стоянки названы зоной, не номером: «Terminal A», «Cargo»,
-# «APRON 3». Пассажирские компании — терминал A; грузовой перрон и площадки
-# общего назначения остаются запасом.
+# «APRON 3». Пассажирские компании — терминал A. Грузовой перрон и площадки
+# общего назначения пассажирскому лайнеру не выдаются.
 
 icao: UUWW
-player_radius_m: 50
+player_radius_m: 25
 
 terminals:
   A:
@@ -23,4 +23,6 @@ rules:
   - airlines: [PBD, UTA, AZO, AUL, RLU, RWZ]
     terminals: [A]
   - airlines: [THY, AHY, BRU, UZB, PGT, SDM, FDB]
+    terminals: [A]
+  - airlines: ["*"]
     terminals: [A]
