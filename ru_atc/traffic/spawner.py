@@ -1,0 +1,1168 @@
+"""Появление и уход AI-бортов: предзаселение, STAR, лимит.
+
+Сессия аэропорта берёт рейсы из ``schedule.py``, стоянки — из
+``StandAllocator`` и apt.dat, воздушный путь — из CIFP (#38). Внешних
+расписаний и секторов нет.
+
+При старте на свободных стоянках уже стоят борта: часть готовится к
+вылету, часть стоит после прилёта. Стоянка игрока и радиус вокруг неё
+не занимаются. Плотность ``0`` не создаёт ни одного борта.
+
+Прилёт появляется на входной точке STAR или, если схемы нет, на прямой
+захода далеко от поля. Точка должна быть дальше порога видимости от
+игрока и не совпадать с другим бортом. Новый вылет садится на стоянку
+вне ближней зоны игрока. Вылетевший снимается после ухода за зону
+аэродрома и от игрока. Прилетевший после стоянки освобождает место,
+когда игрок не рядом.
+
+Жёсткий потолок — ``traffic.max_aircraft``. При упоре дальние борта
+за пределом видимости уступают ближайшим к игроку. Борт на ВПП, на
+прямой и прямо перед игроком не снимается.
+"""
+from __future__ import annotations
+
+import logging
+import random
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from ..airspace import bearing_deg, destination, haversine_km
+from ..navdata.parse_apt import AptAirport, AptRunway, AptStand, TaxiNetwork, parse_apt_file
+from ..navdata.taxi_route import TaxiRouter
+from ..navdata.trajectory import (
+    assemble_flight,
+    gradient_from_performance,
+    load_bundled_airport,
+    load_xplane_airport,
+    regional_variation,
+)
+from .kinematics import approach_altitude_ft, load_performance
+from .pilot import Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
+from .plugin_link import load_constants
+from .route import GroundRoute, RoutePoint
+from .schedule import (
+    ScheduleGenerator,
+    ScheduledFlight,
+    density_from_config,
+    local_seconds,
+)
+from .stands import StandAllocator, aircraft_fit, as_pilot_stand
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MAX_AIRCRAFT = 12
+MIN_MAX_AIRCRAFT = 1
+# Потолок протокола TCAS/XPMP2. Рабочий лимит сессии не выше него.
+PROTOCOL_MAX_AIRCRAFT = 63
+
+# Ближе этого к игроку борт не появляется и не снимается.
+PLAYER_CLEAR_KM = 8.0
+# Ближняя зона стоянки: новый вылет сюда не садится, если есть другая.
+STAND_NEAR_PLAYER_KM = 1.5
+# Запас между точками появления двух бортов.
+AI_CLEAR_KM = 3.0
+# Вылет снимается, когда ушёл и от поля, и от игрока.
+DESPAWN_AIRPORT_KM = 28.0
+DESPAWN_PLAYER_KM = 12.0
+# Запасной подход без STAR: первая точка далеко от порога.
+FALLBACK_SPAWN_KM = 36.0
+FALLBACK_STEP_KM = 4.0
+# Сколько секунд прилёт стоит на стоянке до оборота или снятия.
+STAND_DWELL_S = 180.0
+# Насколько заранее смотрим расписание текущего часа.
+SPAWN_LEAD_S = 90.0
+PUSHBACK_M = 45.0
+LINEUP_M = 350.0
+FINAL_M = 12000.0
+
+_PROTECTED_PHASES = frozenset({
+    PilotPhase.LINEUP,
+    PilotPhase.TAKEOFF,
+    PilotPhase.LANDING,
+    PilotPhase.APPROACH,
+})
+_DEPARTING_AIR = frozenset({
+    PilotPhase.CLIMB,
+    PilotPhase.CRUISE,
+})
+_ACTIVE_NEAR = frozenset({
+    PilotPhase.PUSHBACK,
+    PilotPhase.TAXI_OUT,
+    PilotPhase.LINEUP,
+    PilotPhase.TAKEOFF,
+    PilotPhase.LANDING,
+    PilotPhase.TAXI_IN,
+    PilotPhase.APPROACH,
+})
+
+
+def clamp_max_aircraft(value) -> int:
+    """Лимит одновременных бортов. Кривое значение — снова ``12``."""
+    ceiling = _protocol_ceiling()
+    if isinstance(value, bool) or value is None:
+        return min(DEFAULT_MAX_AIRCRAFT, ceiling)
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return min(DEFAULT_MAX_AIRCRAFT, ceiling)
+    if number < MIN_MAX_AIRCRAFT:
+        return MIN_MAX_AIRCRAFT
+    return min(number, ceiling)
+
+
+def max_aircraft_from_config(cfg: dict | None) -> int:
+    traffic = (cfg or {}).get("traffic") if isinstance(cfg, dict) else None
+    if not isinstance(traffic, dict):
+        return clamp_max_aircraft(DEFAULT_MAX_AIRCRAFT)
+    return clamp_max_aircraft(traffic.get("max_aircraft", DEFAULT_MAX_AIRCRAFT))
+
+
+def _protocol_ceiling() -> int:
+    try:
+        return int(load_constants()["max_aircraft"])
+    except Exception:
+        return PROTOCOL_MAX_AIRCRAFT
+
+
+@dataclass
+class _Track:
+    """Служебные поля живого борта сессии."""
+
+    ident: str
+    kind: str
+    flight: ScheduledFlight | None = None
+    parked_s: float = 0.0
+    static: bool = False
+
+
+@dataclass
+class TrafficSpawner:
+    """Сессия одного аэропорта: предзаселение, спавн, уход и лимит."""
+
+    manager: object
+    airport: AptAirport
+    stands: StandAllocator
+    schedule: ScheduleGenerator
+    max_aircraft: int = DEFAULT_MAX_AIRCRAFT
+    seed: int | None = None
+    cifp: tuple | None = None
+    taxi_router: TaxiRouter | None = None
+    auto_clear: bool = True
+    player_clear_km: float = PLAYER_CLEAR_KM
+    stand_dwell_s: float = STAND_DWELL_S
+    _rng: random.Random = field(init=False)
+    _tracks: dict[str, _Track] = field(default_factory=dict)
+    _pending: list[ScheduledFlight] = field(default_factory=list)
+    _seen: set[str] = field(default_factory=set)
+    _started: bool = False
+    _local_time_sec: float = 8.0 * 3600.0
+    _player_lat: float | None = None
+    _player_lon: float | None = None
+    _player_on_ground: bool = True
+    _hour_loaded: int | None = None
+    _modes: set[int] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.max_aircraft = clamp_max_aircraft(self.max_aircraft)
+        self._rng = random.Random(self.seed)
+        if self.taxi_router is None and self.airport.taxi_nodes:
+            self.taxi_router = TaxiRouter.from_airport(self.airport)
+        if self.manager.stands is None:
+            self.manager.stands = self.stands
+        self.manager.separation.set_taxi_network(
+            TaxiNetwork.from_airport(self.airport) if self.airport.taxi_nodes else None,
+        )
+
+    @classmethod
+    def for_airport(
+        cls,
+        manager,
+        airport: AptAirport,
+        *,
+        traffic: dict | None = None,
+        seed: int | None = None,
+        cifp=None,
+        load_cifp: bool = True,
+        cfg: dict | None = None,
+        auto_clear: bool = True,
+    ) -> "TrafficSpawner":
+        """Собрать сессию по apt.dat аэропорта и конфигу трафика."""
+        icao = str(airport.icao or "").strip().upper()
+        density = density_from_config({"traffic": traffic} if traffic is not None else cfg)
+        stands = StandAllocator.from_airport(airport)
+        schedule = ScheduleGenerator(icao, seed=seed, density_percent=density)
+        loaded = cifp
+        if loaded is None and load_cifp:
+            loaded = load_cifp_for(icao, cfg)
+        limit = max_aircraft_from_config({"traffic": traffic} if traffic is not None else cfg)
+        return cls(
+            manager=manager,
+            airport=airport,
+            stands=stands,
+            schedule=schedule,
+            max_aircraft=limit,
+            seed=seed,
+            cifp=loaded,
+            auto_clear=auto_clear,
+        )
+
+    def set_player(self, lat: float | None, lon: float | None, *, on_ground: bool = True) -> None:
+        """Позиция игрока. Стоянки на земле занимает ``StandAllocator``."""
+        if lat is None or lon is None:
+            self._player_lat = None
+            self._player_lon = None
+            self.stands.set_player(None, None, on_ground=False)
+            return
+        self._player_lat = float(lat)
+        self._player_lon = float(lon)
+        self._player_on_ground = bool(on_ground)
+        self.stands.set_player(self._player_lat, self._player_lon, on_ground=self._player_on_ground)
+
+    def set_local_time(self, local_time_sec: float | None = None, *, zulu_time_sec: float | None = None) -> None:
+        if local_time_sec is None and zulu_time_sec is None:
+            return
+        self._local_time_sec = local_seconds(
+            local_time_sec=local_time_sec,
+            zulu_time_sec=zulu_time_sec,
+            utc_offset_hours=self.schedule.profile.utc_offset_hours,
+        )
+
+    def start_session(
+        self,
+        *,
+        player_lat: float | None = None,
+        player_lon: float | None = None,
+        player_on_ground: bool = True,
+        local_time_sec: float | None = None,
+        zulu_time_sec: float | None = None,
+    ) -> tuple[Pilot, ...]:
+        """Предзаселение стоянок и уже подходящих к STAR прилётов."""
+        self.set_player(player_lat, player_lon, on_ground=player_on_ground)
+        self.set_local_time(local_time_sec, zulu_time_sec=zulu_time_sec)
+        self._started = True
+        if self.schedule.density_percent <= 0:
+            return ()
+        self._ensure_schedule()
+        self._prefill_stands()
+        self._spawn_due(include_inbound=True)
+        return tuple(self.manager.pilots())
+
+    def after_tick(self, dt: float) -> None:
+        """После шага менеджера: стоянка, уход, новые рейсы, лимит."""
+        if not self._started:
+            return
+        step = max(0.0, float(dt))
+        self._age_parked(step)
+        self._release_arrived()
+        self._despawn_departed()
+        if self.schedule.density_percent <= 0:
+            return
+        self._ensure_schedule()
+        self._spawn_due(include_inbound=False)
+        self._enforce_limit()
+
+    def snapshot_idents(self) -> tuple[str, ...]:
+        return tuple(sorted(pilot.plan.ident for pilot in self.manager.pilots()))
+
+    def _ensure_schedule(self) -> None:
+        hour = int(self._local_time_sec // 3600) % 24
+        if self._hour_loaded == hour:
+            return
+        window = self.schedule.generate_window(hour, hours=2)
+        for flight in window:
+            key = f"{flight.kind}:{flight.callsign}:{int(flight.scheduled_sec)}"
+            if key in self._seen:
+                continue
+            self._seen.add(key)
+            self._pending.append(flight)
+        self._pending.sort(key=lambda item: (item.scheduled_sec, item.callsign))
+        self._hour_loaded = hour
+
+    def _prefill_stands(self) -> None:
+        intensity = self.schedule.intensity(local_time_sec=self._local_time_sec)
+        if intensity.movements_per_hour <= 0.0:
+            target = 0
+        else:
+            target = int(round(intensity.movements_per_hour * 0.30))
+            target = max(1, target)
+        # Часть слотов оставляем прилётам на STAR и новым вылетам.
+        stand_cap = max(1, int(self.max_aircraft * 0.6))
+        target = min(target, stand_cap, max(0, len(self.airport.stands)))
+        departures = [item for item in self._pending if item.kind == "departure"]
+        arrivals = [item for item in self._pending if item.kind == "arrival"]
+        placed = 0
+        # Сначала готовящиеся к вылету, затем статичные после прилёта.
+        for flight in departures:
+            if placed >= target:
+                break
+            if self._spawn_departure(flight, prefer_far=False, parked=True):
+                placed += 1
+                self._drop_pending(flight)
+        static_need = max(0, target - placed)
+        hour = int(self._local_time_sec // 3600) % 24
+        static_pool = arrivals or list(self.schedule.generate_hour(hour))
+        index = 0
+        while placed < target and static_need > 0 and index < max(8, static_need * 3):
+            flight = static_pool[index % len(static_pool)] if static_pool else None
+            index += 1
+            if flight is None:
+                break
+            fake = replace(flight, kind="arrival", ident=f"{flight.ident}s{index}",
+                           callsign=_static_callsign(flight, index, self._rng))
+            if self._spawn_static(fake):
+                placed += 1
+                static_need -= 1
+
+    def _spawn_due(self, *, include_inbound: bool) -> None:
+        now = self._local_time_sec
+        due: list[ScheduledFlight] = []
+        kept: list[ScheduledFlight] = []
+        for flight in self._pending:
+            lead = SPAWN_LEAD_S if flight.kind == "arrival" else 0.0
+            ready = flight.scheduled_sec <= now + lead
+            inbound = include_inbound and flight.kind == "arrival" and flight.scheduled_sec <= now + 600.0
+            if ready or inbound:
+                due.append(flight)
+            else:
+                kept.append(flight)
+        self._pending = kept
+        for flight in due:
+            spawned = False
+            if flight.kind == "arrival":
+                spawned = self._spawn_arrival(flight)
+            else:
+                spawned = self._spawn_departure(flight, prefer_far=True, parked=True)
+            if not spawned:
+                self._pending.append(flight)
+        self._pending.sort(key=lambda item: (item.scheduled_sec, item.callsign))
+
+    def _spawn_arrival(self, flight: ScheduledFlight) -> bool:
+        if not self._admit(flight, airborne=True):
+            return False
+        plan_bits = self._arrival_geometry(flight)
+        if plan_bits is None:
+            return False
+        stand = self.stands.assign_arrival(
+            flight.ident, airline=flight.airline, icao_type=flight.icao_type, reserve=True,
+        )
+        if stand is None:
+            return False
+        plan = self._build_plan(flight, dep_stand=stand, arr_stand=stand, **plan_bits)
+        if plan is None:
+            self.stands.release(flight.ident)
+            return False
+        start = plan_bits["spawn"]
+        if not self._air_spawn_clear(start[0], start[1]):
+            self.stands.release(flight.ident)
+            return False
+        return self._add_pilot(plan, PilotPhase.DESCENT, flight, kind="arrival")
+
+    def _spawn_departure(self, flight: ScheduledFlight, *, prefer_far: bool, parked: bool) -> bool:
+        if not self._admit(flight, airborne=False):
+            return False
+        stand = self._pick_departure_stand(flight, prefer_far=prefer_far)
+        if stand is None:
+            return False
+        arrival = stand
+        plan = self._build_plan(
+            flight, dep_stand=stand, arr_stand=arrival,
+            **self._departure_geometry(flight),
+        )
+        if plan is None:
+            self.stands.release(flight.ident)
+            return False
+        if not self._stand_clear_of_player(stand):
+            self.stands.release(flight.ident)
+            return False
+        phase = PilotPhase.PARKED if parked else PilotPhase.PARKED
+        return self._add_pilot(plan, phase, flight, kind="departure")
+
+    def _spawn_static(self, flight: ScheduledFlight) -> bool:
+        if self._count() >= self.max_aircraft:
+            return False
+        ident = _ident_of(flight)
+        if ident in {pilot.plan.ident for pilot in self.manager.pilots()}:
+            return False
+        stand = self.stands.assign_arrival(
+            ident, airline=flight.airline, icao_type=flight.icao_type, reserve=False,
+        )
+        if stand is None:
+            return False
+        if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
+            return False
+        plan = self._build_plan(
+            replace(flight, ident=ident, callsign=flight.callsign),
+            dep_stand=stand, arr_stand=stand,
+            **self._departure_geometry(flight),
+        )
+        if plan is None:
+            self.stands.release(ident)
+            return False
+        return self._add_pilot(plan, PilotPhase.ARRIVED, flight, kind="static", static=True)
+
+    def _add_pilot(
+        self,
+        plan: PilotPlan,
+        phase: PilotPhase,
+        flight: ScheduledFlight,
+        *,
+        kind: str,
+        static: bool = False,
+    ) -> bool:
+        try:
+            performance = load_performance().get(plan.icao_type)
+            pilot = Pilot(plan, performance, phase=phase, auto_clear=self.auto_clear and not static)
+            self.manager.add(pilot)
+        except (ValueError, RuntimeError, KeyError):
+            log.info("борт %s не встал в сессию", plan.ident)
+            self.stands.release(plan.ident)
+            return False
+        self._tracks[plan.ident] = _Track(plan.ident, kind, flight, static=static)
+        return True
+
+    def _admit(self, flight: ScheduledFlight, *, airborne: bool) -> bool:
+        ident = _ident_of(flight)
+        live = {pilot.plan.ident for pilot in self.manager.pilots()}
+        if ident in live:
+            return False
+        if self._count() < self.max_aircraft:
+            return True
+        victim = self._farthest_disposable()
+        if victim is None:
+            return False
+        if airborne:
+            # Новый дальний прилёт не вытесняет более близкий борт.
+            spawn = self._guess_arrival_point(flight)
+            if spawn is not None and self._player_lat is not None:
+                new_d = haversine_km(self._player_lat, self._player_lon, spawn[0], spawn[1])
+                old = self._pilot(victim)
+                if old is not None:
+                    old_d = haversine_km(
+                        self._player_lat, self._player_lon, old.state.lat, old.state.lon,
+                    )
+                    if new_d >= old_d:
+                        return False
+        self.manager.remove(victim)
+        self._tracks.pop(victim, None)
+        return self._count() < self.max_aircraft
+
+    def _enforce_limit(self) -> None:
+        while self._count() > self.max_aircraft:
+            victim = self._farthest_disposable()
+            if victim is None:
+                break
+            self.manager.remove(victim)
+            self._tracks.pop(victim, None)
+
+    def _age_parked(self, dt: float) -> None:
+        for pilot in self.manager.pilots():
+            track = self._tracks.get(pilot.plan.ident)
+            if track is None:
+                continue
+            if pilot.phase is PilotPhase.ARRIVED:
+                track.parked_s += dt
+
+    def _release_arrived(self) -> None:
+        for pilot in list(self.manager.pilots()):
+            if pilot.phase is not PilotPhase.ARRIVED:
+                continue
+            track = self._tracks.get(pilot.plan.ident)
+            dwell = track.parked_s if track is not None else self.stand_dwell_s
+            if dwell < self.stand_dwell_s:
+                continue
+            if self._near_player(pilot.state.lat, pilot.state.lon, self.stand_near_player_km()):
+                continue
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
+
+    def stand_near_player_km(self) -> float:
+        return STAND_NEAR_PLAYER_KM
+
+    def _despawn_departed(self) -> None:
+        airport_lat, airport_lon = self._airport_point()
+        for pilot in list(self.manager.pilots()):
+            if pilot.phase not in _DEPARTING_AIR:
+                continue
+            if self._protected(pilot):
+                continue
+            dist_airport = haversine_km(airport_lat, airport_lon, pilot.state.lat, pilot.state.lon)
+            if dist_airport < DESPAWN_AIRPORT_KM:
+                continue
+            if self._player_lat is not None:
+                dist_player = haversine_km(
+                    self._player_lat, self._player_lon, pilot.state.lat, pilot.state.lon,
+                )
+                if dist_player < DESPAWN_PLAYER_KM:
+                    continue
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
+
+    def _protected(self, pilot: Pilot) -> bool:
+        if pilot.phase in _PROTECTED_PHASES:
+            return True
+        if pilot.phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING):
+            return True
+        if self._on_runway_or_final(pilot):
+            return True
+        if self._player_lat is None:
+            return False
+        dist = haversine_km(self._player_lat, self._player_lon, pilot.state.lat, pilot.state.lon)
+        if dist <= self.player_clear_km:
+            return True
+        return False
+
+    def _on_runway_or_final(self, pilot: Pilot) -> bool:
+        if pilot.phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING):
+            return True
+        if pilot.phase is PilotPhase.APPROACH:
+            return True
+        runway = pilot.plan.arrival_runway
+        dist_m = haversine_km(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon) * 1000.0
+        if dist_m <= 4000.0 and not pilot.state.on_ground:
+            inbound = bearing_deg(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+            if abs(((inbound - runway.heading_deg + 540.0) % 360.0) - 180.0) < 35.0:
+                return True
+        return False
+
+    def _farthest_disposable(self) -> str | None:
+        ranked: list[tuple[float, int, str]] = []
+        for pilot in self.manager.pilots():
+            if self._protected(pilot):
+                continue
+            if pilot.phase in _ACTIVE_NEAR and self._near_player(
+                pilot.state.lat, pilot.state.lon, self.player_clear_km,
+            ):
+                continue
+            if self._player_lat is None:
+                dist = haversine_km(*self._airport_point(), pilot.state.lat, pilot.state.lon)
+            else:
+                dist = haversine_km(
+                    self._player_lat, self._player_lon, pilot.state.lat, pilot.state.lon,
+                )
+            if dist < self.player_clear_km:
+                continue
+            # Дальше и менее активный — раньше на снятие.
+            busy = 1 if pilot.phase in _ACTIVE_NEAR else 0
+            ranked.append((dist, -busy, pilot.plan.ident))
+        if not ranked:
+            return None
+        ranked.sort(reverse=True)
+        return ranked[0][2]
+
+    def _pick_departure_stand(self, flight: ScheduledFlight, *, prefer_far: bool) -> AptStand | None:
+        ident = _ident_of(flight)
+        stand = self.stands.assign_departure(
+            ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
+        )
+        if stand is None:
+            return None
+        if not prefer_far or self._player_lat is None or not self._player_on_ground:
+            if self._stand_clear_of_player(stand):
+                return stand
+            self.stands.release(ident)
+            return None
+        if self._stand_far_enough(stand):
+            return stand
+        # Ближняя стоянка занята игроком по смыслу зоны — ищем дальше.
+        self.stands.release(ident)
+        width, equipment = aircraft_fit(flight.icao_type)
+        far = []
+        for item in self.stands.stands:
+            if not self.stands.is_free(item):
+                continue
+            if not self._stand_far_enough(item):
+                continue
+            far.append(item)
+        far.sort(key=lambda item: -haversine_km(
+            self._player_lat, self._player_lon, item.lat, item.lon,
+        ))
+        for item in far:
+            try:
+                self.stands.occupy(ident, item, reserved=False)
+                return item
+            except ValueError:
+                continue
+        # Нет дальней — обычный выбор, лишь бы не стоянка игрока.
+        stand = self.stands.assign_departure(
+            ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
+        )
+        if stand is None or not self._stand_clear_of_player(stand):
+            if stand is not None:
+                self.stands.release(ident)
+            return None
+        return stand
+
+    def _stand_clear_of_player(self, stand: AptStand) -> bool:
+        if self.stands.player_blocks(stand):
+            return False
+        if self._player_lat is None or not self._player_on_ground:
+            return True
+        return haversine_km(self._player_lat, self._player_lon, stand.lat, stand.lon) * 1000.0 > (
+            self.stands.player_radius_m
+        )
+
+    def _stand_far_enough(self, stand: AptStand) -> bool:
+        if not self._stand_clear_of_player(stand):
+            return False
+        if self._player_lat is None:
+            return True
+        return haversine_km(self._player_lat, self._player_lon, stand.lat, stand.lon) >= STAND_NEAR_PLAYER_KM
+
+    def _air_spawn_clear(self, lat: float, lon: float) -> bool:
+        if self._player_lat is not None:
+            if haversine_km(self._player_lat, self._player_lon, lat, lon) < self.player_clear_km:
+                return False
+        for pilot in self.manager.pilots():
+            if haversine_km(pilot.state.lat, pilot.state.lon, lat, lon) < AI_CLEAR_KM:
+                return False
+        return True
+
+    def _near_player(self, lat: float, lon: float, radius_km: float) -> bool:
+        if self._player_lat is None:
+            return False
+        return haversine_km(self._player_lat, self._player_lon, lat, lon) < radius_km
+
+    def _count(self) -> int:
+        return len(self.manager.pilots())
+
+    def _pilot(self, ident: str) -> Pilot | None:
+        for pilot in self.manager.pilots():
+            if pilot.plan.ident == ident:
+                return pilot
+        return None
+
+    def _drop_pending(self, flight: ScheduledFlight) -> None:
+        self._pending = [item for item in self._pending if item is not flight and item.ident != flight.ident]
+
+    def _airport_point(self) -> tuple[float, float]:
+        if self.airport.lat is not None and self.airport.lon is not None:
+            return float(self.airport.lat), float(self.airport.lon)
+        if self.airport.runways:
+            return self.airport.runways[0].lat, self.airport.runways[0].lon
+        if self.airport.stands:
+            return self.airport.stands[0].lat, self.airport.stands[0].lon
+        return 0.0, 0.0
+
+    def _arrival_geometry(self, flight: ScheduledFlight) -> dict | None:
+        runway = self._pick_runway(arrival=True)
+        if runway is None:
+            return None
+        descent, approach, missed, star_name, approach_name, tch = self._cifp_arrival(
+            runway, flight.approach_bearing_deg,
+        )
+        spawn = self._choose_spawn_point(descent, runway, flight.approach_bearing_deg)
+        if spawn is None:
+            return None
+        descent = _trim_descent(descent, spawn)
+        if len(descent) < 1:
+            return None
+        return {
+            "runway_arr": runway,
+            "runway_dep": self._pick_runway(arrival=False) or runway,
+            "descent": descent,
+            "approach": approach,
+            "missed": missed,
+            "star_name": star_name,
+            "approach_name": approach_name,
+            "tch_ft": tch,
+            "spawn": spawn,
+            "climb": (),
+            "cruise": (),
+            "sid_name": "",
+        }
+
+    def _departure_geometry(self, flight: ScheduledFlight) -> dict:
+        dep = self._pick_runway(arrival=False)
+        arr = self._pick_runway(arrival=True) or dep
+        climb, cruise, sid_name = self._cifp_departure(dep, flight.approach_bearing_deg)
+        if not climb:
+            climb = _fallback_climb(dep, flight.approach_bearing_deg, self.airport.elev_ft)
+        if not cruise:
+            cruise = _fallback_cruise(dep, flight.approach_bearing_deg, self.airport.elev_ft)
+        descent, approach, missed, star_name, approach_name, tch = ((), (), (), "", "", 50.0)
+        if arr is not None:
+            descent, approach, missed, star_name, approach_name, tch = self._cifp_arrival(
+                arr, flight.approach_bearing_deg,
+            )
+            if not descent:
+                descent = _fallback_descent(arr, flight.approach_bearing_deg, self.airport.elev_ft)
+            if not approach:
+                approach = _fallback_approach(arr)
+        return {
+            "runway_arr": arr or dep,
+            "runway_dep": dep,
+            "descent": descent,
+            "approach": approach,
+            "missed": missed,
+            "star_name": star_name,
+            "approach_name": approach_name,
+            "tch_ft": tch,
+            "spawn": None,
+            "climb": climb,
+            "cruise": cruise,
+            "sid_name": sid_name,
+        }
+
+    def _choose_spawn_point(
+        self,
+        descent: tuple[RoutePoint, ...],
+        runway: Runway,
+        inbound_bearing: float,
+    ) -> tuple[float, float, float] | None:
+        origin = self._airport_point()
+        if descent:
+            # Идём по схеме от входа: первая дальняя и свободная точка.
+            for point in descent:
+                alt = float(point.alt_ft) if point.alt_ft is not None else runway.elevation_ft + 8000.0
+                if haversine_km(origin[0], origin[1], point.lat, point.lon) < 12.0:
+                    continue
+                if self._air_spawn_clear(point.lat, point.lon):
+                    return point.lat, point.lon, alt
+        # Нет STAR или вход закрыт игроком — запасная прямая дальше от поля.
+        for extra in (0.0, 12.0, 20.0):
+            for lat, lon, alt in self._fallback_spawn_points(runway, inbound_bearing, extra_km=extra):
+                if self._air_spawn_clear(lat, lon):
+                    return lat, lon, alt
+        return None
+
+    def _fallback_spawn_points(
+        self, runway: Runway, inbound_bearing: float, extra_km: float = 0.0,
+    ) -> list[tuple[float, float, float]]:
+        found = []
+        dist = FALLBACK_SPAWN_KM + extra_km
+        while dist >= 14.0:
+            lat, lon = destination(runway.lat, runway.lon, inbound_bearing % 360.0, dist)
+            alt = runway.elevation_ft + 7000.0 + dist * 80.0
+            found.append((lat, lon, alt))
+            dist -= FALLBACK_STEP_KM
+        return found
+
+    def _guess_arrival_point(self, flight: ScheduledFlight) -> tuple[float, float] | None:
+        runway = self._pick_runway(arrival=True)
+        if runway is None:
+            return None
+        descent, *_rest = self._cifp_arrival(runway, flight.approach_bearing_deg)
+        spawn = self._choose_spawn_point(descent, runway, flight.approach_bearing_deg)
+        if spawn is None:
+            return None
+        return spawn[0], spawn[1]
+
+    def _cifp_arrival(self, runway: Runway, inbound_bearing: float):
+        empty = ((), (), (), "", "", 50.0)
+        if not self.cifp:
+            return empty
+        legs, fixes, runways = self.cifp
+        try:
+            trajectory = assemble_flight(
+                departure_airport=self.airport.icao,
+                arrival_airport=self.airport.icao,
+                departure_runway=runway.name,
+                arrival_runway=runway.name,
+                departure_legs=legs,
+                arrival_legs=legs,
+                fixes=fixes,
+                runways=runways,
+                inbound_deg=inbound_bearing,
+                mag_var_deg=regional_variation(
+                    self.airport.lat, self.airport.lon, self.airport.icao,
+                ),
+            )
+        except Exception:
+            log.info("%s: STAR для %s не собрался", self.airport.icao, runway.name)
+            return empty
+        descent = tuple(trajectory.descent)
+        approach = tuple(trajectory.approach)
+        if not descent and not trajectory.star_name:
+            return empty
+        if not descent:
+            descent = _fallback_descent(runway, inbound_bearing, self.airport.elev_ft)
+        if not approach:
+            approach = _fallback_approach(runway)
+        return (
+            descent, approach, tuple(trajectory.missed),
+            trajectory.star_name, trajectory.approach_name, trajectory.tch_ft,
+        )
+
+    def _cifp_departure(self, runway: Runway | None, outbound_bearing: float):
+        if runway is None or not self.cifp:
+            return (), (), ""
+        legs, fixes, runways = self.cifp
+        gradient = None
+        try:
+            gradient = gradient_from_performance(load_performance().get("A320"))
+        except (OSError, ValueError, KeyError):
+            gradient = None
+        try:
+            trajectory = assemble_flight(
+                departure_airport=self.airport.icao,
+                arrival_airport=self.airport.icao,
+                departure_runway=runway.name,
+                arrival_runway=runway.name,
+                departure_legs=legs,
+                arrival_legs=legs,
+                fixes=fixes,
+                runways=runways,
+                outbound_deg=outbound_bearing,
+                mag_var_deg=regional_variation(
+                    self.airport.lat, self.airport.lon, self.airport.icao,
+                ),
+                climb_gradient=gradient,
+            )
+        except Exception:
+            return (), (), ""
+        return tuple(trajectory.climb), tuple(trajectory.cruise), trajectory.sid_name
+
+    def _pick_runway(self, *, arrival: bool) -> Runway | None:
+        ends = list(self.airport.runways)
+        cifp_idents = set()
+        if self.cifp:
+            cifp_idents = {ident for (_icao, ident) in self.cifp[2]}
+        chosen = None
+        if cifp_idents:
+            for item in ends:
+                if item.ident in cifp_idents:
+                    chosen = item
+                    break
+            if chosen is None:
+                ident = sorted(cifp_idents)[0]
+                end = self.cifp[2].get((self.airport.icao, ident))
+                if end is not None:
+                    return Runway(end.ident, end.lat, end.lon, end.heading_deg, end.elevation_ft, end.tch_ft)
+        if chosen is None and ends:
+            chosen = ends[0]
+        if chosen is None:
+            return None
+        tch = 50.0
+        if self.cifp:
+            end = self.cifp[2].get((self.airport.icao, chosen.ident))
+            if end is not None:
+                tch = end.tch_ft
+        return Runway(
+            chosen.ident, chosen.lat, chosen.lon, chosen.heading_true,
+            float(self.airport.elev_ft or 0.0), tch,
+        )
+
+    def _build_plan(
+        self,
+        flight: ScheduledFlight,
+        *,
+        dep_stand: AptStand,
+        arr_stand: AptStand,
+        runway_arr: Runway | None,
+        runway_dep: Runway | None,
+        descent,
+        approach,
+        missed,
+        star_name: str,
+        approach_name: str,
+        tch_ft: float,
+        spawn,
+        climb,
+        cruise,
+        sid_name: str,
+    ) -> PilotPlan | None:
+        if runway_dep is None or runway_arr is None:
+            return None
+        ident = _ident_of(flight)
+        callsign = _callsign_of(flight)
+        dep_pilot = as_pilot_stand(dep_stand)
+        arr_pilot = as_pilot_stand(arr_stand)
+        taxi_out, pushback, lineup = self._taxi_out(dep_stand, runway_dep)
+        taxi_in = self._taxi_in(arr_stand, runway_arr)
+        if not climb:
+            climb = _fallback_climb(runway_dep, flight.approach_bearing_deg, self.airport.elev_ft)
+        if not cruise:
+            cruise = _fallback_cruise(runway_dep, flight.approach_bearing_deg, self.airport.elev_ft)
+        if not descent:
+            descent = _fallback_descent(runway_arr, flight.approach_bearing_deg, self.airport.elev_ft)
+        if spawn is not None:
+            descent = _trim_descent(tuple(descent), spawn)
+        if not approach:
+            approach = _fallback_approach(runway_arr)
+        cruise_alt = max(
+            float(self.airport.elev_ft or 0.0) + 3000.0,
+            max((point.alt_ft or 0.0) for point in cruise) if cruise else 0.0,
+            7000.0,
+        )
+        try:
+            plan = PilotPlan(
+                ident=ident,
+                icao_type=flight.icao_type,
+                callsign=callsign,
+                airline=flight.airline if len(flight.airline) == 3 else None,
+                mode_s=self._mode_s(ident),
+                elevation_ft=float(self.airport.elev_ft or runway_dep.elevation_ft),
+                stand=dep_pilot,
+                arrival_stand=arr_pilot,
+                departure_runway=runway_dep,
+                arrival_runway=replace(runway_arr, tch_ft=tch_ft),
+                pushback=pushback,
+                taxi_out=taxi_out,
+                lineup=lineup,
+                climb=tuple(climb),
+                cruise_alt_ft=cruise_alt,
+                cruise=tuple(cruise),
+                descent=tuple(descent),
+                approach=tuple(approach),
+                taxi_in=taxi_in,
+                missed=tuple(missed),
+                sid_name=sid_name,
+                star_name=star_name,
+                approach_name=approach_name,
+                departure_airport=flight.origin or self.airport.icao,
+                arrival_airport=flight.destination or self.airport.icao,
+                ready_s=1.0 + self._rng.uniform(0.0, 8.0),
+            )
+        except ValueError:
+            log.info("план борта %s не собрался", ident)
+            return None
+        return self._with_taxi(plan, dep_stand, arr_stand, runway_dep, runway_arr)
+
+    def _with_taxi(
+        self,
+        plan: PilotPlan,
+        dep_stand: AptStand,
+        arr_stand: AptStand,
+        runway_dep: Runway,
+        runway_arr: Runway,
+    ) -> PilotPlan:
+        router = self.taxi_router
+        if router is None:
+            return plan
+        width, _equipment = aircraft_fit(plan.icao_type)
+        departure = None
+        arrival = None
+        try:
+            departure = router.to_runway(dep_stand, runway_dep.name, width=width)
+        except Exception:
+            departure = None
+        start = _nearest_node(self.airport, runway_arr.lat, runway_arr.lon)
+        if start is not None:
+            try:
+                arrival = router.to_stand(
+                    start, arr_stand, width=width, arrival_runway=runway_arr.name,
+                )
+            except Exception:
+                arrival = None
+        try:
+            return with_taxi_routes(plan, departure=departure, arrival=arrival)
+        except ValueError:
+            return plan
+
+    def _taxi_out(self, stand: AptStand, runway: Runway):
+        push_lat, push_lon = destination(
+            stand.lat, stand.lon, (stand.heading + 180.0) % 360.0, PUSHBACK_M / 1000.0,
+        )
+        hold_lat, hold_lon = destination(
+            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, 0.08,
+        )
+        lineup_lat, lineup_lon = destination(
+            runway.lat, runway.lon, runway.heading_deg, LINEUP_M / 1000.0,
+        )
+        pushback = GroundRoute((RoutePoint(push_lat, push_lon, "pushback"),))
+        taxi = GroundRoute(
+            (RoutePoint(hold_lat, hold_lon, runway.name),),
+            (RoutePoint(hold_lat, hold_lon, runway.name),),
+        )
+        lineup = RoutePoint(lineup_lat, lineup_lon, "lineup")
+        return taxi, pushback, lineup
+
+    def _taxi_in(self, stand: AptStand, runway: Runway) -> GroundRoute:
+        exit_lat, exit_lon = destination(
+            runway.lat, runway.lon, runway.heading_deg, 1.6,
+        )
+        return GroundRoute((
+            RoutePoint(exit_lat, exit_lon, "exit"),
+            RoutePoint(stand.lat, stand.lon, stand.name),
+        ))
+
+    def _mode_s(self, ident: str) -> int:
+        mix = 17 if self.seed is None else int(self.seed) & 0xFFFFFFFF
+        for index, char in enumerate(ident):
+            mix = (mix * 33 + ord(char) + index) & 0xFFFFFFFF
+        value = (mix % 16777214) + 1
+        while value in self._modes:
+            value = 1 if value >= 16777215 else value + 1
+        self._modes.add(value)
+        return value
+
+
+def load_cifp_for(icao: str, cfg: dict | None = None):
+    """CIFP установки X-Plane, иначе учебный комплект репозитория."""
+    code = str(icao or "").strip().upper()
+    if cfg:
+        try:
+            from ..xplane_install import resolve_xplane_root
+            root, _notes = resolve_xplane_root(
+                str((cfg.get("navdata") or {}).get("xplane_path") or ""),
+                str((cfg.get("flight_plan_import") or {}).get("xplane_path") or ""),
+            )
+            if root is not None:
+                loaded = load_xplane_airport(Path(root), code)
+                if loaded is not None:
+                    return loaded
+        except Exception:
+            log.info("%s: живой CIFP не прочитан", code)
+    try:
+        return load_bundled_airport(code)
+    except Exception:
+        return None
+
+
+def airport_from_nav(nav, icao: str) -> AptAirport | None:
+    """Аэродром из кэша навданных: полосы, сеть руления и стоянки apt.dat."""
+    if nav is None:
+        return None
+    code = str(icao or "").strip().upper()
+    row = nav.airport(code) if hasattr(nav, "airport") else None
+    network = nav.taxi_network(code) if hasattr(nav, "taxi_network") else None
+    rows = list(nav.runways(code) if hasattr(nav, "runways") else ())
+    if row is None and network is None and not rows:
+        return None
+    runways = _runways_from_cache(rows)
+    stands = list(network.stands) if network is not None else []
+    nodes = list(network.nodes.values()) if network is not None else []
+    edges = list(network.edges) if network is not None else []
+    lat = float(row["lat"]) if row is not None and row["lat"] is not None else None
+    lon = float(row["lon"]) if row is not None and row["lon"] is not None else None
+    elev = float(row["elev_ft"] or 0.0) if row is not None else 0.0
+    name = str(row["name"] or code) if row is not None else code
+    return AptAirport(
+        icao=code, name=name, elev_ft=elev, lat=lat, lon=lon,
+        runways=runways, stands=stands, taxi_nodes=nodes, taxi_edges=edges,
+    )
+
+
+def airport_from_apt_file(path, icao: str) -> AptAirport | None:
+    code = str(icao or "").strip().upper()
+    try:
+        for airport in parse_apt_file(path):
+            if airport.icao == code:
+                return airport
+    except OSError:
+        return None
+    return None
+
+
+def _runways_from_cache(rows) -> list[AptRunway]:
+    by_ident = {}
+    for row in rows:
+        ident = str(row["ident"] if not hasattr(row, "ident") else row.ident).strip().upper()
+        if ident:
+            by_ident[ident] = row
+    found = []
+    for ident, row in by_ident.items():
+        opposite = str(
+            (row["opposite"] if not hasattr(row, "opposite") else row.opposite) or ""
+        ).strip().upper()
+        other = by_ident.get(opposite)
+        lat = float(row["lat"] if not hasattr(row, "lat") else row.lat)
+        lon = float(row["lon"] if not hasattr(row, "lon") else row.lon)
+        heading = float(
+            (row["heading_true"] if not hasattr(row, "heading_true") else row.heading_true) or 0.0
+        )
+        length = float(
+            (row["length_m"] if not hasattr(row, "length_m") else row.length_m) or 3000.0
+        )
+        if other is not None:
+            olat = float(other["lat"] if not hasattr(other, "lat") else other.lat)
+            olon = float(other["lon"] if not hasattr(other, "lon") else other.lon)
+        else:
+            olat, olon = destination(lat, lon, (heading + 180.0) % 360.0, length / 1000.0)
+        found.append(AptRunway(ident, lat, lon, opposite, olat, olon, heading, length))
+    return found
+
+
+def _ident_of(flight: ScheduledFlight) -> str:
+    raw = str(flight.ident or flight.callsign or "").strip().lower()
+    cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in "_-")
+    return (cleaned or "ai")[:32]
+
+
+def _callsign_of(flight: ScheduledFlight) -> str:
+    raw = str(flight.callsign or "").strip().upper()
+    cleaned = "".join(ch for ch in raw if ch.isalnum())
+    return (cleaned or "AFL1")[:8]
+
+
+def _static_callsign(flight: ScheduledFlight, index: int, rng: random.Random) -> str:
+    airline = (flight.airline or "AFL")[:3]
+    number = 1000 + (rng.randint(0, 7999) + index) % 8000
+    return f"{airline}{number}"[:8]
+
+
+def _trim_descent(points: tuple[RoutePoint, ...], spawn: tuple[float, float, float]) -> tuple[RoutePoint, ...]:
+    lat, lon, alt = spawn
+    start = RoutePoint(lat, lon, "spawn", alt)
+    kept = [start]
+    passed = not points
+    for point in points:
+        if not passed:
+            if haversine_km(lat, lon, point.lat, point.lon) <= 0.6:
+                passed = True
+            continue
+        if haversine_km(lat, lon, point.lat, point.lon) < 0.4:
+            continue
+        kept.append(point)
+    if not passed:
+        # Запасная точка не лежит на схеме: дальше ведём оставшийся путь.
+        for point in points:
+            if haversine_km(lat, lon, point.lat, point.lon) < 0.4:
+                continue
+            kept.append(point)
+    if len(kept) == 1 and points:
+        kept.append(points[-1])
+    return tuple(kept)
+
+
+def _fallback_descent(runway: Runway, inbound_bearing: float, elev_ft: float) -> tuple[RoutePoint, ...]:
+    far = destination(runway.lat, runway.lon, inbound_bearing % 360.0, FALLBACK_SPAWN_KM)
+    mid = destination(runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, 18.0)
+    final = destination(runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, FINAL_M / 1000.0)
+    return (
+        RoutePoint(far[0], far[1], "inbound", elev_ft + 9000.0),
+        RoutePoint(mid[0], mid[1], "base", elev_ft + 4000.0),
+        RoutePoint(final[0], final[1], "faf", approach_altitude_ft(FINAL_M, elev_ft + runway.tch_ft)),
+    )
+
+
+def _fallback_approach(runway: Runway) -> tuple[RoutePoint, ...]:
+    roll = destination(runway.lat, runway.lon, runway.heading_deg, 1.5)
+    return (
+        RoutePoint(runway.lat, runway.lon, "threshold"),
+        RoutePoint(roll[0], roll[1], "rollout"),
+    )
+
+
+def _fallback_climb(runway: Runway | None, outbound: float, elev_ft: float) -> tuple[RoutePoint, ...]:
+    if runway is None:
+        return ()
+    first = destination(runway.lat, runway.lon, runway.heading_deg, 8.0)
+    second = destination(runway.lat, runway.lon, outbound % 360.0, 22.0)
+    far = destination(runway.lat, runway.lon, outbound % 360.0, 40.0)
+    return (
+        RoutePoint(first[0], first[1], "climb", elev_ft + 2500.0),
+        RoutePoint(second[0], second[1], "toc", elev_ft + 7000.0),
+        RoutePoint(far[0], far[1], "leave", elev_ft + 9000.0),
+    )
+
+
+def _fallback_cruise(runway: Runway | None, outbound: float, elev_ft: float) -> tuple[RoutePoint, ...]:
+    if runway is None:
+        return ()
+    far = destination(runway.lat, runway.lon, outbound % 360.0, 45.0)
+    return (RoutePoint(far[0], far[1], "cruise", elev_ft + 9000.0),)
+
+
+def _nearest_node(airport: AptAirport, lat: float, lon: float) -> int | None:
+    best = None
+    best_m = 1e12
+    for node in airport.taxi_nodes:
+        dist = haversine_km(lat, lon, node.lat, node.lon) * 1000.0
+        if dist < best_m:
+            best_m = dist
+            best = node.node_id
+    return best
+
+
