@@ -29,6 +29,8 @@ public:
 
 private:
     void Apply(const RenderPose& pose);
+    // Ставит drawInfo.y на рельеф + GetVertOfs(). false — проба не удалась.
+    bool SnapToTerrain();
 
     std::string id_;
 };

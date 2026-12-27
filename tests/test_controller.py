@@ -285,3 +285,47 @@ def test_speech_has_no_digits(cfg, airspace):
     s = sim(ctl)
     r = tx(ctl.on_pilot("прошу разрешение до Пулково", s))[0]
     assert not any(ch.isdigit() for ch in r.speech), r.speech
+
+
+def _hints(evs):
+    return [e.text for e in evs if isinstance(e, Hint)]
+
+
+def test_beacon_hint_on_startup_and_pushback_not_in_flight(cfg, airspace):
+    from ru_atc.phases import Phase
+
+    ctl = make_ctl(cfg, airspace)
+    startup = sim(ctl, n2=[40.0, 40.0], beacon=False, on_ground=True, gs_kt=0.0, t=10.0)
+    ev = ctl.update(startup)
+    assert ctl.phase is Phase.STARTUP
+    assert any("Проблесковый маяк" in text for text in _hints(ev))
+
+    ctl = make_ctl(cfg, airspace)
+    parked = sim(ctl, n2=[0.0, 0.0], beacon=False, on_ground=True, gs_kt=0.0, parking_brake=1.0, t=10.0)
+    ctl.update(parked)
+    ctl.tracker.pushback_cleared = True
+    push = sim(ctl, n2=[0.0, 0.0], beacon=False, on_ground=True, gs_kt=2.0, parking_brake=0.0, t=12.0)
+    ev = ctl.update(push)
+    assert ctl.phase is Phase.PUSHBACK
+    assert any("Проблесковый маяк" in text for text in _hints(ev))
+
+    ctl = make_ctl(cfg, airspace)
+    taxi = sim(ctl, n2=[40.0, 40.0], beacon=False, on_ground=True, gs_kt=8.0, t=10.0)
+    ev = ctl.update(taxi)
+    assert ctl.phase is Phase.TAXI_OUT
+    assert any("Проблесковый маяк" in text for text in _hints(ev))
+
+    ctl = make_ctl(cfg, airspace)
+    lineup = sim(ctl, "tower", n2=[40.0, 40.0], beacon=False, on_ground=True, gs_kt=45.0, t=10.0)
+    ev = ctl.update(lineup)
+    assert ctl.phase is Phase.TAKEOFF
+    assert not any("Проблесковый маяк" in text for text in _hints(ev))
+
+    ctl = make_ctl(cfg, airspace)
+    climb = sim(
+        ctl, "tower", n2=[40.0, 40.0], beacon=False, on_ground=False,
+        gs_kt=160.0, vs_fpm=1800.0, agl_ft=800.0, alt_ind_ft=1400.0, t=10.0,
+    )
+    ev = ctl.update(climb)
+    assert ctl.phase is Phase.CLIMB
+    assert not any("Проблесковый маяк" in text for text in _hints(ev))
