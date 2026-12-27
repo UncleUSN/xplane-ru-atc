@@ -61,6 +61,10 @@ class _NullWriter(io.TextIOBase):
     def fileno(self) -> int:
         raise io.UnsupportedOperation("fileno")
 
+    def writelines(self, lines) -> None:  # noqa: ANN001
+        for line in lines:
+            self.write(line)
+
 
 def ensure_stdio() -> None:
     """Подставить безопасный поток, если оконный процесс оставил stdout/stderr пустыми."""
@@ -676,6 +680,10 @@ class App:
 
     def stop(self):
         self.stop_ev.set()
+        speaker = self.speaker
+        self.speaker = None
+        if speaker is not None and hasattr(speaker, "stop"):
+            speaker.stop()
         voice = self.ai_voice
         self.ai_voice = None
         if voice is not None:

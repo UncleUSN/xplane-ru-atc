@@ -97,6 +97,8 @@ def test_vosk_misrecognition_slots():
     ("прошу буксировку", "request_pushback"),
     ("разрешите буксировку", "request_pushback"),
     ("разрешите буксировку и запуск", "request_push_start"),
+    ("запрашиваю выталкивание и запуск", "request_push_start"),
+    ("готов к буксировке", "request_pushback"),
 ])
 def test_taxi_and_pushback_request_phrases(text, intent):
     assert parse(text).intent == intent
@@ -113,3 +115,21 @@ def test_pushback_report_or_ack_is_not_a_new_request(text):
     parsed = parse(text)
     assert parsed.intent != "request_pushback"
     assert "request_pushback" not in parsed.intents
+
+
+@pytest.mark.parametrize("text", [
+    "разрешите пересечь полосу на рулении",
+    "руление по альфа разрешили",
+    "руление разрешили",
+])
+def test_taxi_request_does_not_catch_crossing_or_readback(text):
+    parsed = parse(text)
+    assert parsed.intent != "request_taxi"
+    assert "request_taxi" not in parsed.intents
+
+
+def test_pushback_done_report_is_wilco_not_unknown():
+    parsed = parse("буксировку закончил")
+    assert parsed.intent == "wilco"
+    parsed = parse("принято начинать буксировку")
+    assert parsed.intent == "wilco"

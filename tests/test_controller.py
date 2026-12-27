@@ -258,6 +258,21 @@ def test_unknown_phrase(cfg, airspace):
     assert "повторите" in r.display
 
 
+def test_pushback_ack_and_done_do_not_repeat_clearance_or_say_again(cfg, airspace):
+    ctl = make_ctl(cfg, airspace)
+    ground = sim(ctl, "ground")
+    ctl.update(ground)
+    ctl.flags["clearance"] = True
+    cleared = tx(ctl.on_pilot("разрешите буксировку", ground))
+    assert cleared and "буксировку разрешаю" in cleared[0].display
+    ack = tx(ctl.on_pilot("принято начинать буксировку", ground))
+    assert not any("повторите" in t.display or "буксировку разрешаю" in t.display for t in ack)
+    done = tx(ctl.on_pilot("буксировку закончил", ground))
+    assert not any("повторите" in t.display or "буксировку разрешаю" in t.display for t in done)
+    taxi = tx(ctl.on_pilot("прошу разрешения на руление", ground))
+    assert taxi and "рулите" in taxi[0].display
+
+
 def test_regional_fallback_units(cfg, airspace):
     # У UUBW нет своих органов — обслуживает Москва-Контроль
     ctl = make_ctl(cfg, airspace, dep="UUBW", arr="UUEE")

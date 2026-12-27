@@ -35,7 +35,8 @@ INTENT_PATTERNS: List[tuple] = [
                          r"на предварительно\w*.*готов", r"готов\w* исполнительн", r"разрешите взлет"]),
     ("request_lineup", [r"(?:разрешите|прошу) (?:занять )?исполнительн", r"на предварительном"]),
     ("request_taxi_in", [r"(?:рулить|рулени\w*) на стоянк", r"на стоянку"]),
-    ("request_taxi", [r"(?:разрешите|прошу|запрашиваю)\s+(?:\w+\s+){0,3}рулени", r"разрешите рулить", r"прошу рулить",
+    ("request_taxi", [r"(?:разрешите|прошу|запрашиваю)\s+(?:(?!(?:пересеч|полос)\w*\s+)\w+\s+){0,3}рулени",
+                      r"разрешите рулить", r"прошу рулить",
                       r"готов\w* к рулени", r"рулени\w* (?:разрешите|прошу)"]),
     ("runway_vacated", [r"освободил\w*", r"полосу освободил", r"впп освободил"]),
     ("report_airborne", [r"взлетел\w*", r"после взлета", r"в наборе", r"набираю"]),
@@ -215,6 +216,14 @@ def parse(text: str) -> ParsedMessage:
         msg.intents = [i for i in msg.intents if i != "request_pushback"]
     if "request_taxi" in msg.intents and "request_pushback" in msg.intents and _PUSHBACK_DONE_RE.search(norm):
         msg.intents = [i for i in msg.intents if i != "request_pushback"]
+    # Голый доклад «буксировку закончил» — не unknown: иначе диспетчер скажет «повторите».
+    if (
+        _PUSHBACK_WORD_RE.search(norm)
+        and _PUSHBACK_DONE_RE.search(norm)
+        and not any(str(i).startswith("request_") for i in msg.intents)
+        and "wilco" not in msg.intents
+    ):
+        msg.intents.append("wilco")
     msg.intent = msg.intents[0] if msg.intents else "unknown"
     msg.slots = extract_slots(norm)
     msg.callsign = extract_callsign(norm)

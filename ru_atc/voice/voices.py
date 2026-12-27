@@ -68,3 +68,16 @@ def controller_gender(
         if voice_name:
             return voice_gender(voice_name)
     return voice_gender(speaking_voice(voice_cfg, unit_type, engine, voice_name=voice_name))
+
+
+def controller_gender_for_tts(voice_cfg: Optional[dict], unit_type: str, tts=None) -> str:
+    """Пол портрета по фактически загруженному движку. ``tts is None`` — только конфиг."""
+    engine = getattr(tts, "name", None) if tts is not None else None
+    voice_name = None
+    sapi_gender = None
+    if engine == "pyttsx3":
+        voice_name = getattr(tts, "voice_name", None)
+        sapi_gender = getattr(tts, "voice_gender", None)
+    return controller_gender(
+        voice_cfg, unit_type, engine, voice_name=voice_name, sapi_gender=sapi_gender,
+    )

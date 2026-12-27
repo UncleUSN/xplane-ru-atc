@@ -67,13 +67,29 @@ def test_ensure_stdio_replaces_none_streams(monkeypatch):
     assert sys.stderr is not None
     sys.stdout.write("Using cache found in ...\n")
     sys.stderr.write("Using cache found in ...\n")
+    sys.stdout.writelines(["torch.hub\n"])
+    sys.stderr.writelines(["Using cache found in ...\n"])
     sys.stdout.flush()
     sys.stderr.flush()
     assert sys.stdout.isatty() is False
+    assert sys.stdout.encoding
+    assert sys.stderr.encoding
     writer = _NullWriter()
     assert writer.write("torch.hub") == len("torch.hub")
+    writer.writelines(["a\n", "b\n"])
     writer.flush()
     assert writer.isatty() is False
+    assert writer.encoding == "utf-8"
+
+
+def test_ensure_stdio_leaves_dunder_streams_alone(monkeypatch):
+    stdout = sys.__stdout__
+    stderr = sys.__stderr__
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    ensure_stdio()
+    assert sys.__stdout__ is stdout
+    assert sys.__stderr__ is stderr
 
 
 def test_null_writer_accepts_library_writes_when_stdio_is_none(monkeypatch):
@@ -169,6 +185,9 @@ def test_pyttsx3_init_and_speak_run_on_speaker_thread(monkeypatch):
     # Пробный движок из конструктора не должен говорить: COM не шарится между потоками.
     probe_engines = [item for item in inits if item is not engine]
     assert all(not item.spoken for item in probe_engines)
+    speaker.stop()
+    assert not speaker._thread.is_alive()
+    assert tts.engine is None
 
 
 def test_make_tts_logs_selected_engine(monkeypatch, caplog):
@@ -183,6 +202,61 @@ def test_make_tts_logs_selected_engine(monkeypatch, caplog):
     assert tts.name == "pyttsx3"
     assert "pyttsx3" in caplog.text
     assert "Irina" in caplog.text
+
+
+def test_sapi_com_init_is_noop_off_windows():
+    from ru_atc.voice.tts import _sapi_com_init, _sapi_com_uninit
+
+    assert _sapi_com_init() is False
+    _sapi_com_uninit(False)
+    _sapi_com_uninit(True)
+
+
+def test_pyttsx3_speak_error_does_not_kill_speaker(monkeypatch):
+    inits = _install_fake_pyttsx3(monkeypatch)
+    tts = Pyttsx3TTS()
+    speaker = Speaker(tts, {"radio_effect": False})
+
+    original_bind = tts.bind_to_current_thread
+
+    def boom_once():
+        original_bind()
+        engine = tts.engine
+
+        def fail():
+            raise RuntimeError("sapi упал")
+
+        engine.runAndWait = fail
+
+    tts.bind_to_current_thread = boom_once
+    speaker.say("первая")
+    deadline = time.time() + 2.0
+    while time.time() < deadline and speaker.busy:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    tts.bind_to_current_thread = original_bind
+    if tts.engine is not None:
+        tts.engine.runAndWait = lambda: setattr(tts.engine, "owner_at_speak", threading.current_thread().name)
+    speaker.say("вторая")
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        speaking = [engine for engine in inits if getattr(engine, "owner_at_speak", None)]
+        if speaking:
+            break
+        time.sleep(0.02)
+    speaking = [engine for engine in inits if getattr(engine, "owner_at_speak", None)]
+    assert speaking, "после ошибки поток Speaker должен говорить дальше"
+    speaker.stop()
+
+
+def test_pyttsx3_voice_is_known_before_first_speak(monkeypatch):
+    _install_fake_pyttsx3(monkeypatch)
+    tts = Pyttsx3TTS()
+    speaker = Speaker(tts, {"radio_effect": False})
+    # show_avatar может вызваться до первой фразы: имя и пол уже есть после probe.
+    assert tts.voice_name == "Microsoft Irina Desktop"
+    assert tts.voice_gender == "female"
+    speaker.stop()
 
 
 def test_make_tts_falls_back_when_pyttsx3_missing(monkeypatch):

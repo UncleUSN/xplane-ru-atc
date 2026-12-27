@@ -12,7 +12,7 @@ from . import window_title
 from .avatars import avatar_file
 from .phases import PHASE_RU, Phase
 from .radio_log import RadioHistory
-from .voice.voices import controller_gender
+from .voice.voices import controller_gender_for_tts
 from .window import WindowController, register_hotkeys
 
 
@@ -61,16 +61,7 @@ def run_tk(app):
             return
         speaker = getattr(app, "speaker", None)
         tts = getattr(speaker, "tts", None) if speaker is not None else None
-        engine = getattr(tts, "name", None) if tts is not None else None
-        voice_name = None
-        sapi_gender = None
-        if engine == "pyttsx3":
-            voice_name = getattr(tts, "voice_name", None)
-            sapi_gender = getattr(tts, "voice_gender", None)
-        gender = controller_gender(
-            app.cfg.get("voice") or {}, unit_type, engine,
-            voice_name=voice_name, sapi_gender=sapi_gender,
-        )
+        gender = controller_gender_for_tts(app.cfg.get("voice") or {}, unit_type, tts)
         if gender not in _avatar_img:
             photo = None
             path = avatar_file(gender)

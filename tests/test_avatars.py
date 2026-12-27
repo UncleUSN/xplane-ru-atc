@@ -6,7 +6,12 @@ import pytest
 import yaml
 
 from ru_atc.avatars import ASSETS, avatar_file
-from ru_atc.voice.voices import controller_gender, speaking_voice, voice_gender
+from ru_atc.voice.voices import (
+    controller_gender,
+    controller_gender_for_tts,
+    speaking_voice,
+    voice_gender,
+)
 
 
 def _png_size(path: Path):
@@ -107,6 +112,37 @@ def test_avatar_gender_follows_fallback_sapi_voice_not_silero_units():
     # Silero по-прежнему берёт unit_voices органа
     assert controller_gender(silero, "delivery", engine="silero") == "female"
     assert controller_gender(silero, "ground", engine="silero") == "male"
+
+
+def test_avatar_gender_uses_live_engine_and_survives_missing_speaker():
+    """Пол портрета — по фактическому TTS; без speaker/tts окно не падает."""
+    silero = {
+        "tts_engine": "silero",
+        "silero_speaker": "aidar",
+        "unit_voices": {
+            "delivery": "aidar", "ground": "kseniya", "tower": "xenia",
+            "radar": "aidar", "approach": "kseniya", "control": "eugene",
+        },
+    }
+
+    class _Tts:
+        def __init__(self, name, voice_name="", voice_gender=""):
+            self.name = name
+            self.voice_name = voice_name
+            self.voice_gender = voice_gender
+
+    assert controller_gender_for_tts(silero, "delivery", None) == "male"
+    assert controller_gender_for_tts(silero, "ground", None) == "female"
+    assert controller_gender_for_tts(silero, "delivery", _Tts("silero")) == "male"
+    assert controller_gender_for_tts(silero, "ground", _Tts("silero")) == "female"
+    irina = _Tts("pyttsx3", "Microsoft Irina Desktop", "female")
+    pavel = _Tts("pyttsx3", "Microsoft Pavel Desktop", "male")
+    assert controller_gender_for_tts(silero, "delivery", irina) == "female"
+    assert controller_gender_for_tts(silero, "ground", pavel) == "male"
+    edge = dict(silero, tts_engine="silero", edge_voice="ru-RU-SvetlanaNeural")
+    assert controller_gender_for_tts(edge, "delivery", _Tts("edge")) == "female"
+    none_tts = _Tts("none")
+    assert controller_gender_for_tts(silero, "tower", none_tts) == "female"
 
 
 def test_example_config_matches_voices_and_lenient_readback():

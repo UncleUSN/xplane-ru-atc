@@ -30,14 +30,22 @@ def _prepare_torch_cache() -> None:
 
 
 def _sapi_com_init() -> bool:
-    """COM нужен SAPI5 на Windows. На Linux и в тестах ``pythoncom`` может не быть."""
+    """COM нужен SAPI5 на Windows. На Linux и в тестах ``pythoncom`` может не быть.
+
+    Повторный вызов на том же потоке безопасен: ``CoInitialize`` вернёт ``S_FALSE``.
+    Если поток уже в другой модели COM, ошибку глотаем — SAPI тогда опирается на свой init.
+    """
     if sys.platform != "win32":
         return False
     try:
         import pythoncom
     except ImportError:
         return False
-    pythoncom.CoInitialize()
+    try:
+        pythoncom.CoInitialize()
+    except Exception as e:
+        log.debug("pyttsx3: CoInitialize: %s", e)
+        return False
     return True
 
 
@@ -164,16 +172,20 @@ class Pyttsx3TTS(TTSBase):
             log.debug("pyttsx3: движок был в другом потоке, пересоздаю")
             self.release_thread()
         self._com_initialized = _sapi_com_init()
-        self.engine = self._pyttsx3.init()
-        self._owner_ident = ident
-        if self.voice_id:
-            try:
-                self.engine.setProperty("voice", self.voice_id)
-            except Exception as e:
-                log.debug("pyttsx3: голос %s не выставился: %s", self.voice_name, e)
-        else:
-            self.voice_id, self.voice_name, self.voice_gender = _pick_sapi_voice(self.engine)
-        self.engine.setProperty("rate", 185)
+        try:
+            self.engine = self._pyttsx3.init()
+            self._owner_ident = ident
+            if self.voice_id:
+                try:
+                    self.engine.setProperty("voice", self.voice_id)
+                except Exception as e:
+                    log.debug("pyttsx3: голос %s не выставился: %s", self.voice_name, e)
+            else:
+                self.voice_id, self.voice_name, self.voice_gender = _pick_sapi_voice(self.engine)
+            self.engine.setProperty("rate", 185)
+        except Exception:
+            self.release_thread()
+            raise
         log.info("pyttsx3: движок готов в потоке %s, голос SAPI %s",
                  threading.current_thread().name, self.voice_name or "по умолчанию")
 
@@ -305,30 +317,49 @@ class Speaker:
         self.synth_lock = _shared_lock(tts, "synth_lock", synth_lock)
         self.play_lock = _shared_lock(tts, "play_lock", play_lock)
         self.busy = False
+        self._stop = threading.Event()
         voice_name = getattr(tts, "voice_name", "") or ""
         if tts.name == "pyttsx3" and voice_name:
             log.info("Speaker: движок %s, голос SAPI %s", tts.name, voice_name)
         else:
             log.info("Speaker: движок %s", tts.name)
-        threading.Thread(target=self._run, name="tts", daemon=True).start()
+        self._thread = threading.Thread(target=self._run, name="tts", daemon=True)
+        self._thread.start()
 
     def say(self, text: str, unit_type: str = "control"):
+        if self._stop.is_set():
+            return
         self.q.put((text, unit_type))
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Остановить поток воспроизведения и отпустить COM в том же потоке.
+
+        ``engine.stop()`` с другого потока не вызываем: SAPI нельзя трогать вне ``_run``.
+        Если сейчас идёт ``runAndWait``, ждём его окончания или ``timeout``.
+        """
+        self._stop.set()
+        self.q.put(None)
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout)
 
     def _run(self):
         import time
-        bound = False
         try:
             if isinstance(self.tts, Pyttsx3TTS):
                 try:
                     self.tts.bind_to_current_thread()
-                    bound = True
                 except Exception as e:
                     log.warning("pyttsx3: не удалось открыть движок в потоке воспроизведения: %s", e)
-            while True:
-                text, unit_type = self.q.get()
-                while self.is_ptt_down():
+            while not self._stop.is_set():
+                item = self.q.get()
+                if item is None or self._stop.is_set():
+                    break
+                text, unit_type = item
+                while self.is_ptt_down() and not self._stop.is_set():
                     time.sleep(0.1)
+                if self._stop.is_set():
+                    break
                 self.busy = True
                 try:
                     self._speak(text, unit_type)
@@ -337,7 +368,8 @@ class Speaker:
                 finally:
                     self.busy = False
         finally:
-            if bound and isinstance(self.tts, Pyttsx3TTS):
+            # speak_direct мог открыть движок позже, если стартовый bind не удался.
+            if isinstance(self.tts, Pyttsx3TTS):
                 self.tts.release_thread()
 
     def _speak(self, text: str, unit_type: str):
