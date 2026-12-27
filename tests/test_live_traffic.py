@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import pytest
+
 from ru_atc.airspace import mhz_to_khz
 from ru_atc.app import App
 from ru_atc.config import load_config
@@ -25,6 +27,8 @@ def _airport(icao: str = "UUEE"):
 
 
 class _Link:
+    plugin_session = None
+
     def spawn(self, fields):
         return None
 
@@ -239,4 +243,104 @@ def test_missing_ground_unit_falls_back_and_keeps_moving(monkeypatch):
             moved = True
             break
     assert moved
+    app._stop_live_traffic()
+
+
+def test_live_arrival_gets_approach_and_lands(monkeypatch):
+    apt = _airport()
+    clock = {"t": 5000.0}
+    app = _app(monkeypatch, apt, clock)
+    approach = app.airspace.airports["UUEE"].unit("approach")
+    tower = app.airspace.airports["UUEE"].unit("tower")
+    state = _start(app, apt, clock, com_mhz=approach.freq)
+    inbound = {
+        pilot.plan.ident
+        for pilot in app.live.pilots()
+        if not pilot.state.on_ground
+    }
+    assert inbound, "в сессии нет прилёта в воздухе"
+    landed = False
+    for _ in range(900):
+        _step(app, state, clock)
+        if any(
+            pilot.plan.ident in inbound
+            and pilot.phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN, PilotPhase.ARRIVED)
+            for pilot in app.live.pilots()
+        ):
+            landed = True
+            break
+    journal = app.radio.journal()
+    texts = " ".join(_norm(tx.text) for tx in journal)
+    freqs = {tx.freq_khz for tx in journal}
+    assert "заход" in texts, "прилёт так и не получил разрешение на заход"
+    assert mhz_to_khz(approach.freq) in freqs
+    assert landed, "прилёт не сел: нет передачи на Старт или посадки"
+    assert mhz_to_khz(tower.freq) in freqs
+    # Второй прилёт мог уйти на круг из‑за очереди ВПП: после ухода он
+    # снова должен оказаться на заходе, а не пропасть в наборе.
+    from ru_atc.traffic.pilot import PilotEvent
+    missed = [
+        ident for ident in inbound
+        if any(
+            PilotEvent.GO_AROUND in pilot.events
+            for pilot in app.live.pilots()
+            if pilot.plan.ident == ident
+        )
+    ]
+    if missed:
+        again = False
+        for _ in range(900):
+            _step(app, state, clock)
+            if any(
+                pilot.plan.ident in missed
+                and pilot.phase in (
+                    PilotPhase.APPROACH, PilotPhase.LANDING,
+                    PilotPhase.TAXI_IN, PilotPhase.ARRIVED,
+                )
+                for pilot in app.live.pilots()
+            ):
+                again = True
+                break
+            if not any(pilot.plan.ident in missed for pilot in app.live.pilots()):
+                break
+        assert again or not any(
+            pilot.plan.ident in missed and pilot.phase is PilotPhase.CLIMB
+            for pilot in app.live.pilots()
+        ), "после ухода прилёт завис в наборе"
+    app._stop_live_traffic()
+
+
+def test_live_traffic_resets_on_plugin_reconnect(monkeypatch):
+    apt = _airport()
+    clock = {"t": 6000.0}
+    app = _app(monkeypatch, apt, clock)
+    ground = app.airspace.airports["UUEE"].unit("ground")
+    state = _start(app, apt, clock, com_mhz=ground.freq)
+    first = app.live_atc
+    app.plugin_link.plugin_session = "aaaaaaaaaaaaaaaa"
+    app._live_plugin_session = "aaaaaaaaaaaaaaaa"
+    app.plugin_link.plugin_session = "bbbbbbbbbbbbbbbb"
+    app._tick_live_traffic(state)
+    assert app.live_atc is not None and app.live_atc is not first
+    assert app.live is not None
+    _freeze(app.live)
+    app._stop_live_traffic()
+
+
+def test_uuee_live_units_resolve_delivery_ground_tower_approach(monkeypatch):
+    apt = _airport()
+    clock = {"t": 7000.0}
+    app = _app(monkeypatch, apt, clock)
+    field = app.airspace.airports["UUEE"]
+    assert field.unit("delivery").freq == pytest.approx(120.875)
+    assert field.unit("ground").freq == pytest.approx(121.8)
+    assert field.unit("tower").freq == pytest.approx(131.5)
+    assert field.unit("radar").freq == pytest.approx(120.675)
+    assert field.unit("approach").freq == pytest.approx(122.7)
+    _start(app, apt, clock, com_mhz=field.unit("ground").freq)
+    live = app.live_atc
+    assert live.ground.freq == pytest.approx(121.8)
+    assert live.tower.freq == pytest.approx(131.5)
+    assert live.radar.freq == pytest.approx(120.675)
+    assert live.approach.freq == pytest.approx(122.7)
     app._stop_live_traffic()

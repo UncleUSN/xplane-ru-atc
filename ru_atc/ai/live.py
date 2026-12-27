@@ -13,7 +13,7 @@ from typing import Iterable, Optional
 
 from ..controller import FALLBACK
 from ..radio_bus import RadioBus
-from ..traffic.pilot import Clearance, Pilot, PilotPhase
+from ..traffic.pilot import Clearance, Pilot, PilotEvent, PilotPhase
 from ..traffic.stands import aircraft_fit
 from .approach import ApproachAtc
 from .ground import GroundAtc
@@ -176,6 +176,7 @@ class LiveTrafficAtc:
             self.radar.after_traffic(step)
         if self.approach is not None:
             self.approach.after_traffic(step)
+        self._recover_missed()
         self._handoff_ready()
 
     def close(self) -> None:
@@ -222,7 +223,8 @@ class LiveTrafficAtc:
 
     def _assign(self, pilot: Pilot) -> None:
         phase = pilot.phase
-        if not pilot.state.on_ground or phase in _AIR:
+        # TAKEOFF ещё на разбеге: ApproachAtc такой борт не принимает.
+        if not pilot.state.on_ground or (phase in _AIR and phase is not PilotPhase.TAKEOFF):
             self._assign_air(pilot)
             return
         if phase in _TOWER_GROUND and self.tower is not None:
@@ -244,7 +246,11 @@ class LiveTrafficAtc:
         pilot.auto_clear = True
 
     def _assign_air(self, pilot: Pilot) -> None:
-        arrival = pilot.phase in (PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CRUISE)
+        arrival = (
+            pilot.phase in (PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CRUISE)
+            or bool(getattr(pilot, "_going_around", False))
+            or PilotEvent.GO_AROUND in pilot.events
+        )
         target = None
         if arrival:
             target = self.approach or self.radar or self.tower
@@ -321,6 +327,28 @@ class LiveTrafficAtc:
                 self.ground.issue_cross(ident, runway)
             except (KeyError, ValueError):
                 continue
+
+    def _recover_missed(self) -> None:
+        """После ухода снимаем борт с вышки и снова сажаем на круг/подход."""
+        if self.tower is None:
+            return
+        target = self.radar or self.approach
+        if target is None:
+            return
+        for ident, flight in list(self.tower.flights.items()):
+            pilot = flight.pilot
+            if not flight.arrival or pilot.state.on_ground:
+                continue
+            if not flight.reported_go_around and PilotEvent.GO_AROUND not in pilot.events:
+                continue
+            if pilot.phase is not PilotPhase.CLIMB:
+                continue
+            self._drop(ident)
+            try:
+                self._assign_air(pilot)
+            except Exception:
+                log.exception("Трафик: борт %s не вернулся на круг после ухода", ident)
+                pilot.auto_clear = True
 
     def _fallback_tower(self) -> None:
         """Вышки нет: иначе борт навсегда останется на предварительном."""

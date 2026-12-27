@@ -123,6 +123,7 @@ class App:
         self._live_icao = ""
         self._live_atc_t: float | None = None
         self._live_failed = False
+        self._live_plugin_session: str | None = None
         self._csl_warned = False
         self._tcas_notice: str | None = None
         self._version_notice: str | None = None
@@ -599,8 +600,23 @@ class App:
     def _tick_live_traffic(self, state) -> None:
         """Живая сессия аэропорта: позиция игрока, время сима и очередь ВПП."""
         icao = self._live_departure_icao()
-        if self.live is not None and self._live_icao and icao and self._live_icao != icao:
+        session = None
+        link = self.plugin_link
+        if link is not None:
+            session = getattr(link, "plugin_session", None)
+        restarted = (
+            self.live is not None
+            and self._live_plugin_session
+            and session
+            and session != self._live_plugin_session
+        )
+        if session:
+            self._live_plugin_session = session
+        if restarted or (
+            self.live is not None and self._live_icao and icao and self._live_icao != icao
+        ):
             self._stop_live_traffic()
+            self._live_failed = False
         if self.live is None:
             self._maybe_start_live_traffic(state)
         manager = self.live
@@ -705,6 +721,8 @@ class App:
             self.live_atc = live_atc
             self._live_icao = icao
             self._live_atc_t = float(self.radio.clock())
+            link = self.plugin_link
+            self._live_plugin_session = getattr(link, "plugin_session", None) if link is not None else None
             log.info("Трафик %s: сессия, бортов %s", icao, len(manager.pilots()))
         except Exception:
             log.exception("Трафик: живая сессия не запущена")
@@ -730,6 +748,7 @@ class App:
         self.live = None
         self._live_icao = ""
         self._live_atc_t = None
+        self._live_plugin_session = None
         if atc is not None:
             atc.close()
         if manager is not None:
