@@ -35,7 +35,7 @@ INTENT_PATTERNS: List[tuple] = [
                          r"на предварительно\w*.*готов", r"готов\w* исполнительн", r"разрешите взлет"]),
     ("request_lineup", [r"(?:разрешите|прошу) (?:занять )?исполнительн", r"на предварительном"]),
     ("request_taxi_in", [r"(?:рулить|рулени\w*) на стоянк", r"на стоянку"]),
-    ("request_taxi", [r"(?:разрешите|прошу|запрашиваю)\s+(?:\w+\s+)?рулени", r"разрешите рулить", r"прошу рулить",
+    ("request_taxi", [r"(?:разрешите|прошу|запрашиваю)\s+(?:\w+\s+){0,3}рулени", r"разрешите рулить", r"прошу рулить",
                       r"готов\w* к рулени", r"рулени\w* (?:разрешите|прошу)"]),
     ("runway_vacated", [r"освободил\w*", r"полосу освободил", r"впп освободил"]),
     ("report_airborne", [r"взлетел\w*", r"после взлета", r"в наборе", r"набираю"]),
@@ -70,6 +70,25 @@ STAND_RE = re.compile(r"(?:стоянк\w*|место стоянки)\s+(\d{1,3}
 TARGET_LEVEL_RE = re.compile(r"(?:в наборе|набираю|набор\w*|снижаюсь|в снижении|снижени\w*|занимаю)\s+(?:до\s+)?(?:эшелон\w*)\s+(\d{2,3})")
 TARGET_ALT_RE = re.compile(r"(?:в наборе|набираю|набор\w*|снижаюсь|в снижении|снижени\w*|занимаю)\s+(?:до\s+)?(?:высот\w*\s+)?(\d{3,5})\s*(?:футов|фута|фут)")
 HEADING_RE = re.compile(r"курс\w*\s+(\d{3})")
+
+
+# Доклад об окончании буксировки и подтверждение разрешения — не новый запрос.
+_PUSHBACK_WORD_RE = re.compile(r"буксировк|выталкивани|пушбэк|пушбек|\bбуксир\b")
+_PUSHBACK_DONE_RE = re.compile(r"закончил\w*|завершил\w*")
+_PUSHBACK_ASK_RE = re.compile(
+    r"(?:разрешите|прошу|запрашиваю|просим)\s+(?:\w+\s+){0,3}(?:буксировк|выталкивани|запуск)"
+)
+
+
+def _pushback_is_report_or_ack(norm: str) -> bool:
+    """True, если «буксировка» во фразе — доклад или readback, а не просьба."""
+    if not _PUSHBACK_WORD_RE.search(norm):
+        return False
+    if _PUSHBACK_DONE_RE.search(norm):
+        return True
+    if _PUSHBACK_ASK_RE.search(norm):
+        return False
+    return acknowledgement_span(norm.split()) is not None
 
 
 FIXUPS = [
@@ -191,6 +210,11 @@ def parse(text: str) -> ParsedMessage:
         msg.intents = [i for i in msg.intents if i not in ("request_pushback", "request_startup")]
     if "ready_departure" in msg.intents and "request_lineup" in msg.intents:
         msg.intents.remove("request_lineup")
+    # «буксировку закончил, прошу разрешения на руление» — просьба рулить, не новая буксировка.
+    if "request_pushback" in msg.intents and _pushback_is_report_or_ack(norm):
+        msg.intents = [i for i in msg.intents if i != "request_pushback"]
+    if "request_taxi" in msg.intents and "request_pushback" in msg.intents and _PUSHBACK_DONE_RE.search(norm):
+        msg.intents = [i for i in msg.intents if i != "request_pushback"]
     msg.intent = msg.intents[0] if msg.intents else "unknown"
     msg.slots = extract_slots(norm)
     msg.callsign = extract_callsign(norm)

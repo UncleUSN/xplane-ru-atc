@@ -85,3 +85,31 @@ def test_vosk_misrecognition_slots():
     assert m.slots["level"] == 330
     m = parse("на посадочным бы по двадцать восемь права")
     assert m.slots["runway"] == "28R"
+
+
+@pytest.mark.parametrize("text,intent", [
+    ("шереметьево руления себе пятьсот первый прошу разрешения на руление", "request_taxi"),
+    ("прошу разрешения на руление", "request_taxi"),
+    ("прошу разрешения на начало руления", "request_taxi"),
+    ("запрашиваю разрешение на руление", "request_taxi"),
+    ("буксировку закончил прошу разрешения на начало руления", "request_taxi"),
+    ("шереметьевской линии буксировку закончил прошу разрешения на начало руления", "request_taxi"),
+    ("прошу буксировку", "request_pushback"),
+    ("разрешите буксировку", "request_pushback"),
+    ("разрешите буксировку и запуск", "request_push_start"),
+])
+def test_taxi_and_pushback_request_phrases(text, intent):
+    assert parse(text).intent == intent
+
+
+@pytest.mark.parametrize("text", [
+    "принято начинать буксировку",
+    "понял буксировку",
+    "буксировку принял",
+    "буксировку закончил",
+    "буксировку завершил",
+])
+def test_pushback_report_or_ack_is_not_a_new_request(text):
+    parsed = parse(text)
+    assert parsed.intent != "request_pushback"
+    assert "request_pushback" not in parsed.intents

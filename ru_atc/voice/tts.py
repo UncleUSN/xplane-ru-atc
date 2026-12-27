@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import logging
 import queue
+import sys
 import threading
 from typing import Callable, Optional
 
-from .voices import speaking_voice
+from .voices import speaking_voice, voice_gender
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,78 @@ def _prepare_torch_cache() -> None:
     prepare_runtime_caches()
 
 
+def _sapi_com_init() -> bool:
+    """COM нужен SAPI5 на Windows. На Linux и в тестах ``pythoncom`` может не быть."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import pythoncom
+    except ImportError:
+        return False
+    pythoncom.CoInitialize()
+    return True
+
+
+def _sapi_com_uninit(initialized: bool) -> None:
+    if not initialized:
+        return
+    try:
+        import pythoncom
+        pythoncom.CoUninitialize()
+    except Exception:
+        pass
+
+
+def _voice_blob(voice) -> str:
+    languages = getattr(voice, "languages", "") or ""
+    name = getattr(voice, "name", "") or ""
+    vid = getattr(voice, "id", "") or ""
+    return f"{languages}{name}{vid}".lower()
+
+
+def _pick_sapi_voice(engine) -> tuple[Optional[str], str, str]:
+    """Выбрать русский (или Irina) голос SAPI. Вернуть id, имя и пол."""
+    chosen = None
+    try:
+        voices = list(engine.getProperty("voices") or [])
+    except Exception as e:
+        log.debug("pyttsx3: список голосов недоступен: %s", e)
+        voices = []
+    for voice in voices:
+        blob = _voice_blob(voice)
+        if "ru" in blob or "irina" in blob:
+            chosen = voice
+            break
+    if chosen is None and voices:
+        chosen = voices[0]
+    if chosen is None:
+        return None, "", "male"
+    voice_id = str(getattr(chosen, "id", "") or "")
+    voice_name = str(getattr(chosen, "name", "") or voice_id)
+    gender_meta = str(getattr(chosen, "gender", "") or "").strip().lower()
+    if gender_meta in ("female", "woman", "женский"):
+        gender = "female"
+    elif gender_meta in ("male", "man", "мужской"):
+        gender = "male"
+    else:
+        gender = voice_gender(voice_name)
+    if voice_id:
+        try:
+            engine.setProperty("voice", voice_id)
+        except Exception as e:
+            log.debug("pyttsx3: не удалось выбрать голос %s: %s", voice_name, e)
+    return voice_id or None, voice_name, gender
+
+
+def _release_engine(engine) -> None:
+    if engine is None:
+        return
+    try:
+        engine.stop()
+    except Exception:
+        pass
+
+
 class SileroTTS(TTSBase):
     """https://github.com/snakers4/silero-models — модель v4_ru (голоса aidar, baya, kseniya, xenia, eugene).
     При первом запуске скачивается через torch.hub (~40 МБ) и кешируется."""
@@ -38,7 +111,7 @@ class SileroTTS(TTSBase):
         import torch  # noqa
         self.torch = torch
         self.model, _ = torch.hub.load(repo_or_dir="snakers4/silero-models", model="silero_tts",
-                                       language="ru", speaker="v4_ru", trust_repo=True)
+                                       language="ru", speaker="v4_ru", trust_repo=True, verbose=False)
         self.model.to(torch.device(device))
         self.speaker = speaker
         self.sample_rate = sample_rate
@@ -50,21 +123,78 @@ class SileroTTS(TTSBase):
 
 
 class Pyttsx3TTS(TTSBase):
-    """Голоса Windows (SAPI5). Для русского нужен установленный русский голос (напр. Microsoft Irina)."""
+    """Голоса Windows (SAPI5). Для русского нужен установленный русский голос (напр. Microsoft Irina).
+
+    COM-объект SAPI нельзя создавать в одном потоке и вызывать из другого.
+    Поэтому ``pyttsx3.init()`` откладывается до потока воспроизведения ``Speaker._run``.
+    В конструкторе только проверяется, что пакет импортируется, и запоминается имя голоса.
+    """
     name = "pyttsx3"
 
     def __init__(self):
         import pyttsx3
-        self.engine = pyttsx3.init()
-        for v in self.engine.getProperty("voices"):
-            if "ru" in (str(v.languages) + v.name + v.id).lower() or "irina" in v.name.lower():
-                self.engine.setProperty("voice", v.id)
-                break
+        self._pyttsx3 = pyttsx3
+        self.engine = None
+        self.voice_id: Optional[str] = None
+        self.voice_name = ""
+        self.voice_gender = "male"
+        self._owner_ident: Optional[int] = None
+        self._com_initialized = False
+        self._probe()
+
+    def _probe(self) -> None:
+        """Пробная проверка SAPI: движок создаётся и сразу отпускается, без шаринга COM."""
+        com = _sapi_com_init()
+        engine = None
+        try:
+            engine = self._pyttsx3.init()
+            self.voice_id, self.voice_name, self.voice_gender = _pick_sapi_voice(engine)
+            engine.setProperty("rate", 185)
+        finally:
+            _release_engine(engine)
+            self.engine = None
+            _sapi_com_uninit(com)
+
+    def bind_to_current_thread(self) -> None:
+        """Создать COM-движок в потоке, который будет вызывать ``runAndWait``."""
+        ident = threading.get_ident()
+        if self.engine is not None and self._owner_ident == ident:
+            return
+        if self.engine is not None and self._owner_ident != ident:
+            log.debug("pyttsx3: движок был в другом потоке, пересоздаю")
+            self.release_thread()
+        self._com_initialized = _sapi_com_init()
+        self.engine = self._pyttsx3.init()
+        self._owner_ident = ident
+        if self.voice_id:
+            try:
+                self.engine.setProperty("voice", self.voice_id)
+            except Exception as e:
+                log.debug("pyttsx3: голос %s не выставился: %s", self.voice_name, e)
+        else:
+            self.voice_id, self.voice_name, self.voice_gender = _pick_sapi_voice(self.engine)
         self.engine.setProperty("rate", 185)
+        log.info("pyttsx3: движок готов в потоке %s, голос SAPI %s",
+                 threading.current_thread().name, self.voice_name or "по умолчанию")
+
+    def release_thread(self) -> None:
+        engine = self.engine
+        self.engine = None
+        self._owner_ident = None
+        _release_engine(engine)
+        _sapi_com_uninit(self._com_initialized)
+        self._com_initialized = False
 
     def speak_direct(self, text: str):
-        self.engine.say(text)
-        self.engine.runAndWait()
+        self.bind_to_current_thread()
+        log.debug("pyttsx3: воспроизведение %r", text)
+        try:
+            self.engine.say(text)
+            self.engine.runAndWait()
+        except Exception:
+            log.exception("pyttsx3: ошибка воспроизведения")
+            raise
+        log.debug("pyttsx3: воспроизведение завершено")
 
 
 class EdgeTTS(TTSBase):
@@ -95,6 +225,22 @@ class EdgeTTS(TTSBase):
         return np.frombuffer(dec.samples, dtype=np.float32)
 
 
+def _log_tts_choice(tts: TTSBase) -> None:
+    if tts.name == "pyttsx3":
+        voice = getattr(tts, "voice_name", "") or "системный"
+        gender = getattr(tts, "voice_gender", "") or ""
+        extra = f", пол {gender}" if gender else ""
+        log.info("Синтез речи: pyttsx3, голос SAPI %s%s", voice, extra)
+        return
+    if tts.name == "silero":
+        log.info("Синтез речи: silero, голос %s", getattr(tts, "speaker", "") or "по умолчанию")
+        return
+    if tts.name == "edge":
+        log.info("Синтез речи: edge, голос %s", getattr(tts, "voice", "") or "по умолчанию")
+        return
+    log.info("Синтез речи: %s", tts.name)
+
+
 def make_tts(cfg: dict) -> TTSBase:
     order = [cfg.get("tts_engine", "silero"), "silero", "pyttsx3", "edge"]
     seen = set()
@@ -106,15 +252,24 @@ def make_tts(cfg: dict) -> TTSBase:
         seen.add(name)
         try:
             if name == "silero":
-                return SileroTTS(cfg.get("silero_speaker", "aidar"))
+                tts = SileroTTS(cfg.get("silero_speaker", "aidar"))
+                _log_tts_choice(tts)
+                return tts
             if name == "pyttsx3":
-                return Pyttsx3TTS()
+                import pyttsx3  # noqa: F401  — нет пакета, будет fallback
+                tts = Pyttsx3TTS()
+                _log_tts_choice(tts)
+                return tts
             if name == "edge":
-                return EdgeTTS(cfg.get("edge_voice", "ru-RU-DmitryNeural"))
+                tts = EdgeTTS(cfg.get("edge_voice", "ru-RU-DmitryNeural"))
+                _log_tts_choice(tts)
+                return tts
         except Exception as e:
             log.warning("TTS %s недоступен: %s", name, e)
     log.warning("Синтез речи отключён — сообщения диспетчера будут только текстом")
-    return TTSBase()
+    tts = TTSBase()
+    _log_tts_choice(tts)
+    return tts
 
 
 def _shared_lock(owner, name: str, fallback: Optional[threading.Lock] = None) -> threading.Lock:
@@ -150,6 +305,11 @@ class Speaker:
         self.synth_lock = _shared_lock(tts, "synth_lock", synth_lock)
         self.play_lock = _shared_lock(tts, "play_lock", play_lock)
         self.busy = False
+        voice_name = getattr(tts, "voice_name", "") or ""
+        if tts.name == "pyttsx3" and voice_name:
+            log.info("Speaker: движок %s, голос SAPI %s", tts.name, voice_name)
+        else:
+            log.info("Speaker: движок %s", tts.name)
         threading.Thread(target=self._run, name="tts", daemon=True).start()
 
     def say(self, text: str, unit_type: str = "control"):
@@ -157,20 +317,32 @@ class Speaker:
 
     def _run(self):
         import time
-        while True:
-            text, unit_type = self.q.get()
-            while self.is_ptt_down():
-                time.sleep(0.1)
-            self.busy = True
-            try:
-                self._speak(text, unit_type)
-            except Exception as e:
-                log.warning("Ошибка синтеза/воспроизведения: %s", e)
-            finally:
-                self.busy = False
+        bound = False
+        try:
+            if isinstance(self.tts, Pyttsx3TTS):
+                try:
+                    self.tts.bind_to_current_thread()
+                    bound = True
+                except Exception as e:
+                    log.warning("pyttsx3: не удалось открыть движок в потоке воспроизведения: %s", e)
+            while True:
+                text, unit_type = self.q.get()
+                while self.is_ptt_down():
+                    time.sleep(0.1)
+                self.busy = True
+                try:
+                    self._speak(text, unit_type)
+                except Exception as e:
+                    log.warning("Ошибка синтеза/воспроизведения: %s", e)
+                finally:
+                    self.busy = False
+        finally:
+            if bound and isinstance(self.tts, Pyttsx3TTS):
+                self.tts.release_thread()
 
     def _speak(self, text: str, unit_type: str):
         if isinstance(self.tts, Pyttsx3TTS):
+            log.debug("TTS: говорю через pyttsx3")
             self.tts.speak_direct(text)
             return
         # Тот же выбор, что и у портрета в окне: unit_voices, иначе silero_speaker.

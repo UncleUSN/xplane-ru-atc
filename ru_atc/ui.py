@@ -59,7 +59,18 @@ def run_tk(app):
     def show_avatar(unit_type: str) -> None:
         if not unit_type:
             return
-        gender = controller_gender(app.cfg.get("voice") or {}, unit_type)
+        speaker = getattr(app, "speaker", None)
+        tts = getattr(speaker, "tts", None) if speaker is not None else None
+        engine = getattr(tts, "name", None) if tts is not None else None
+        voice_name = None
+        sapi_gender = None
+        if engine == "pyttsx3":
+            voice_name = getattr(tts, "voice_name", None)
+            sapi_gender = getattr(tts, "voice_gender", None)
+        gender = controller_gender(
+            app.cfg.get("voice") or {}, unit_type, engine,
+            voice_name=voice_name, sapi_gender=sapi_gender,
+        )
         if gender not in _avatar_img:
             photo = None
             path = avatar_file(gender)
