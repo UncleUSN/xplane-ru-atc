@@ -943,6 +943,35 @@ def test_disabled_traffic_does_not_touch_the_app(cfg):
     app._stop_plugin_link()
 
 
+def test_disabled_traffic_is_logged_at_start(cfg, caplog):
+    import logging
+
+    from ru_atc.app import App
+
+    app = App(cfg, demo=True, no_voice=True)
+    with caplog.at_level(logging.INFO, logger="ru_atc"):
+        app._start_plugin_link()
+    assert "Трафик выключен (traffic.enabled=false в config.yaml)" in caplog.text
+    assert caplog.text.count("Трафик выключен (traffic.enabled=false в config.yaml)") == 1
+    app._stop_plugin_link()
+
+
+def test_enabled_traffic_is_logged_at_start(cfg, caplog):
+    import logging
+
+    from ru_atc.app import App
+
+    cfg["traffic"]["enabled"] = True
+    cfg["traffic"]["listen_port"] = 0
+    cfg["traffic"]["plugin_port"] = 9
+    app = App(cfg, demo=True, no_voice=True)
+    with caplog.at_level(logging.INFO, logger="ru_atc"):
+        app._start_plugin_link()
+    assert "Трафик включён (traffic.enabled=true)" in caplog.text
+    assert "traffic.enabled=false" not in caplog.text
+    app._stop_plugin_link()
+
+
 def test_app_stop_closes_plugin_thread_and_port(cfg, constants):
     from ru_atc.app import App
 

@@ -6,7 +6,12 @@ import pytest
 import yaml
 
 from ru_atc.avatars import ASSETS, avatar_file
-from ru_atc.voice.voices import controller_gender, speaking_voice, voice_gender
+from ru_atc.voice.voices import (
+    controller_gender,
+    controller_gender_for_tts,
+    speaking_voice,
+    voice_gender,
+)
 
 
 def _png_size(path: Path):
@@ -40,6 +45,12 @@ def test_missing_avatar_is_none(tmp_path, monkeypatch):
     ("ru-RU-SvetlanaNeural", "female"),
     ("ru-RU-DmitryNeural", "male"),
     ("Microsoft Irina Desktop", "female"),
+    ("Microsoft Zira Desktop", "female"),
+    ("Microsoft Elena Desktop", "female"),
+    ("Microsoft Anna Desktop", "female"),
+    ("Microsoft Pavel Desktop", "male"),
+    ("Microsoft David Desktop", "male"),
+    ("Microsoft Maxim Desktop", "male"),
     ("", "male"),
     (None, "male"),
     ("unknown-voice", "male"),
@@ -73,6 +84,65 @@ def test_unit_voices_and_fallbacks():
 
     assert controller_gender({"tts_engine": "pyttsx3"}, "delivery") == "male"
     assert controller_gender({"tts_engine": "pyttsx3", "pyttsx3_voice": "Irina"}, "tower") == "female"
+
+
+def test_avatar_gender_follows_fallback_sapi_voice_not_silero_units():
+    """Silero в конфиге, реально говорит pyttsx3: пол — по голосу SAPI, не по unit_voices."""
+    silero = {
+        "tts_engine": "silero",
+        "silero_speaker": "aidar",
+        "unit_voices": {
+            "delivery": "baya", "ground": "eugene", "tower": "xenia",
+            "radar": "aidar", "approach": "kseniya", "control": "eugene",
+        },
+    }
+    assert controller_gender(silero, "delivery") == "female"
+    assert controller_gender(
+        silero, "delivery", engine="pyttsx3", voice_name="Microsoft Irina Desktop",
+    ) == "female"
+    assert controller_gender(
+        silero, "delivery", engine="pyttsx3", voice_name="Microsoft Pavel Desktop",
+    ) == "male"
+    assert controller_gender(
+        silero, "ground", engine="pyttsx3", voice_name="Microsoft Zira Desktop",
+    ) == "female"
+    assert controller_gender(
+        silero, "tower", engine="pyttsx3", sapi_gender="male",
+    ) == "male"
+    # Silero по-прежнему берёт unit_voices органа
+    assert controller_gender(silero, "delivery", engine="silero") == "female"
+    assert controller_gender(silero, "ground", engine="silero") == "male"
+
+
+def test_avatar_gender_uses_live_engine_and_survives_missing_speaker():
+    """Пол портрета — по фактическому TTS; без speaker/tts окно не падает."""
+    silero = {
+        "tts_engine": "silero",
+        "silero_speaker": "aidar",
+        "unit_voices": {
+            "delivery": "aidar", "ground": "kseniya", "tower": "xenia",
+            "radar": "aidar", "approach": "kseniya", "control": "eugene",
+        },
+    }
+
+    class _Tts:
+        def __init__(self, name, voice_name="", voice_gender=""):
+            self.name = name
+            self.voice_name = voice_name
+            self.voice_gender = voice_gender
+
+    assert controller_gender_for_tts(silero, "delivery", None) == "male"
+    assert controller_gender_for_tts(silero, "ground", None) == "female"
+    assert controller_gender_for_tts(silero, "delivery", _Tts("silero")) == "male"
+    assert controller_gender_for_tts(silero, "ground", _Tts("silero")) == "female"
+    irina = _Tts("pyttsx3", "Microsoft Irina Desktop", "female")
+    pavel = _Tts("pyttsx3", "Microsoft Pavel Desktop", "male")
+    assert controller_gender_for_tts(silero, "delivery", irina) == "female"
+    assert controller_gender_for_tts(silero, "ground", pavel) == "male"
+    edge = dict(silero, tts_engine="silero", edge_voice="ru-RU-SvetlanaNeural")
+    assert controller_gender_for_tts(edge, "delivery", _Tts("edge")) == "female"
+    none_tts = _Tts("none")
+    assert controller_gender_for_tts(silero, "tower", none_tts) == "female"
 
 
 def test_example_config_matches_voices_and_lenient_readback():

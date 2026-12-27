@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import io
 import logging
+import os
 import queue
 import random
 import sys
@@ -21,6 +23,61 @@ from .phases import PHASE_RU
 from .radio_bus import ROLE_AI, RadioBus, RadioTransmission
 
 log = logging.getLogger("ru_atc")
+
+
+class _NullWriter(io.TextIOBase):
+    """Поток-заглушка для оконного exe, где ``sys.stdout`` / ``sys.stderr`` равны ``None``.
+
+    Сторонние библиотеки (в том числе ``torch.hub``) пишут в stderr без проверки.
+    Без ``write`` это падает с ``'NoneType' object has no attribute 'write'``.
+    """
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, s):  # noqa: ANN001
+        if s is None:
+            return 0
+        try:
+            return len(s)
+        except TypeError:
+            return 0
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("fileno")
+
+    def writelines(self, lines) -> None:  # noqa: ANN001
+        for line in lines:
+            self.write(line)
+
+
+def ensure_stdio() -> None:
+    """Подставить безопасный поток, если оконный процесс оставил stdout/stderr пустыми."""
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            sys.stdout = _NullWriter()
+    if sys.stderr is None:
+        try:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            sys.stderr = _NullWriter()
 
 
 def setup_logging(log_dir: str, verbose: bool = False) -> Path:
@@ -134,6 +191,11 @@ class App:
             tts.play_lock = threading.Lock()
             ptt_down = lambda: bool(self.ptt and self.ptt.down)
             self.speaker = Speaker(tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock)
+            voice_name = getattr(tts, "voice_name", "") or ""
+            if tts.name == "pyttsx3" and voice_name:
+                log.info("Озвучка диспетчера: движок %s, голос SAPI %s", tts.name, voice_name)
+            else:
+                log.info("Озвучка диспетчера: движок %s", tts.name)
             from .voice.ai_radio import AiRadioVoice
             self.ai_voice = AiRadioVoice(
                 tts, vc, is_ptt_down=ptt_down, synth_lock=tts.synth_lock, play_lock=tts.play_lock,
@@ -401,7 +463,9 @@ class App:
         """Сокет к плагину только при traffic.enabled. Занятый порт диспетчера не роняет."""
         traffic = self.cfg.get("traffic") or {}
         if not traffic.get("enabled"):
+            log.info("Трафик выключен (traffic.enabled=false в config.yaml)")
             return
+        log.info("Трафик включён (traffic.enabled=true)")
         try:
             from .traffic.plugin_link import PluginLink
             self.plugin_link = PluginLink.from_config(self.cfg)
@@ -616,6 +680,10 @@ class App:
 
     def stop(self):
         self.stop_ev.set()
+        speaker = self.speaker
+        self.speaker = None
+        if speaker is not None and hasattr(speaker, "stop"):
+            speaker.stop()
         voice = self.ai_voice
         self.ai_voice = None
         if voice is not None:
@@ -643,6 +711,7 @@ def smoke_check() -> int:
     звуковой карты (бегун GitHub) зависает на перечислении устройств. Здесь
     DLL только загружается: ``Pa_GetVersion`` инициализации не требует.
     """
+    ensure_stdio()
     import ctypes
     import os
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -816,6 +885,8 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    # До любых моделей и torch.hub: у RU-ATC.exe с console=False потоки равны None.
+    ensure_stdio()
     if argv is None:
         argv = sys.argv[1:]
     if "--smoke" in argv:
