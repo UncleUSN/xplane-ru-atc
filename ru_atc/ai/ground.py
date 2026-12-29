@@ -396,6 +396,13 @@ class GroundAtc:
         fresh = events[flight.event_cursor:]
         flight.event_cursor = len(events)
         if flight.arrival:
+            # Прилёт после посадки тоже останавливается на hold short:
+            # без разбора события борт с auto_clear=False встанет навсегда.
+            for event in fresh:
+                if event is PilotEvent.HOLDING_SHORT:
+                    self._on_holding_short(flight)
+            if flight.pilot._chase.holding and not flight.hold_runway:
+                self._on_holding_short(flight)
             return
         for event in fresh:
             if event is PilotEvent.READY_FOR_PUSHBACK:

@@ -29,8 +29,16 @@ public:
 
 private:
     void Apply(const RenderPose& pose);
+    // Ставит drawInfo.y на рельеф + GetVertOfs(). false — проба не удалась.
+    bool SnapToTerrain();
+    // После отрыва держит набор от последней земной Y, пока кинематика
+    // ещё на высоте apt.dat: иначе борт прыгает с рельефа на превышение поля.
+    void HoldAfterLiftoff(const RenderPose& pose);
 
     std::string id_;
+    bool have_ground_y_ = false;
+    float last_ground_y_ = 0.f;
+    double last_ground_alt_ft_ = 0.0;
 };
 
 }  // namespace ruatc

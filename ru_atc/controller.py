@@ -1930,7 +1930,11 @@ class Controller:
         speak_ok = voice and ctrl is not None and self._on_freq(s, ctrl)
 
         # --- огни ---
-        if (s.engines_running or ph == Phase.PUSHBACK) and not s.beacon:
+        if (
+            ph in (Phase.PARKED, Phase.PUSHBACK, Phase.STARTUP, Phase.TAXI_OUT)
+            and (s.engines_running or ph == Phase.PUSHBACK)
+            and not s.beacon
+        ):
             out.append(self.hint("beacon", "Проблесковый маяк (BEACON / ANTI-COLLISION) выключен при запуске/буксировке", s))
         if ph == Phase.TAKEOFF and not s.landing_lights:
             out.append(self.hint("ldg_to", "Посадочные фары выключены на взлёте", s))

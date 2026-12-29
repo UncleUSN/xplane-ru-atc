@@ -657,14 +657,33 @@ class ApproachAtc:
 
     def _observe_flight(self, flight: ApproachFlight) -> None:
         events = flight.pilot.events
+        fresh = events[flight.event_cursor:]
         flight.event_cursor = len(events)
+        if not self.auto_respond or not flight.arrival or flight.handed_off:
+            return
+        if any(event is PilotEvent.GO_AROUND for event in fresh):
+            # Уход: снова разрешаем заход, иначе борт так и останется в наборе.
+            flight.approach_cleared = False
+            flight.auto_issue = ""
+        airborne = not flight.pilot.state.on_ground
+        phase = flight.pilot.phase
         if (
-            self.auto_respond
-            and flight.arrival
-            and flight.pilot.atc.established
-            and not flight.handed_off
+            airborne
+            and not flight.approach_cleared
+            and not flight.pilot.atc.approach_cleared
+            and phase in (
+                PilotPhase.CRUISE, PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CLIMB,
+            )
             and not flight.auto_issue
         ):
+            # После ухода ждём набор, иначе сразу развернём на глиссаду у земли.
+            agl = flight.pilot.state.alt_ft - flight.pilot.state.ground_ft
+            if phase is not PilotPhase.CLIMB or agl >= 800.0:
+                flight.auto_issue = "approach"
+        established = flight.pilot.atc.established or (
+            phase is PilotPhase.APPROACH and flight.pilot._ils_established()
+        )
+        if established and not flight.auto_issue:
             flight.auto_issue = "contact_tower"
 
     def _check_in(self, flight: ApproachFlight) -> None:
@@ -809,7 +828,12 @@ class ApproachAtc:
             if not kind or self._request_unfinished(flight) or self._readback_unfinished(flight):
                 continue
             flight.auto_issue = ""
-            if kind == "contact_tower" and not flight.handed_off:
+            if kind == "approach" and not flight.approach_cleared and not flight.handed_off:
+                try:
+                    self.issue_approach(flight.ident, runway=flight.runway)
+                except ValueError:
+                    continue
+            elif kind == "contact_tower" and not flight.handed_off:
                 self.issue_contact_tower(flight.ident)
 
     def _flush_deferred(self) -> None:

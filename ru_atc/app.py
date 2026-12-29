@@ -119,7 +119,11 @@ class App:
         self.scripted = None
         self.pattern = None
         self.live = None
+        self.live_atc = None
+        self._live_icao = ""
+        self._live_atc_t: float | None = None
         self._live_failed = False
+        self._live_plugin_session: str | None = None
         self._csl_warned = False
         self._tcas_notice: str | None = None
         self._version_notice: str | None = None
@@ -466,6 +470,7 @@ class App:
             log.info("Трафик выключен (traffic.enabled=false в config.yaml)")
             return
         log.info("Трафик включён (traffic.enabled=true)")
+        self._live_failed = False
         try:
             from .traffic.plugin_link import PluginLink
             self.plugin_link = PluginLink.from_config(self.cfg)
@@ -481,6 +486,7 @@ class App:
             log.info("Трафик: слушаем %s", self.plugin_link.listen_port)
 
     def _stop_plugin_link(self) -> None:
+        self._stop_live_traffic()
         link = self.plugin_link
         self.plugin_link = None
         if link is not None:
@@ -593,6 +599,24 @@ class App:
 
     def _tick_live_traffic(self, state) -> None:
         """Живая сессия аэропорта: позиция игрока, время сима и очередь ВПП."""
+        icao = self._live_departure_icao()
+        session = None
+        link = self.plugin_link
+        if link is not None:
+            session = getattr(link, "plugin_session", None)
+        restarted = (
+            self.live is not None
+            and self._live_plugin_session
+            and session
+            and session != self._live_plugin_session
+        )
+        if session:
+            self._live_plugin_session = session
+        if restarted or (
+            self.live is not None and self._live_icao and icao and self._live_icao != icao
+        ):
+            self._stop_live_traffic()
+            self._live_failed = False
         if self.live is None:
             self._maybe_start_live_traffic(state)
         manager = self.live
@@ -602,6 +626,20 @@ class App:
         manager.set_wind(Wind.from_sim(state))
         manager.set_player(state)
         self.ctl.observe_traffic(manager.pilots())
+        atc = self.live_atc
+        if atc is None:
+            return
+        try:
+            qnh = int(round(float(getattr(state, "qnh_hpa", 1013.25) or 1013.25)))
+        except (TypeError, ValueError):
+            qnh = 1013
+        atc.set_qnh(qnh)
+        now = float(self.radio.clock())
+        last = self._live_atc_t
+        dt = 0.5 if last is None else max(0.0, now - last)
+        self._live_atc_t = now
+        atc.sync(manager.pilots())
+        atc.after_traffic(dt if dt > 0.0 else 0.5)
 
     def _live_state_ready(self, state) -> bool:
         """Первый снимок годится, когда есть связь и координаты игрока."""
@@ -629,20 +667,34 @@ class App:
             return
         if not self._live_state_ready(state):
             return
-        icao = str((self.cfg.get("flight_plan") or {}).get("departure") or "").strip().upper()
+        icao = self._live_departure_icao()
         if not icao:
             return
         manager = None
+        live_atc = None
         try:
+            from .ai.live import LiveTrafficAtc
             from .traffic.manager import TrafficManager
             from .traffic.spawner import TrafficSpawner, airport_from_nav, load_cifp_for
             nav = getattr(self.ctl, "nav", None)
             airport = airport_from_nav(nav, icao)
             if airport is None or not airport.stands:
                 return
+            field = self.airspace.airports.get(icao) or getattr(self.ctl, "dep", None)
+            taxi_network = nav.taxi_network(icao) if nav is not None else None
+            try:
+                qnh = int(round(float(getattr(state, "qnh_hpa", 1013.25) or 1013.25)))
+            except (TypeError, ValueError):
+                qnh = 1013
+            live_atc = LiveTrafficAtc(
+                self.radio, field,
+                sequencer=self.sequencer,
+                taxi_network=taxi_network,
+                qnh=qnh,
+            )
             manager = TrafficManager(
                 self.plugin_link, traffic=traffic,
-                taxi_network=nav.taxi_network(icao) if nav is not None else None,
+                taxi_network=taxi_network,
             )
             seed = traffic.get("seed")
             try:
@@ -651,8 +703,9 @@ class App:
                 seed = None
             spawner = TrafficSpawner.for_airport(
                 manager, airport, traffic=traffic, seed=seed, cfg=self.cfg,
-                cifp=load_cifp_for(icao, self.cfg), auto_clear=True,
+                cifp=load_cifp_for(icao, self.cfg), auto_clear=not live_atc.ready,
             )
+            live_atc.taxi_router = spawner.taxi_router
             manager.attach_spawner(spawner)
             player_lat = float(state.lat)
             player_lon = float(state.lon)
@@ -662,19 +715,42 @@ class App:
                 player_lat=player_lat, player_lon=player_lon,
                 player_on_ground=on_ground, local_time_sec=local_time,
             )
+            live_atc.sync(manager.pilots())
             manager.start()
             self.live = manager
+            self.live_atc = live_atc
+            self._live_icao = icao
+            self._live_atc_t = float(self.radio.clock())
+            link = self.plugin_link
+            self._live_plugin_session = getattr(link, "plugin_session", None) if link is not None else None
             log.info("Трафик %s: сессия, бортов %s", icao, len(manager.pilots()))
         except Exception:
             log.exception("Трафик: живая сессия не запущена")
             self._live_failed = True
             self.live = None
+            self.live_atc = None
+            self._live_icao = ""
+            self._live_atc_t = None
+            if live_atc is not None:
+                live_atc.close()
             if manager is not None:
                 manager.close()
 
+    def _live_departure_icao(self) -> str:
+        planned = str((self.cfg.get("flight_plan") or {}).get("departure") or "").strip().upper()
+        current = str(getattr(getattr(self.ctl, "dep", None), "icao", "") or "").strip().upper()
+        return current or planned
+
     def _stop_live_traffic(self) -> None:
+        atc = self.live_atc
+        self.live_atc = None
         manager = self.live
         self.live = None
+        self._live_icao = ""
+        self._live_atc_t = None
+        self._live_plugin_session = None
+        if atc is not None:
+            atc.close()
         if manager is not None:
             manager.close()
 

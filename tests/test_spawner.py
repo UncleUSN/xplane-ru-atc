@@ -606,8 +606,10 @@ def test_live_session_waits_for_player_state(monkeypatch):
         if pilot.state.on_ground:
             dist_m = haversine_km(PLAYER_FAR[0], PLAYER_FAR[1], pilot.state.lat, pilot.state.lon) * 1000.0
             assert dist_m > 1.0
-    app.live.close()
-    app.live = None
+    assert app.live_atc is not None and app.live_atc.ready
+    assert app.live.spawner.auto_clear is False
+    app._stop_live_traffic()
+    assert app.live is None and app.live_atc is None
 
 
 def test_far_departure_stand_matches_size_and_type():
