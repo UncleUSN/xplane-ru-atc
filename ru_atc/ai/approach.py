@@ -659,12 +659,14 @@ class ApproachAtc:
         events = flight.pilot.events
         fresh = events[flight.event_cursor:]
         flight.event_cursor = len(events)
-        if not self.auto_respond or not flight.arrival or flight.handed_off:
-            return
         if any(event is PilotEvent.GO_AROUND for event in fresh):
             # Уход: снова разрешаем заход, иначе борт так и останется в наборе.
             flight.approach_cleared = False
             flight.auto_issue = ""
+            flight.handed_off = False
+            flight.peer_checked_in = False
+        if not self.auto_respond or not flight.arrival or flight.handed_off:
+            return
         airborne = not flight.pilot.state.on_ground
         phase = flight.pilot.phase
         if (
@@ -683,6 +685,20 @@ class ApproachAtc:
             if going_around:
                 chase = getattr(flight.pilot, "_chase", None)
                 missed_done = bool(chase is not None and getattr(chase, "done", False))
+                # Набрали высоту ухода и ушли за полосу — можно строить повторный заход,
+                # даже если последняя точка ухода ещё не захвачена.
+                if not missed_done and agl >= 800.0:
+                    runway = flight.pilot.plan.arrival_runway
+                    from ..traffic.route import meters
+                    from ..airspace import angle_diff, bearing_deg
+                    dist = meters(
+                        flight.pilot.state.lat, flight.pilot.state.lon, runway.lat, runway.lon,
+                    )
+                    bearing = bearing_deg(
+                        runway.lat, runway.lon, flight.pilot.state.lat, flight.pilot.state.lon,
+                    )
+                    past = angle_diff(bearing, runway.heading_deg) <= 90.0
+                    missed_done = dist >= 2500.0 and past
             # На уходе сначала долетаем опубликованный уход, иначе заход
             # перебивает набор и борт крутит повтор разрешений.
             if (phase is not PilotPhase.CLIMB or agl >= 800.0) and (not going_around or missed_done):

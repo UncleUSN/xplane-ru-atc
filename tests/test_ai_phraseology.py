@@ -192,6 +192,10 @@ READBACK_CASES = [
      ["пересекаю", "ВПП", "06", "левая"]),
     (AtcInstruction("give_way", give_way_to="SBI25"),
      ["уступаю", "Сибирь", "25"]),
+    (AtcInstruction("pass_traffic", give_way_to="SBI25"),
+     ["ожидаю", "пропускаю", "Сибирь", "25"]),
+    (AtcInstruction("continue_taxi"),
+     ["продолжаю руление"]),
     (AtcInstruction("lineup", runway="24C"),
      ["исполнительный", "ВПП", "24"]),
     (AtcInstruction("takeoff", runway="24C"),
@@ -244,11 +248,11 @@ def test_readback_contains_every_key_element(instruction, keys):
     _has_all(phrase.display, instruction_keys(instruction))
     parsed = parse(phrase.display)
     assert RADIO.callsign in phrase.display
-    if instruction.kind != "give_way":
+    if instruction.kind not in ("give_way", "pass_traffic"):
         assert parsed.callsign is not None
         assert parsed.callsign.label == "Аэрофлот 1234"
     else:
-        # В повторе «уступите» первым звучит чужой борт, свой позывной — в конце.
+        # В повторе первым звучит чужой борт, свой позывной — в конце.
         assert "Сибирь 25" in phrase.display
 
 

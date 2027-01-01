@@ -695,6 +695,7 @@ class Pilot:
         self._granted.discard(Clearance.LANDING)
         self.waiting_for = None
         self._going_around = True
+        self._ga_t = self.t
         self._missed_recovered = False
         self._ils_inbound = False
         self._ils_committed = False
@@ -1088,6 +1089,16 @@ class Pilot:
         # Уход держит свою высоту и курс ВПП. Эшелон вылета здесь чужой:
         # после захвата точки борт выравнивается, а не лезет на FL350.
         if self._missed is not None:
+            agl = self.state.alt_ft - self.state.ground_ft
+            # Точка ухода иногда не захватывается. После набора высоты
+            # повторный заход всё равно должен начаться.
+            if (
+                not self._chase.done
+                and self.t - float(getattr(self, "_ga_t", self.t) or self.t) >= 80.0
+                and agl >= 700.0
+            ):
+                self._chase.done = True
+                self._chase.index = len(self._chase.points)
             point = self._chase.current()
             target = self._missed_altitude()
             if point is not None and point.alt_ft is not None:
@@ -1381,7 +1392,7 @@ class Pilot:
             # С обратной стороны или встречным курсом точка входа дальше:
             # разворот 180° на 3°/с уносит борт на несколько километров,
             # и у ближней точки он пересекает порог, так и не сев на луч.
-            outer_km = ILS_FINAL_KM + 8.0
+            outer_km = ILS_FINAL_KM + (4.0 if self._going_around else 8.0)
             outer_lat, outer_lon = destination(
                 runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outer_km,
             )

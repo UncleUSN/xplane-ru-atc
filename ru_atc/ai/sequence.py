@@ -514,6 +514,12 @@ class RunwaySequencer:
             PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.LANDING,
             PilotPhase.TAXI_IN, PilotPhase.ARRIVED,
         )
+        from ..traffic.pilot import PilotEvent
+        returning = bool(getattr(pilot, "_going_around", False)) or (
+            phase is PilotPhase.CLIMB and PilotEvent.GO_AROUND in getattr(pilot, "events", ())
+        )
+        if returning:
+            arrival = True
         if phase in (
             PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT,
             PilotPhase.LINEUP, PilotPhase.TAKEOFF,
@@ -523,7 +529,7 @@ class RunwaySequencer:
         arr = str(getattr(pilot.plan, "arrival_airport", "") or "").strip().upper()
         if dep and arr and dep != arr and phase in (
             PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT,
-        ):
+        ) and not returning:
             # Вылет на другой аэродром не становится прилётом, даже если
             # фаза когда-то ушла в снижение.
             arrival = False
@@ -554,8 +560,9 @@ class RunwaySequencer:
                 craft.requested = _infer_pilot_requested(pilot, arrival=arrival)
             if prev is not None:
                 craft.reserved = prev.reserved
-            if phase is PilotPhase.CLIMB and prev is not None and prev.role == ROLE_ARRIVAL:
-                # Уход на второй круг: из посадочной очереди выходит.
+            if phase is PilotPhase.CLIMB and (returning or (prev is not None and prev.role == ROLE_ARRIVAL)):
+                # Уход: из посадочной очереди выходит, но остаётся прилётом рядом
+                # с полосой — вылет не занимает ВПП, пока борт не ушёл на круг.
                 craft.role = ROLE_ARRIVAL
                 craft.requested = False
                 craft.stage = STAGE_APPROACH
@@ -916,12 +923,23 @@ class RunwaySequencer:
             )
         busy = occupant is not None or reserved is not None
         first = number == 1
+        inbound_close = any(
+            craft.ident != item.ident
+            and craft.role == ROLE_ARRIVAL
+            and not craft.on_ground
+            and craft.distance_m <= LANDING_CLEAR_M
+            and craft.stage in (STAGE_FINAL, STAGE_APPROACH, STAGE_LANDING)
+            and craft.alt_ft <= 4500.0
+            and (not runway or not craft.runway or same_runway(craft.runway, runway))
+            for craft in self._aircraft.values()
+        )
         may_lineup = (
             item.role == ROLE_DEPARTURE
             and item.requested
             and first
             and not busy
             and not short
+            and not inbound_close
             and item.stage in (STAGE_HOLD, "")
         )
         may_takeoff = (

@@ -39,7 +39,7 @@ from ..navdata.trajectory import (
     regional_variation,
 )
 from .kinematics import approach_altitude_ft, load_performance
-from .pilot import Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
+from .pilot import Clearance, Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
 from .plugin_link import load_constants
 from .route import GroundRoute, RoutePoint
 from .schedule import (
@@ -88,7 +88,11 @@ _PROTECTED_PHASES = frozenset({
     PilotPhase.TAKEOFF,
     PilotPhase.LANDING,
     PilotPhase.APPROACH,
+    PilotPhase.DESCENT,
+    PilotPhase.TAXI_IN,
 })
+# Руление дальше этого от КТА — ошибка маршрута, борт снимаем.
+TAXI_RADIUS_M = 5000.0
 _DEPARTING_AIR = frozenset({
     PilotPhase.CLIMB,
     PilotPhase.CRUISE,
@@ -272,6 +276,7 @@ class TrafficSpawner:
         self._release_arrived()
         self._despawn_departed()
         self._despawn_stuck()
+        self._despawn_off_airport()
         if self.schedule.density_percent <= 0:
             return
         self._ensure_schedule()
@@ -704,10 +709,17 @@ class TrafficSpawner:
                 continue
             if pilot.waiting_for is not None or pilot.ground_hold or pilot.give_way_hold:
                 continue
+            if pilot.waiting_for is Clearance.LINEUP or pilot.phase is PilotPhase.TAXI_OUT and (
+                getattr(pilot._chase, "holding", False)
+            ):
+                continue
             blocker, reason = ("", "")
             if hasattr(separation, "hold_info"):
                 blocker, reason = separation.hold_info(ident)
             if reason == "runway" or self._legit_ground_wait(pilot, blocker, separation):
+                continue
+            # Очередь к ВПП не снимаем даже по крайнему сроку.
+            if pilot.phase is PilotPhase.TAXI_OUT and pilot.waiting_for is not None:
                 continue
             other = self._pilot(blocker) if blocker else None
             if other is not None and other.state.gs_kt > 1.2:
@@ -769,8 +781,31 @@ class TrafficSpawner:
                 )
                 if dist_player < DESPAWN_PLAYER_KM:
                     continue
+            log.info(
+                "AI снят: %s вылет ушёл из зоны, фаза %s",
+                pilot.plan.callsign, pilot.phase.value,
+            )
             self.manager.remove(pilot.plan.ident)
             self._tracks.pop(pilot.plan.ident, None)
+
+    def _despawn_off_airport(self) -> None:
+        """Заруливание или выруливание дальше 5 км от КТА — ошибка, борт снимаем."""
+        airport_lat, airport_lon = self._airport_point()
+        for pilot in list(self.manager.pilots()):
+            if pilot.phase not in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
+                continue
+            dist_m = haversine_km(
+                airport_lat, airport_lon, pilot.state.lat, pilot.state.lon,
+            ) * 1000.0
+            if dist_m <= TAXI_RADIUS_M:
+                continue
+            log.error(
+                "AI снят: %s в фазе %s ушёл на %.1f км от аэродрома",
+                pilot.plan.callsign, pilot.phase.value, dist_m / 1000.0,
+            )
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
+            self.stands.release(pilot.plan.ident)
 
     def _protected(self, pilot: Pilot) -> bool:
         if pilot.phase in _PROTECTED_PHASES:
@@ -1243,7 +1278,7 @@ class TrafficSpawner:
             departure = router.to_runway(dep_stand, runway_dep.name, width=width)
         except Exception:
             departure = None
-        start = _nearest_node(self.airport, runway_arr.lat, runway_arr.lon)
+        start = _nearest_node(self.airport, runway_arr.lat, runway_arr.lon, limit_m=400.0)
         if start is not None:
             try:
                 arrival = router.to_stand(
@@ -1461,12 +1496,12 @@ def _fallback_cruise(runway: Runway | None, outbound: float, elev_ft: float) -> 
     return (RoutePoint(far[0], far[1], "cruise", elev_ft + 9000.0),)
 
 
-def _nearest_node(airport: AptAirport, lat: float, lon: float) -> int | None:
+def _nearest_node(airport: AptAirport, lat: float, lon: float, limit_m: float = 400.0) -> int | None:
     best = None
-    best_m = 1e12
+    best_m = float(limit_m)
     for node in airport.taxi_nodes:
         dist = haversine_km(lat, lon, node.lat, node.lon) * 1000.0
-        if dist < best_m:
+        if dist <= best_m:
             best_m = dist
             best = node.node_id
     return best

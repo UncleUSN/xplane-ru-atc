@@ -13,7 +13,8 @@ from typing import Iterable, Optional
 
 from ..controller import FALLBACK
 from ..radio_bus import RadioBus
-from ..traffic.pilot import Clearance, Pilot, PilotEvent, PilotPhase
+from ..traffic.pilot import Clearance, Pilot, PilotEvent, PilotPhase, with_taxi_routes
+from ..traffic.route import meters
 from ..traffic.stands import aircraft_fit
 from .approach import ApproachAtc
 from .ground import GroundAtc
@@ -32,6 +33,9 @@ _AIR = frozenset({
     PilotPhase.DESCENT, PilotPhase.APPROACH,
 })
 _STATIC = frozenset({PilotPhase.ARRIVED})
+# Дальше этого руление уже не аэродром, а ошибка маршрута.
+TAXI_RADIUS_M = 5000.0
+TAXI_JOIN_M = 180.0
 
 
 def unit_for(airport, role: str):
@@ -65,6 +69,16 @@ class LiveTrafficAtc:
         self.taxi_network = taxi_network
         self.taxi_router = taxi_router
         self.qnh = int(qnh)
+        self.separation = None
+        self.session_seed = 0
+        self.player_contact = None
+        self.player_callsign = ""
+        self.player_taxi_cleared = False
+        self.player_pushback_cleared = False
+        self.player_idle_s = 0.0
+        self.player_hold_for = ""
+        self.player_hold_said = False
+        self.player_release_said = False
         now = float(bus.clock() if clock_start is None else clock_start)
         self.ground: GroundAtc | None = None
         self.tower: TowerAtc | None = None
@@ -91,6 +105,8 @@ class LiveTrafficAtc:
                 clock_start=now,
                 sequencer=self.sequencer,
             )
+            self.ground.separation = self.separation
+            self.ground.session_seed = self.session_seed
         if tower_u is not None:
             self.tower = TowerAtc(
                 self.bus,
@@ -150,6 +166,26 @@ class LiveTrafficAtc:
         if self.ground is not None:
             self.ground.qnh = self.qnh
 
+    def bind_runtime(self, *, separation=None, seed: int = 0) -> None:
+        self.separation = separation
+        self.session_seed = int(seed or 0)
+        if self.ground is not None:
+            self.ground.separation = separation
+            self.ground.session_seed = self.session_seed
+
+    def set_player_motion(
+        self,
+        contact,
+        *,
+        callsign: str = "",
+        taxi_cleared: bool = False,
+        pushback_cleared: bool = False,
+    ) -> None:
+        self.player_contact = contact
+        self.player_callsign = callsign
+        self.player_taxi_cleared = bool(taxi_cleared)
+        self.player_pushback_cleared = bool(pushback_cleared)
+
     def sync(self, pilots: Iterable[Pilot]) -> None:
         """Поставить новые борта на связь и снять ушедшие."""
         live = {pilot.plan.ident: pilot for pilot in pilots}
@@ -158,6 +194,8 @@ class LiveTrafficAtc:
                 self._drop(ident)
         for pilot in live.values():
             self._ensure(pilot)
+        if self.ground is not None:
+            self.ground.linked_pilots = dict(live)
         self._handoff_ready()
 
     def after_traffic(self, dt: float) -> None:
@@ -176,7 +214,9 @@ class LiveTrafficAtc:
             self.radar.after_traffic(step)
         if self.approach is not None:
             self.approach.after_traffic(step)
+        self._replan_arrivals()
         self._recover_missed()
+        self._resolve_player_priority(step)
         self._handoff_ready()
 
     def close(self) -> None:
@@ -284,12 +324,82 @@ class LiveTrafficAtc:
         width, _equipment = aircraft_fit(pilot.plan.icao_type)
         try:
             if arrival:
-                return None
+                return self._arrival_taxi_route(pilot, width=width)
             stand = pilot.plan.stand.name
             runway = pilot.plan.departure_runway.name
             return router.to_runway(stand, runway, width=width)
         except Exception:
             return None
+
+    def _arrival_taxi_route(self, pilot: Pilot, *, width: str = ""):
+        """Маршрут от текущей точки схода, не от порога посадки."""
+        router = self.taxi_router
+        if router is None:
+            return None
+        network = getattr(router, "network", None)
+        nodes = getattr(network, "nodes", {}) or {}
+        start = _nearest_node_id(nodes, pilot.state.lat, pilot.state.lon, TAXI_JOIN_M)
+        if start is None:
+            runway = pilot.plan.arrival_runway
+            start = _nearest_node_id(nodes, runway.lat, runway.lon, 400.0)
+        if start is None:
+            return None
+        try:
+            route = router.to_stand(
+                start,
+                pilot.plan.arrival_stand.name,
+                width=width,
+                arrival_runway=pilot.plan.arrival_runway.name,
+            )
+        except Exception:
+            return None
+        if route is None:
+            return None
+        arp_lat = float(pilot.plan.arrival_runway.lat)
+        arp_lon = float(pilot.plan.arrival_runway.lon)
+        for point in getattr(route, "points", ()) or ():
+            if meters(arp_lat, arp_lon, float(point.lat), float(point.lon)) > 12000.0:
+                log.error(
+                    "Трафик: маршрут заруливания %s уходит дальше %.0f м от аэродрома",
+                    pilot.plan.callsign, TAXI_RADIUS_M,
+                )
+                return None
+        return route
+
+    def _replan_arrivals(self) -> None:
+        seen = set()
+        for unit in (self.ground, self.tower):
+            if unit is None:
+                continue
+            for flight in list(unit.flights.values()):
+                pilot = flight.pilot
+                ident = pilot.plan.ident
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                if pilot.phase is not PilotPhase.TAXI_IN or not pilot.state.on_ground:
+                    continue
+                if getattr(pilot, "_taxi_in_replanned", False):
+                    continue
+                runway = pilot.plan.arrival_runway
+                need = any(
+                    meters(runway.lat, runway.lon, point.lat, point.lon) > TAXI_RADIUS_M
+                    for point in pilot.plan.taxi_in.points
+                )
+                if not need:
+                    pilot._taxi_in_replanned = True
+                    continue
+                width, _equipment = aircraft_fit(pilot.plan.icao_type)
+                route = self._arrival_taxi_route(pilot, width=width)
+                if route is not None:
+                    try:
+                        pilot.plan = with_taxi_routes(pilot.plan, arrival=route)
+                        pilot._arm_phase(PilotPhase.TAXI_IN)
+                        if self.ground is not None and ident in self.ground.flights:
+                            self.ground.flights[ident].route = route
+                    except ValueError:
+                        log.exception("Трафик: маршрут заруливания %s не подставился", ident)
+                pilot._taxi_in_replanned = True
 
     def _handoff_ready(self) -> None:
         if self.ground is None or self.tower is None:
@@ -333,30 +443,86 @@ class LiveTrafficAtc:
 
     def _recover_missed(self) -> None:
         """После ухода снимаем борт с вышки и снова сажаем на круг/подход."""
-        if self.tower is None:
-            return
         target = self.radar or self.approach
         if target is None:
             return
-        for ident, flight in list(self.tower.flights.items()):
-            pilot = flight.pilot
-            if not flight.arrival or pilot.state.on_ground:
+        seen = set()
+        for unit in (self.tower, self.radar, self.approach):
+            if unit is None:
                 continue
-            if not flight.reported_go_around and PilotEvent.GO_AROUND not in pilot.events:
-                continue
-            if pilot.phase is not PilotPhase.CLIMB:
-                continue
-            # Событие ухода остаётся в журнале пилота. Без этой метки борт
-            # снимали с вышки после каждой передачи и снова выдавали заход.
-            if getattr(pilot, "_missed_recovered", False):
-                continue
-            self._drop(ident)
-            try:
-                self._assign_air(pilot)
-                pilot._missed_recovered = True
-            except Exception:
-                log.exception("Трафик: борт %s не вернулся на круг после ухода", ident)
-                pilot.auto_clear = True
+            for ident, flight in list(unit.flights.items()):
+                if ident in seen:
+                    continue
+                pilot = flight.pilot
+                if not getattr(flight, "arrival", True) or pilot.state.on_ground:
+                    continue
+                if PilotEvent.GO_AROUND not in pilot.events and not getattr(pilot, "_going_around", False):
+                    continue
+                if pilot.phase is not PilotPhase.CLIMB:
+                    continue
+                if getattr(pilot, "_missed_recovered", False):
+                    continue
+                seen.add(ident)
+                if unit is target:
+                    flight.handed_off = False
+                    if hasattr(flight, "approach_cleared"):
+                        flight.approach_cleared = False
+                    pilot._missed_recovered = True
+                    continue
+                self._drop(ident)
+                try:
+                    self._assign_air(pilot)
+                    pilot._missed_recovered = True
+                except Exception:
+                    log.exception("Трафик: борт %s не вернулся на круг после ухода", ident)
+                    pilot.auto_clear = True
+
+    def _resolve_player_priority(self, dt: float) -> None:
+        """Игрок стоит без движения: AI получает приоритет, игроку — ожидание."""
+        from .taxi_priority import PLAYER_IDLE_YIELD_S, player_keeps_priority
+        from ..traffic.separation import PLAYER_IDENT, STILL_KT, player_from_sim
+
+        contact = self.player_contact
+        if contact is None and hasattr(self, "_player_sim"):
+            contact = player_from_sim(self._player_sim)
+        sep = self.separation
+        if sep is None or contact is None or self.ground is None:
+            return
+        gs_kt = float(getattr(contact, "gs_kt", 0.0) or 0.0)
+        keeps = player_keeps_priority(
+            gs_kt=gs_kt,
+            taxi_cleared=self.player_taxi_cleared,
+            pushback_cleared=self.player_pushback_cleared,
+        ) or gs_kt > STILL_KT
+        idle = gs_kt <= STILL_KT
+        waiting = []
+        holds = sep.current_holds() if hasattr(sep, "current_holds") else {}
+        for ident, (blocker, _reason) in holds.items():
+            if blocker == PLAYER_IDENT:
+                waiting.append(ident)
+        if keeps or not idle or not waiting:
+            self.player_idle_s = 0.0
+            if self.player_hold_said and not waiting:
+                self.player_release_said = False
+                self.player_hold_for = ""
+                self.player_hold_said = False
+                sep.clear_player_yield()
+                self.ground.player_release = True
+            return
+        self.player_idle_s += max(0.0, float(dt))
+        if self.player_idle_s < PLAYER_IDLE_YIELD_S:
+            return
+        winner = waiting[0]
+        flight = self.ground.flights.get(winner)
+        callsign = flight.callsign if flight is not None else winner
+        sep.set_player_yield(winner)
+        sep.grant_priority(winner, "player")
+        if flight is not None:
+            flight.pilot.set_separation(hold=False, follow_gs_kt=None)
+        if not self.player_hold_said:
+            self.player_hold_for = callsign
+            self.player_hold_said = True
+            self.ground.player_hold_for = callsign
 
     def _fallback_tower(self) -> None:
         """Вышки нет: иначе борт навсегда останется на предварительном."""
@@ -370,3 +536,14 @@ class LiveTrafficAtc:
                 pilot.grant(Clearance.TAKEOFF)
             if pilot.waiting_for is Clearance.LANDING:
                 pilot.grant(Clearance.LANDING)
+
+
+def _nearest_node_id(nodes, lat: float, lon: float, limit_m: float):
+    best = None
+    best_d = float(limit_m)
+    for node_id, node in (nodes or {}).items():
+        dist = meters(float(lat), float(lon), float(node.lat), float(node.lon))
+        if dist <= best_d:
+            best_d = dist
+            best = int(node_id)
+    return best
