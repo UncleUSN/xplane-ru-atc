@@ -238,3 +238,21 @@ def test_active_microphone_blocks_portaudio_reinit(out_sd):
     audio_mod._last_refresh = 0.0
     assert refresh_portaudio(out_sd, force=True) is True
     assert out_sd.terminates == 1
+
+
+def test_mme_truncated_name_matches_windows_endpoint(out_sd):
+    full = "Наушники гарнитуры пилота USB"
+    out_sd.devs[1]["name"] = full[:31]
+    chosen = resolve_output_device(None, sd=out_sd, windows_name=full)
+    assert chosen == 1
+
+
+def test_active_output_blocks_portaudio_reinit(out_sd):
+    from ru_atc.voice.audio import note_output_stream
+
+    note_output_stream(1)
+    try:
+        assert refresh_portaudio(out_sd, force=True) is False
+        assert out_sd.terminates == 0
+    finally:
+        note_output_stream(-1)

@@ -186,6 +186,9 @@ class Separation:
         self.runways = tuple(runways)
         self._held: set[str] = set()
         self._wait_s: dict[str, float] = {}
+        self._hold_s: dict[str, float] = {}
+        self._hold_why: dict[str, tuple[str, str]] = {}
+        self._stopped_s: dict[str, float] = {}
         self._degree: dict[int, int] = {}
         self._nodes: list[tuple[int, float, float]] = []
         self._edges: list[tuple[int, int, float, float, float, float, str]] = []
@@ -353,12 +356,18 @@ class Separation:
                 pilot.set_separation(hold=False, follow_gs_kt=None)
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 continue
             me = next((contact for contact in ground if contact.ident == ident), None)
             if me is None:
                 pilot.set_separation(hold=False, follow_gs_kt=None)
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 continue
             hold, blocker, reason, slow = self._ground_for(pilot, me, ground)
             if hold:
@@ -379,21 +388,51 @@ class Separation:
             if ident in holds:
                 self._held.add(ident)
                 self._wait_s[ident] = self._wait_s.get(ident, 0.0) + step
+                self._hold_s[ident] = self._hold_s.get(ident, 0.0) + step
+                hold = holds[ident]
+                self._hold_why[ident] = (hold.blocker, hold.reason)
+                if pilot.state.gs_kt <= STILL_KT:
+                    self._stopped_s[ident] = self._stopped_s.get(ident, 0.0) + step
+                else:
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=True, follow_gs_kt=None)
             elif ident in self._go_until:
                 # На разъезде старший идёт медленно: уступивший уже стоит рядом.
                 self._held.discard(ident)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                if pilot.state.gs_kt > STILL_KT:
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=pilot.performance.taxi_slow_kt)
             elif ident in follow_gs:
+                # Замедление за лидером — не стоянка. Крайний срок снятия
+                # считает только полную остановку separation_hold.
                 self._held.discard(ident)
+                # Прежний смысл _wait_s: и удержание, и медленное следование.
+                # Перестроение маршрута смотрит на это время.
                 self._wait_s[ident] = self._wait_s.get(ident, 0.0) + step
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=follow_gs[ident])
             elif pilot.phase in _TAXI_PHASES or (
                 pilot.phase is PilotPhase.TAKEOFF and pilot.state.on_ground
             ):
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                # Короткий сброс hold не обнуляет стоянку: иначе взаимная
+                # остановка мигает и не доходит до крайнего срока.
+                if pilot.state.gs_kt > STILL_KT:
+                    self._hold_why.pop(ident, None)
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=None)
+        live = {pilot.plan.ident for pilot in pilots}
+        for stale in [ident for ident in list(self._hold_s) + list(self._stopped_s) if ident not in live]:
+            self._hold_s.pop(stale, None)
+            self._hold_why.pop(stale, None)
+            self._wait_s.pop(stale, None)
+            self._stopped_s.pop(stale, None)
 
     def _ground_for(
         self,
@@ -477,7 +516,13 @@ class Separation:
         # Занятый участок: чужой борт на отрезке к следующей точке.
         if target is not None:
             blocker = _segment_blocker(me, target.lat, target.lon, ground)
-            if blocker is not None:
+            # На длинном участке едущий лидер в километре не должен держать
+            # хвост полной остановкой: ближе 400 м снова работает обычный резерв.
+            if blocker is not None and not (
+                self.taxi_network is not None
+                and blocker.gs_kt > STILL_KT
+                and meters(me.lat, me.lon, blocker.lat, blocker.lon) > FOLLOW_SLOW_M
+            ):
                 return True, blocker.ident, "segment", None
 
         # ВПП занята — на исполнительный и на полосу не выезжаем.
@@ -785,11 +830,21 @@ class Separation:
         self._hold_note = current
 
     def stuck_idents(self, limit_s: float = STUCK_DESPAWN_S) -> list[str]:
-        """Борта, которые держат separation дольше крайнего срока."""
-        return [
-            ident for ident, waited in self._wait_s.items()
-            if waited >= float(limit_s)
-        ]
+        """Борта, которые стоят в separation дольше крайнего срока.
+
+        Считаем время стоянки, а не непрерывный hold: удержание может
+        мигнуть на тик, и взаимная остановка иначе не доходит до срока.
+        """
+        limit = float(limit_s)
+        found = []
+        for ident, waited in self._stopped_s.items():
+            if waited >= limit:
+                found.append(ident)
+        return found
+
+    def hold_info(self, ident: str) -> tuple[str, str]:
+        """Кого ждёт борт и почему. Пустая пара — удержания нет."""
+        return self._hold_why.get(ident, ("", ""))
 
     def _corridor_of(self, contact: TrafficContact) -> int | None:
         found = self._nearest_edge(contact)

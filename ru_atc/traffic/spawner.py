@@ -702,16 +702,56 @@ class TrafficSpawner:
                 continue
             if not pilot.separation_hold:
                 continue
-            if pilot.waiting_for is not None:
+            if pilot.waiting_for is not None or pilot.ground_hold or pilot.give_way_hold:
+                continue
+            blocker, reason = ("", "")
+            if hasattr(separation, "hold_info"):
+                blocker, reason = separation.hold_info(ident)
+            if reason == "runway" or self._legit_ground_wait(pilot, blocker, separation):
+                continue
+            other = self._pilot(blocker) if blocker else None
+            if other is not None and other.state.gs_kt > 1.2:
+                # Блокер ещё едет: это очередь, а не взаимная остановка.
                 continue
             callsign = pilot.plan.callsign
             log.warning(
-                "AI снят: %s стоял на рулении дольше %.0f с, причина separation_hold",
-                callsign, STUCK_DESPAWN_S,
+                "AI снят: %s стоял на рулении дольше %.0f с, ждёт %s, причина %s",
+                callsign, STUCK_DESPAWN_S, blocker or "-", reason or "separation_hold",
             )
             self.manager.remove(ident)
             self._tracks.pop(ident, None)
             self.stands.release(ident)
+
+    def _legit_ground_wait(self, pilot: Pilot, blocker: str, separation) -> bool:
+        """Очередь на ВПП, ожидание игрока и стоянка до выруливания — не зависание."""
+        if pilot.phase in (PilotPhase.PARKED, PilotPhase.ARRIVED, PilotPhase.LINEUP, PilotPhase.TAKEOFF):
+            return True
+        seen = set()
+        current = blocker
+        while current and current not in seen:
+            seen.add(current)
+            if current == "player":
+                return True
+            other = self._pilot(current)
+            if other is None:
+                break
+            if other.phase in (
+                PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING, PilotPhase.PARKED,
+            ):
+                return True
+            if other.waiting_for is not None:
+                return True
+            if hasattr(separation, "hold_info"):
+                _blk, other_reason = separation.hold_info(current)
+                if other_reason == "runway":
+                    return True
+            if other.ground_hold:
+                return True
+            nxt = ""
+            if hasattr(separation, "hold_info"):
+                nxt, _reason = separation.hold_info(current)
+            current = nxt
+        return False
 
     def _despawn_departed(self) -> None:
         airport_lat, airport_lon = self._airport_point()

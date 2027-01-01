@@ -595,6 +595,8 @@ class Pilot:
         self._missed: tuple[RoutePoint, ...] | None = None
         self._going_around = False
         self._missed_recovered = False
+        self._ils_inbound = False
+        self._ils_committed = False
         self._leg_heading = plan.departure_runway.heading_deg
         self.atc = AtcGuidance()
         wind = wind if wind is not None else Wind.calm()
@@ -694,6 +696,8 @@ class Pilot:
         self.waiting_for = None
         self._going_around = True
         self._missed_recovered = False
+        self._ils_inbound = False
+        self._ils_committed = False
         self.atc.approach_cleared = False
         self.atc.established = False
         self.atc.direct = None
@@ -785,6 +789,8 @@ class Pilot:
         self.atc.established = False
         self.atc.hold_fix = None
         self.atc.hold_leg = ""
+        self._ils_inbound = False
+        self._ils_committed = False
 
     def resume_own_navigation(self) -> None:
         """Снять курс, точку, схему и заход. Высота и скорость остаются."""
@@ -1341,6 +1347,8 @@ class Pilot:
             if self.phase is not PilotPhase.APPROACH:
                 self._enter(PilotPhase.APPROACH)
             self._emit(PilotEvent.ESTABLISHED)
+            self._ils_inbound = False
+            self._ils_committed = False
             return
         alt = self._assigned_altitude(self.state.alt_ft)
         segment = self._air_segment()
@@ -1349,22 +1357,65 @@ class Pilot:
         # Сначала выходим на фиксированную точку прямой, и только рядом с ней
         # ведём луч. Иначе после ухода борт цепляет «свою» сторону далеко от оси
         # и снова уходит с курса, так и не захватив ILS.
+        hdg_err = angle_diff(self.state.heading_deg, runway.heading_deg)
+        lined_up = (
+            on_side
+            and dist >= ILS_ESTABLISH_MIN_M
+            and abs(xtk) <= ILS_CROSS_M * 2.0
+            and hdg_err <= 50.0
+        )
+        reverse = (not on_side) or hdg_err > 80.0
+        if lined_up or (
+            self._ils_inbound and on_side and hdg_err <= 40.0
+        ) or (
+            self._ils_committed and on_side and not reverse
+        ):
+            heading = self._ils_intercept_heading(xtk if on_side else 0.0)
+            if not on_side:
+                heading = runway.heading_deg
+            self._fly(dt, self._speed(
+                segment, alt_ft=alt, heading_deg=heading, airborne=True,
+            ))
+            return
+        if reverse or self._ils_inbound:
+            # С обратной стороны или встречным курсом точка входа дальше:
+            # разворот 180° на 3°/с уносит борт на несколько километров,
+            # и у ближней точки он пересекает порог, так и не сев на луч.
+            outer_km = ILS_FINAL_KM + 8.0
+            outer_lat, outer_lon = destination(
+                runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outer_km,
+            )
+            outer_dist = meters(self.state.lat, self.state.lon, outer_lat, outer_lon)
+            if not self._ils_inbound:
+                if outer_dist > 2200.0:
+                    self._fly(dt, self._speed(
+                        segment, alt_ft=alt, lat=outer_lat, lon=outer_lon, airborne=True,
+                    ))
+                    return
+                self._ils_inbound = True
+            if not on_side and outer_dist > 7000.0:
+                self._ils_inbound = False
+                self._fly(dt, self._speed(
+                    segment, alt_ft=alt, lat=outer_lat, lon=outer_lon, airborne=True,
+                ))
+                return
+            self._fly(dt, self._speed(
+                segment, alt_ft=alt, heading_deg=runway.heading_deg, airborne=True,
+            ))
+            return
         join_km = ILS_FINAL_KM + 2.0
         join_lat, join_lon = destination(
             runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, join_km,
         )
         join_dist = meters(self.state.lat, self.state.lon, join_lat, join_lon)
-        lined_up = (
-            on_side
-            and dist >= ILS_ESTABLISH_MIN_M
-            and abs(xtk) <= ILS_CROSS_M * 2.0
-            and angle_diff(self.state.heading_deg, runway.heading_deg) <= 50.0
-        )
         if not lined_up and join_dist > 1800.0:
             self._fly(dt, self._speed(
                 segment, alt_ft=alt, lat=join_lat, lon=join_lon, airborne=True,
             ))
             return
+        # У точки прямой ведём луч и больше не возвращаемся к ней:
+        # иначе разворот срывается в круг.
+        self._ils_committed = True
         heading = self._ils_intercept_heading(xtk if on_side else 0.0)
         if not on_side:
             heading = runway.heading_deg

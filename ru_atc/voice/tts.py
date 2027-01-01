@@ -148,6 +148,7 @@ class Pyttsx3TTS(TTSBase):
         self.voice_gender = "male"
         self._owner_ident: Optional[int] = None
         self._com_initialized = False
+        self._bound_output = None
         self._probe()
 
     def _probe(self) -> None:
@@ -196,6 +197,17 @@ class Pyttsx3TTS(TTSBase):
         _release_engine(engine)
         _sapi_com_uninit(self._com_initialized)
         self._com_initialized = False
+        self._bound_output = None
+
+    def follow_default_output(self, device_key) -> None:
+        """SAPI запоминает устройство при создании движка. Смена default — пересоздать."""
+        key = None if device_key in (None, "") else str(device_key)
+        if self.engine is not None and self._bound_output == key:
+            return
+        if self.engine is not None:
+            self.release_thread()
+        self.bind_to_current_thread()
+        self._bound_output = key
 
     def speak_direct(self, text: str):
         self.bind_to_current_thread()
@@ -384,15 +396,22 @@ class Speaker:
             # SAPI сам берёт текущее устройство Windows по умолчанию.
             # Явный output_device SAPI не умеет, поэтому тогда пишем WAV
             # и играем тем же выбором, что Silero и AI-радио.
-            from .audio import resolve_output_device
+            from .audio import resolve_output_device, windows_default_output_name
+            device_key = None
             try:
-                resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
+                device_key = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
             except Exception as e:
                 log.debug("pyttsx3: устройство вывода: %s", e)
             spec = self.cfg.get("output_device")
             if spec not in (None, ""):
                 self._speak_pyttsx3_file(text)
                 return
+            # SAPI сам играет в default Windows, но кэширует endpoint на время жизни движка.
+            follow = windows_default_output_name() or device_key
+            try:
+                self.tts.follow_default_output(follow)
+            except Exception as e:
+                log.debug("pyttsx3: смена устройства: %s", e)
             self.tts.speak_direct(text)
             return
         # Тот же выбор, что и у портрета в окне: unit_voices, иначе silero_speaker.
@@ -406,12 +425,14 @@ class Speaker:
             from .radio_fx import radio_effect
             audio = radio_effect(audio, sr, float(self.cfg.get("radio_noise", 0.015)))
         from .audio import play_audio, resolve_output_device
-        try:
-            device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
-        except Exception as e:
-            log.error("Устройство вывода: %s — использую устройство по умолчанию", e)
-            device = None
+        # Выбор устройства и воспроизведение под одной блокировкой с AI-радио:
+        # иначе соседний поток успевает перечитать PortAudio, пока этот ещё не открыл выход.
         with self.play_lock:
+            try:
+                device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
+            except Exception as e:
+                log.error("Устройство вывода: %s — использую устройство по умолчанию", e)
+                device = None
             play_audio(audio, sr, device=device)
 
     def _speak_pyttsx3_file(self, text: str) -> None:
@@ -440,8 +461,8 @@ class Speaker:
                 audio = (audio - 128.0) / 128.0
             if channels > 1:
                 audio = audio.reshape(-1, channels).mean(axis=1)
-            device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
             with self.play_lock:
+                device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
                 play_audio(audio, sr, device=device)
         finally:
             try:
