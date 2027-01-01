@@ -706,6 +706,7 @@ class App:
                 cifp=load_cifp_for(icao, self.cfg), auto_clear=not live_atc.ready,
             )
             live_atc.taxi_router = spawner.taxi_router
+            manager.separation.set_taxi_router(spawner.taxi_router)
             manager.attach_spawner(spawner)
             player_lat = float(state.lat)
             player_lon = float(state.lon)

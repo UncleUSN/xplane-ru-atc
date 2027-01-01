@@ -519,6 +519,14 @@ class RunwaySequencer:
             PilotPhase.LINEUP, PilotPhase.TAKEOFF,
         ):
             arrival = False
+        dep = str(getattr(pilot.plan, "departure_airport", "") or "").strip().upper()
+        arr = str(getattr(pilot.plan, "arrival_airport", "") or "").strip().upper()
+        if dep and arr and dep != arr and phase in (
+            PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT,
+        ):
+            # Вылет на другой аэродром не становится прилётом, даже если
+            # фаза когда-то ушла в снижение.
+            arrival = False
         runway = (
             pilot.plan.arrival_runway.name if arrival else pilot.plan.departure_runway.name
         )

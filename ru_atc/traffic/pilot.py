@@ -594,6 +594,7 @@ class Pilot:
         self._announced_ready = False
         self._missed: tuple[RoutePoint, ...] | None = None
         self._going_around = False
+        self._missed_recovered = False
         self._leg_heading = plan.departure_runway.heading_deg
         self.atc = AtcGuidance()
         wind = wind if wind is not None else Wind.calm()
@@ -692,6 +693,7 @@ class Pilot:
         self._granted.discard(Clearance.LANDING)
         self.waiting_for = None
         self._going_around = True
+        self._missed_recovered = False
         self.atc.approach_cleared = False
         self.atc.established = False
         self.atc.direct = None
@@ -1113,6 +1115,10 @@ class Pilot:
         if self.atc.nav_locked():
             return
         if self._chase.done and self._leveled(cruise):
+            # Вылет на другой аэродром после SID уходит из зоны и снимается.
+            # Иначе пилот сам начинает STAR обратно и садится на ту же ВПП.
+            if self._leaves_airport():
+                return
             self._enter(PilotPhase.DESCENT)
 
     def _descent(self, dt: float) -> None:
@@ -1340,21 +1346,30 @@ class Pilot:
         segment = self._air_segment()
         runway = self.plan.arrival_runway
         dist, xtk, on_side = self._localizer()
-        # После разрешения захода ведём луч, а не старый курс векторения:
-        # параллельный курс в стороне от оси иначе так и не перехватит ILS.
-        if on_side:
-            heading = self._ils_intercept_heading(xtk)
+        # Сначала выходим на фиксированную точку прямой, и только рядом с ней
+        # ведём луч. Иначе после ухода борт цепляет «свою» сторону далеко от оси
+        # и снова уходит с курса, так и не захватив ILS.
+        join_km = ILS_FINAL_KM + 2.0
+        join_lat, join_lon = destination(
+            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, join_km,
+        )
+        join_dist = meters(self.state.lat, self.state.lon, join_lat, join_lon)
+        lined_up = (
+            on_side
+            and dist >= ILS_ESTABLISH_MIN_M
+            and abs(xtk) <= ILS_CROSS_M * 2.0
+            and angle_diff(self.state.heading_deg, runway.heading_deg) <= 50.0
+        )
+        if not lined_up and join_dist > 1800.0:
             self._fly(dt, self._speed(
-                segment, alt_ft=alt, heading_deg=heading, airborne=True,
+                segment, alt_ft=alt, lat=join_lat, lon=join_lon, airborne=True,
             ))
             return
-        # Заход с обратной стороны или из-за порога: выходим на прямую спереди.
-        outbound_km = max(ILS_FINAL_KM, dist / 1000.0 + 2.0)
-        lat, lon = destination(
-            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outbound_km,
-        )
+        heading = self._ils_intercept_heading(xtk if on_side else 0.0)
+        if not on_side:
+            heading = runway.heading_deg
         self._fly(dt, self._speed(
-            segment, alt_ft=alt, lat=lat, lon=lon, airborne=True,
+            segment, alt_ft=alt, heading_deg=heading, airborne=True,
         ))
 
     def _ils_intercept_heading(self, xtk: float) -> float:
@@ -1424,6 +1439,12 @@ class Pilot:
         state = self.state
         return abs(state.alt_ft - alt_ft) < ALT_TOL_FT and abs(state.vs_fpm) < VS_LEVEL_FPM
 
+    def _leaves_airport(self) -> bool:
+        """Вылет на другой аэродром: после круиза не снижаться обратно."""
+        dep = str(self.plan.departure_airport or "").strip().upper()
+        arr = str(self.plan.arrival_airport or "").strip().upper()
+        return bool(dep and arr and dep != arr)
+
     def _speed(self, segment: SpeedSegment, point: RoutePoint | None = None, **kwargs) -> KinematicCommand:
         if kwargs.get("alt_ft") is not None and kwargs.get("vs_fpm") is not None:
             raise RuntimeError("высота и вертикальная скорость заданы вместе")
@@ -1473,7 +1494,10 @@ class Pilot:
         self.phase_at.append(self.t)
         self.phase_started = self.t
         self._arm_phase(phase)
-        log.info("AI-фаза: %s -> %s", PHASE_RU[old], PHASE_RU[phase])
+        log.info(
+            "AI-фаза: %s %s -> %s",
+            self.plan.callsign, PHASE_RU[old], PHASE_RU[phase],
+        )
         if phase is PilotPhase.CRUISE:
             self._emit(PilotEvent.LEVEL_CRUISE)
         elif phase is PilotPhase.APPROACH:

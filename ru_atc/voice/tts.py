@@ -208,6 +208,12 @@ class Pyttsx3TTS(TTSBase):
             raise
         log.debug("pyttsx3: воспроизведение завершено")
 
+    def synth_to_wav(self, text: str, path: str) -> None:
+        """Свести фразу в WAV, чтобы играть её общим путём sounddevice."""
+        self.bind_to_current_thread()
+        self.engine.save_to_file(text, path)
+        self.engine.runAndWait()
+
 
 class EdgeTTS(TTSBase):
     """Microsoft Edge online TTS (нужен интернет). Требует edge-tts и miniaudio для декодирования mp3."""
@@ -375,6 +381,18 @@ class Speaker:
     def _speak(self, text: str, unit_type: str):
         if isinstance(self.tts, Pyttsx3TTS):
             log.debug("TTS: говорю через pyttsx3")
+            # SAPI сам берёт текущее устройство Windows по умолчанию.
+            # Явный output_device SAPI не умеет, поэтому тогда пишем WAV
+            # и играем тем же выбором, что Silero и AI-радио.
+            from .audio import resolve_output_device
+            try:
+                resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
+            except Exception as e:
+                log.debug("pyttsx3: устройство вывода: %s", e)
+            spec = self.cfg.get("output_device")
+            if spec not in (None, ""):
+                self._speak_pyttsx3_file(text)
+                return
             self.tts.speak_direct(text)
             return
         # Тот же выбор, что и у портрета в окне: unit_voices, иначе silero_speaker.
@@ -387,14 +405,46 @@ class Speaker:
         if self.cfg.get("radio_effect", True):
             from .radio_fx import radio_effect
             audio = radio_effect(audio, sr, float(self.cfg.get("radio_noise", 0.015)))
-        import sounddevice as sd
-        if not hasattr(self, "_out_dev"):
-            from .audio import resolve_device
-            try:
-                self._out_dev = resolve_device(self.cfg.get("output_device"), "output", self.cfg.get("host_api"))
-            except Exception as e:
-                log.error("Устройство вывода: %s — использую устройство по умолчанию", e)
-                self._out_dev = None
-        from .audio import play_audio
+        from .audio import play_audio, resolve_output_device
+        try:
+            device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
+        except Exception as e:
+            log.error("Устройство вывода: %s — использую устройство по умолчанию", e)
+            device = None
         with self.play_lock:
-            play_audio(audio, sr, device=self._out_dev)
+            play_audio(audio, sr, device=device)
+
+    def _speak_pyttsx3_file(self, text: str) -> None:
+        import tempfile
+        import wave
+        from pathlib import Path
+
+        import numpy as np
+
+        from .audio import play_audio, resolve_output_device
+
+        handle = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        handle.close()
+        path = Path(handle.name)
+        try:
+            self.tts.synth_to_wav(text, str(path))
+            with wave.open(str(path), "rb") as wav:
+                sr = wav.getframerate()
+                channels = wav.getnchannels()
+                width = wav.getsampwidth()
+                raw = wav.readframes(wav.getnframes())
+            if width == 2:
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            else:
+                audio = np.frombuffer(raw, dtype=np.uint8).astype(np.float32)
+                audio = (audio - 128.0) / 128.0
+            if channels > 1:
+                audio = audio.reshape(-1, channels).mean(axis=1)
+            device = resolve_output_device(self.cfg.get("output_device"), self.cfg.get("host_api"))
+            with self.play_lock:
+                play_audio(audio, sr, device=device)
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass

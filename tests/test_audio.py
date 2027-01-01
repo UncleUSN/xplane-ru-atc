@@ -2,7 +2,18 @@
 import numpy as np
 import pytest
 
-from ru_atc.voice.audio import MicError, Recorder, explain_error, resample_to, resolve_device, to_mono
+from ru_atc.voice import audio as audio_mod
+from ru_atc.voice.audio import (
+    MicError,
+    Recorder,
+    explain_error,
+    note_input_stream,
+    refresh_portaudio,
+    resample_to,
+    resolve_device,
+    resolve_output_device,
+    to_mono,
+)
 
 
 class PortAudioError(Exception):
@@ -142,3 +153,88 @@ def test_resample_and_mono():
     assert resample_to(x, 44100, 16000).size == pytest.approx(17415, abs=2)
     st = np.stack([np.ones(10), np.zeros(10)], axis=1)
     assert np.allclose(to_mono(st), 0.5)
+
+
+class FakeOutSD:
+    """PortAudio с переключаемым default output и счётчиком переинициализаций."""
+
+    def __init__(self):
+        self.default_out = 0
+        self.terminates = 0
+        self.initializes = 0
+        self.devs = [
+            {"name": "Динамики (Realtek)", "hostapi": 0, "max_input_channels": 0,
+             "max_output_channels": 2, "default_samplerate": 48000},
+            {"name": "Наушники (Headset)", "hostapi": 0, "max_input_channels": 0,
+             "max_output_channels": 2, "default_samplerate": 48000},
+        ]
+
+    def _terminate(self):
+        self.terminates += 1
+
+    def _initialize(self):
+        self.initializes += 1
+
+    def query_hostapis(self, idx=None):
+        apis = [{"name": "Windows WASAPI", "default_input_device": -1,
+                 "default_output_device": self.default_out}]
+        return apis if idx is None else apis[idx]
+
+    def query_devices(self, device=None, kind=None):
+        if device is None and kind is None:
+            return list(self.devs)
+        if device is None:
+            device = self.default_out
+        info = dict(self.devs[device])
+        info["index"] = device
+        return info
+
+
+@pytest.fixture
+def out_sd(monkeypatch):
+    audio_mod._last_refresh = 0.0
+    audio_mod._last_output_name = None
+    audio_mod._active_inputs = 0
+    audio_mod._active_outputs = 0
+    monkeypatch.setattr(audio_mod, "windows_default_output_name", lambda: None)
+    return FakeOutSD()
+
+
+def test_output_follows_default_change_between_phrases(out_sd, caplog):
+    caplog.set_level("INFO", logger="ru_atc.voice.audio")
+    first = resolve_output_device(None, sd=out_sd)
+    assert first == 0
+    out_sd.default_out = 1
+    audio_mod._last_refresh = 0.0
+    second = resolve_output_device(None, sd=out_sd)
+    assert second == 1
+    assert out_sd.terminates >= 2
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Устройство вывода: Динамики (Realtek)" in messages
+    assert "Устройство вывода: Наушники (Headset)" in messages
+
+
+def test_missing_configured_output_falls_back_to_default(out_sd, caplog):
+    caplog.set_level("WARNING", logger="ru_atc.voice.audio")
+    chosen = resolve_output_device(99, sd=out_sd)
+    assert chosen == 0
+    assert any("не найдено" in record.getMessage() for record in caplog.records)
+    chosen = resolve_output_device("logitech", sd=out_sd)
+    assert chosen == 0
+
+
+def test_active_microphone_blocks_portaudio_reinit(out_sd):
+    note_input_stream(1)
+    try:
+        assert refresh_portaudio(out_sd, force=True) is False
+        assert out_sd.terminates == 0
+        # Пока микрофон открыт, default всё равно можно выбрать по текущему списку.
+        out_sd.default_out = 1
+        chosen = resolve_output_device(None, sd=out_sd, windows_name="Наушники (Headset)")
+        assert chosen == 1
+        assert out_sd.terminates == 0
+    finally:
+        note_input_stream(-1)
+    audio_mod._last_refresh = 0.0
+    assert refresh_portaudio(out_sd, force=True) is True
+    assert out_sd.terminates == 1

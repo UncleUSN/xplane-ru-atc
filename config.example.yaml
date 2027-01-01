@@ -131,7 +131,9 @@ voice:
   ptt_key: "caps lock"     # клавиша (библиотека keyboard): "caps lock", "right ctrl", "f12"...
   ptt_joystick: null       # {device: 0, button: 5} — кнопка джойстика через pygame
   input_device: null       # null = устройство записи Windows по умолчанию; индекс (5) или часть имени ("acer", "headset")
-  output_device: null      # то же для наушников
+  output_device: null      # null = текущее устройство вывода Windows по умолчанию
+                           # (динамики или гарнитура; смена во время работы подхватывается
+                           # перед следующей фразой). Индекс или часть имени закрепляет устройство.
   host_api: null           # предпочтительный звуковой API при поиске по имени: WASAPI | MME | DirectSound
                            # список устройств: python tools/mictest.py --list
   stt_engine: vosk         # vosk | whisper

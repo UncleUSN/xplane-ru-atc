@@ -43,8 +43,14 @@ class _Link:
 
 
 class _Nav:
+    def __init__(self, apt=None):
+        self._net = None
+        if apt is not None and getattr(apt, "taxi_nodes", None):
+            from ru_atc.navdata.parse_apt import TaxiNetwork
+            self._net = TaxiNetwork.from_airport(apt)
+
     def taxi_network(self, icao):
-        return None
+        return self._net
 
 
 def _player(apt, *, com_mhz: float, t: float = 0.0) -> SimState:
@@ -82,7 +88,7 @@ def _app(monkeypatch, apt, clock):
     app = App(cfg, demo=True, no_voice=True)
     app.radio.clock = lambda: clock["t"]
     app.plugin_link = _Link()
-    app.ctl.nav = _Nav()
+    app.ctl.nav = _Nav(apt)
     monkeypatch.setattr(
         "ru_atc.traffic.spawner.airport_from_nav",
         lambda nav, icao: apt,
@@ -324,6 +330,82 @@ def test_live_traffic_resets_on_plugin_reconnect(monkeypatch):
     assert app.live_atc is not None and app.live_atc is not first
     assert app.live is not None
     _freeze(app.live)
+    app._stop_live_traffic()
+
+
+def test_uuee_live_session_keeps_taxiways_moving_and_departures_take_off(monkeypatch):
+    """Офлайн-прогон живой сессии UUEE: 2400 с без вечной стоянки на рулении."""
+    from ru_atc.traffic.route import meters
+
+    apt = _airport()
+    clock = {"t": 1000.0}
+    app = _app(monkeypatch, apt, clock)
+    ground = app.airspace.airports["UUEE"].unit("ground")
+    state = _start(app, apt, clock, com_mhz=ground.freq)
+
+    stands = list(apt.stands)
+    for pilot in app.live.pilots():
+        if not pilot.state.on_ground:
+            continue
+        nearest = min(meters(pilot.state.lat, pilot.state.lon, stand.lat, stand.lon) for stand in stands)
+        assert nearest <= 8.0, f"{pilot.plan.callsign} появился не на стоянке"
+
+    still_since = {}
+    took_off = False
+    taxi_phases = {
+        PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT, PilotPhase.TAXI_IN, PilotPhase.LINEUP,
+    }
+    for step in range(2400):
+        _step(app, state, clock)
+        now = step + 1
+        if any(
+            PilotPhase.TAKEOFF in pilot.phases or pilot.phase in (
+                PilotPhase.TAKEOFF, PilotPhase.CLIMB, PilotPhase.CRUISE,
+            )
+            for pilot in app.live.pilots()
+        ):
+            took_off = True
+        waiting_runway = set()
+        for pilot in app.live.pilots():
+            if pilot.waiting_for is not None and pilot.waiting_for.value in ("lineup", "takeoff"):
+                waiting_runway.add(pilot.plan.ident)
+            if pilot.phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING):
+                waiting_runway.add(pilot.plan.ident)
+        for pilot in app.live.pilots():
+            ident = pilot.plan.ident
+            # Очередь к занятой ВПП — не взаимная блокировка рулёжки.
+            queued = ident in waiting_runway or any(
+                other.plan.ident in waiting_runway
+                and other.state.on_ground
+                and meters(pilot.state.lat, pilot.state.lon, other.state.lat, other.state.lon) < 280.0
+                for other in app.live.pilots()
+            )
+            stuck = (
+                pilot.state.on_ground
+                and pilot.state.gs_kt < 1.2
+                and pilot.phase in taxi_phases
+                and not queued
+            )
+            if stuck:
+                still_since.setdefault(ident, now)
+                assert now - still_since[ident] <= 180, (
+                    f"{pilot.plan.callsign} стоит на рулении {now - still_since[ident]} с "
+                    f"в фазе {pilot.phase.value}"
+                )
+            else:
+                still_since.pop(ident, None)
+        # Вылет на другой аэродром не должен сам заходить на посадку.
+        for pilot in app.live.pilots():
+            dep = str(pilot.plan.departure_airport or "").upper()
+            arr = str(pilot.plan.arrival_airport or "").upper()
+            if dep and arr and dep != arr and pilot.phase in (
+                PilotPhase.CLIMB, PilotPhase.CRUISE,
+            ):
+                assert PilotPhase.DESCENT not in pilot.phases or pilot.phases.index(
+                    PilotPhase.DESCENT
+                ) < pilot.phases.index(PilotPhase.CLIMB)
+
+    assert took_off, "за 2400 с ни один вылет не взлетел"
     app._stop_live_traffic()
 
 

@@ -271,6 +271,7 @@ class TrafficSpawner:
         self._age_parked(step)
         self._release_arrived()
         self._despawn_departed()
+        self._despawn_stuck()
         if self.schedule.density_percent <= 0:
             return
         self._ensure_schedule()
@@ -480,6 +481,10 @@ class TrafficSpawner:
         )
         if stand is None:
             return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — прилёт %s не бронируем", stand.name, ident)
+            self.stands.release(ident)
+            return False
         plan = self._build_plan(flight, dep_stand=stand, arr_stand=stand, **plan_bits)
         if plan is None:
             self.stands.release(ident)
@@ -499,6 +504,10 @@ class TrafficSpawner:
         if stand is None:
             return False
         if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
+            return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — борт %s не ставим", stand.name, ident)
             self.stands.release(ident)
             return False
         arrival = stand
@@ -529,6 +538,10 @@ class TrafficSpawner:
         if stand is None:
             return False
         if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
+            return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — борт %s не ставим", stand.name, ident)
             self.stands.release(ident)
             return False
         plan = self._build_plan(
@@ -636,6 +649,69 @@ class TrafficSpawner:
 
     def stand_near_player_km(self) -> float:
         return STAND_NEAR_PLAYER_KM
+
+    def _stand_is_parking(self, stand: AptStand) -> bool:
+        """Стоянка, а не точка на рулёжке или полосе."""
+        from .separation import RUNWAY_HALF_WIDTH_M, _along_cross
+
+        lat, lon = float(stand.lat), float(stand.lon)
+        for runway in self.airport.runways:
+            other_lat = getattr(runway, "opposite_lat", None)
+            other_lon = getattr(runway, "opposite_lon", None)
+            if other_lat is None or other_lon is None:
+                continue
+            along, cross = _along_cross(
+                lat, lon, float(runway.lat), float(runway.lon),
+                float(other_lat), float(other_lon),
+            )
+            length = haversine_km(runway.lat, runway.lon, other_lat, other_lon) * 1000.0
+            if -40.0 <= along <= length + 40.0 and abs(cross) <= RUNWAY_HALF_WIDTH_M:
+                return False
+        # Осевая рулёжки: стоянка обычно в стороне. Если точка лежит на ребре
+        # ближе 12 м, это уже рулёжная дорожка, а не место стоянки.
+        nodes = {node.node_id: node for node in self.airport.taxi_nodes}
+        for edge in self.airport.taxi_edges:
+            if getattr(edge, "kind", "") == "runway":
+                continue
+            start = nodes.get(edge.start_id)
+            end = nodes.get(edge.end_id)
+            if start is None or end is None:
+                continue
+            along, cross = _along_cross(
+                lat, lon, float(start.lat), float(start.lon), float(end.lat), float(end.lon),
+            )
+            length = haversine_km(start.lat, start.lon, end.lat, end.lon) * 1000.0
+            if 0.0 <= along <= length and abs(cross) <= 12.0:
+                return False
+        return True
+
+    def _despawn_stuck(self) -> None:
+        """Крайний рубеж: борт, который держит руление дольше срока, снимаем."""
+        from .separation import STUCK_DESPAWN_S
+
+        separation = getattr(self.manager, "separation", None)
+        if separation is None or not hasattr(separation, "stuck_idents"):
+            return
+        for ident in separation.stuck_idents(STUCK_DESPAWN_S):
+            pilot = self._pilot(ident)
+            if pilot is None:
+                continue
+            if pilot.phase in _PROTECTED_PHASES:
+                continue
+            if not pilot.state.on_ground or pilot.state.gs_kt > 1.2:
+                continue
+            if not pilot.separation_hold:
+                continue
+            if pilot.waiting_for is not None:
+                continue
+            callsign = pilot.plan.callsign
+            log.warning(
+                "AI снят: %s стоял на рулении дольше %.0f с, причина separation_hold",
+                callsign, STUCK_DESPAWN_S,
+            )
+            self.manager.remove(ident)
+            self._tracks.pop(ident, None)
+            self.stands.release(ident)
 
     def _despawn_departed(self) -> None:
         airport_lat, airport_lon = self._airport_point()
@@ -753,6 +829,10 @@ class TrafficSpawner:
             ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
         )
         if stand is None:
+            return None
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — вылет %s не ставим", stand.name, ident)
+            self.stands.release(ident)
             return None
         if not prefer_far or self._player_lat is None or not self._player_on_ground:
             if self._stand_clear_of_player(stand):

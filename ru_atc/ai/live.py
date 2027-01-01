@@ -247,9 +247,12 @@ class LiveTrafficAtc:
 
     def _assign_air(self, pilot: Pilot) -> None:
         arrival = (
-            pilot.phase in (PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CRUISE)
+            pilot.phase in (PilotPhase.DESCENT, PilotPhase.APPROACH)
             or bool(getattr(pilot, "_going_around", False))
-            or PilotEvent.GO_AROUND in pilot.events
+            or (
+                PilotEvent.GO_AROUND in pilot.events
+                and pilot.phase in (PilotPhase.CLIMB, PilotPhase.APPROACH, PilotPhase.DESCENT)
+            )
         )
         target = None
         if arrival:
@@ -343,9 +346,14 @@ class LiveTrafficAtc:
                 continue
             if pilot.phase is not PilotPhase.CLIMB:
                 continue
+            # Событие ухода остаётся в журнале пилота. Без этой метки борт
+            # снимали с вышки после каждой передачи и снова выдавали заход.
+            if getattr(pilot, "_missed_recovered", False):
+                continue
             self._drop(ident)
             try:
                 self._assign_air(pilot)
+                pilot._missed_recovered = True
             except Exception:
                 log.exception("Трафик: борт %s не вернулся на круг после ухода", ident)
                 pilot.auto_clear = True

@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
@@ -19,6 +20,8 @@ from ..airspace import angle_diff, bearing_deg, destination
 from ..navdata.trajectory import regional_variation
 from .pilot import Pilot, PilotPhase
 from .route import meters
+
+log = logging.getLogger(__name__)
 
 PLAYER_IDENT = "player"
 DEFAULT_FINAL_SEPARATION_KM = 5.0
@@ -63,6 +66,10 @@ FINAL_HEADING_DEG = 35.0
 FINAL_CORRIDOR_DEG = 40.0
 # Ниже этой путевой борт на земле считается стоящим.
 STILL_KT = 1.2
+# Стоящий на рулении дольше этого — уже не обычная очередь у развилки.
+STUCK_WAIT_S = 75.0
+# Крайний срок: борт снимаем, чтобы не держать рулёжку всю сессию.
+STUCK_DESPAWN_S = 300.0
 
 _GROUND_PHASES = frozenset({
     PilotPhase.PARKED,
@@ -84,6 +91,7 @@ _APPROACH_PHASES = frozenset({PilotPhase.APPROACH, PilotPhase.LANDING})
 _RUNWAY_PHASES = frozenset({
     PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING,
 })
+_PARKED_PHASES = frozenset({PilotPhase.PARKED, PilotPhase.ARRIVED})
 
 
 def normalize_final_separation_km(value) -> float:
@@ -188,6 +196,7 @@ class Separation:
         self._corridors: list[tuple[int, ...]] = []
         self._edge_corridor: dict[tuple[int, int], int] = {}
         self._rerouted_at: dict[str, float] = {}
+        self._hold_note: dict[str, tuple[str, str, str]] = {}
         if taxi_network is not None:
             self._index_network(taxi_network)
 
@@ -307,6 +316,8 @@ class Separation:
         for pilot in pilots:
             if pilot.phase not in _APPROACH_PHASES or pilot.state.on_ground:
                 continue
+            if getattr(pilot, "_going_around", False):
+                continue
             strip = _strip_for(pilot.plan.arrival_runway.name, strips)
             if strip is None:
                 strip = RunwayStrip(
@@ -360,6 +371,7 @@ class Separation:
         self._apply_passage(holds, ground)
         self._enforce_hard_gap(holds, ground, by_ident)
         self._reroute_stuck(holds, ground, by_ident)
+        self._log_holds(holds, by_ident)
 
         step = max(0.0, float(dt))
         for pilot in pilots:
@@ -568,7 +580,8 @@ class Separation:
         if ahead is not None and (mine is None or ahead[0] != mine[0]):
             keys.append(ahead)
         for key, direction, name in keys:
-            claim_key = name or f"{key[0]}-{key[1]}"
+            # Участок, а не вся длина РД: иначе стоящий на «B» запирает всю Браво.
+            claim_key = f"{key[0]}-{key[1]}"
             claimed = self._claim.get(claim_key)
             if claimed is None:
                 continue
@@ -576,18 +589,23 @@ class Separation:
             if owner == me.ident or owner_dir == direction:
                 continue
             blocker = next((item for item in ground if item.ident == owner), None)
-            if blocker is not None:
-                return blocker
+            if blocker is None:
+                continue
+            if meters(me.lat, me.lon, blocker.lat, blocker.lon) > HEAD_ON_M + 40.0:
+                continue
+            return blocker
         return None
 
     def _refresh_claims(self, ground: Sequence[TrafficContact]) -> None:
         on_taxiway: dict[str, list[tuple[str, int]]] = {}
         for contact in ground:
+            if contact.phase in _PARKED_PHASES:
+                continue
             found = self._nearest_edge(contact)
             if found is None:
                 continue
             key, direction, name = found
-            claim_key = name or f"{key[0]}-{key[1]}"
+            claim_key = f"{key[0]}-{key[1]}"
             on_taxiway.setdefault(claim_key, []).append((contact.ident, direction))
         kept: dict[str, tuple[str, int]] = {}
         for name, (owner, direction) in self._claim.items():
@@ -745,6 +763,34 @@ class Separation:
                 return False
         return True
 
+    def _log_holds(self, holds: dict[str, _Hold], pilots: dict[str, Pilot]) -> None:
+        current = {}
+        for ident, hold in holds.items():
+            pilot = pilots.get(ident)
+            callsign = pilot.plan.callsign if pilot is not None else ident
+            blocker = pilots.get(hold.blocker)
+            blocker_cs = blocker.plan.callsign if blocker is not None else (hold.blocker or "-")
+            segment = ""
+            if pilot is not None:
+                target = pilot.taxi_target()
+                segment = str(getattr(target, "name", "") or "")
+            note = (callsign, segment, blocker_cs, hold.reason)
+            current[ident] = note
+            prev = self._hold_note.get(ident)
+            if prev != note:
+                log.info(
+                    "AI стоит: %s, участок %s, ждёт %s, причина %s",
+                    callsign, segment or "-", blocker_cs, hold.reason,
+                )
+        self._hold_note = current
+
+    def stuck_idents(self, limit_s: float = STUCK_DESPAWN_S) -> list[str]:
+        """Борта, которые держат separation дольше крайнего срока."""
+        return [
+            ident for ident, waited in self._wait_s.items()
+            if waited >= float(limit_s)
+        ]
+
     def _corridor_of(self, contact: TrafficContact) -> int | None:
         found = self._nearest_edge(contact)
         if found is None:
@@ -788,6 +834,8 @@ class Separation:
             if other.ident == me.ident:
                 continue
             if other.phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING):
+                continue
+            if other.phase in _PARKED_PHASES:
                 continue
             other_corridor = self._corridor_of(other)
             if other_corridor != wanted:
@@ -1129,6 +1177,8 @@ def _leader_ahead(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap > FOLLOW_SLOW_M or gap < 1.0:
             continue
         bearing = bearing_deg(me.lat, me.lon, other.lat, other.lon)
@@ -1152,6 +1202,8 @@ def _occupant_of(
     for other in ground:
         if other.ident == ignore:
             continue
+        if other.phase in _PARKED_PHASES:
+            continue
         dist = meters(lat, lon, other.lat, other.lon)
         if dist <= best_d:
             best_d = dist
@@ -1167,6 +1219,8 @@ def _segment_blocker(
         return None
     for other in ground:
         if other.ident == me.ident:
+            continue
+        if other.phase in _PARKED_PHASES:
             continue
         along, cross = _along_cross(other.lat, other.lon, me.lat, me.lon, lat, lon)
         if 8.0 < along < length - 5.0 and abs(cross) <= 18.0:
@@ -1186,6 +1240,8 @@ def _nearest_ground(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap < best_gap:
             best_gap = gap
             best = other
@@ -1291,6 +1347,8 @@ def _head_on(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap > limit_m or gap < 1.0:
             continue
         bearing = bearing_deg(me.lat, me.lon, other.lat, other.lon)

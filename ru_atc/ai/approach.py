@@ -678,7 +678,14 @@ class ApproachAtc:
         ):
             # После ухода ждём набор, иначе сразу развернём на глиссаду у земли.
             agl = flight.pilot.state.alt_ft - flight.pilot.state.ground_ft
-            if phase is not PilotPhase.CLIMB or agl >= 800.0:
+            going_around = bool(getattr(flight.pilot, "_going_around", False))
+            missed_done = True
+            if going_around:
+                chase = getattr(flight.pilot, "_chase", None)
+                missed_done = bool(chase is not None and getattr(chase, "done", False))
+            # На уходе сначала долетаем опубликованный уход, иначе заход
+            # перебивает набор и борт крутит повтор разрешений.
+            if (phase is not PilotPhase.CLIMB or agl >= 800.0) and (not going_around or missed_done):
                 flight.auto_issue = "approach"
         established = flight.pilot.atc.established or (
             phase is PilotPhase.APPROACH and flight.pilot._ils_established()
