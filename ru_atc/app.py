@@ -735,6 +735,13 @@ class App:
             )
             live_atc.taxi_router = spawner.taxi_router
             live_atc.bind_runtime(separation=manager.separation, seed=0 if seed is None else seed)
+            if self.sequencer is not None:
+                from .ai.sequence import strips_from_apt
+                strips = strips_from_apt(airport)
+                if strips:
+                    self.sequencer.set_strips(strips)
+                if taxi_network is not None:
+                    self.sequencer.set_taxi_network(taxi_network)
             manager.separation.set_taxi_router(spawner.taxi_router)
             manager.attach_spawner(spawner)
             player_lat = float(state.lat)

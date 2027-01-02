@@ -687,18 +687,20 @@ class ApproachAtc:
                 missed_done = bool(chase is not None and getattr(chase, "done", False))
                 # Набрали высоту ухода и ушли за полосу — можно строить повторный заход,
                 # даже если последняя точка ухода ещё не захвачена.
-                if not missed_done and agl >= 800.0:
-                    runway = flight.pilot.plan.arrival_runway
-                    from ..traffic.route import meters
-                    from ..airspace import angle_diff, bearing_deg
-                    dist = meters(
-                        flight.pilot.state.lat, flight.pilot.state.lon, runway.lat, runway.lon,
-                    )
-                    bearing = bearing_deg(
-                        runway.lat, runway.lon, flight.pilot.state.lat, flight.pilot.state.lon,
-                    )
-                    past = angle_diff(bearing, runway.heading_deg) <= 90.0
-                    missed_done = dist >= 2500.0 and past
+                ga_age = float(getattr(flight.pilot, "t", 0.0) or 0.0) - float(
+                    getattr(flight.pilot, "_ga_t", 0.0) or 0.0
+                )
+                runway = flight.pilot.plan.arrival_runway
+                from ..traffic.route import meters
+                dist = meters(
+                    flight.pilot.state.lat, flight.pilot.state.lon, runway.lat, runway.lon,
+                )
+                # Над полосой и сразу после ухода заход не выдаём: иначе борт
+                # снова проходит порог на высоте ухода и уходит ещё раз.
+                if dist < 6000.0 or agl < 700.0:
+                    missed_done = False
+                elif not missed_done and ga_age >= 45.0:
+                    missed_done = True
             # На уходе сначала долетаем опубликованный уход, иначе заход
             # перебивает набор и борт крутит повтор разрешений.
             if (phase is not PilotPhase.CLIMB or agl >= 800.0) and (not going_around or missed_done):

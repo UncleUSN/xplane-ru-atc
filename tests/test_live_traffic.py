@@ -409,6 +409,48 @@ def test_uuee_live_session_keeps_taxiways_moving_and_departures_take_off(monkeyp
     app._stop_live_traffic()
 
 
+@pytest.mark.parametrize("seed", (3, 7))
+def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed):
+    """UUEE seed 3 и 7: вылеты взлетают, прилёты садятся, руление не уезжает за 5 км."""
+    from ru_atc.traffic.route import meters
+
+    apt = _airport()
+    clock = {"t": 1000.0}
+    app = _app(monkeypatch, apt, clock)
+    app.cfg["traffic"]["seed"] = seed
+    ground = app.airspace.airports["UUEE"].unit("ground")
+    state = _start(app, apt, clock, com_mhz=ground.freq)
+    landed = set()
+    took_off = set()
+    seen = {}
+    for step in range(2400):
+        _step(app, state, clock)
+        for pilot in app.live.pilots():
+            ident = pilot.plan.ident
+            seen[ident] = pilot
+            if pilot.state.on_ground and pilot.phase in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
+                dist = meters(apt.lat, apt.lon, pilot.state.lat, pilot.state.lon)
+                assert dist <= 5000.0, f"{pilot.plan.callsign} ушёл на {dist:.0f} м"
+            inbound = (
+                str(pilot.plan.arrival_airport or "").upper() == "UUEE"
+                and str(pilot.plan.departure_airport or "").upper() != "UUEE"
+            )
+            outbound = (
+                str(pilot.plan.departure_airport or "").upper() == "UUEE"
+                and str(pilot.plan.arrival_airport or "").upper() != "UUEE"
+            )
+            if inbound and pilot.phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN, PilotPhase.ARRIVED):
+                landed.add(ident)
+            if outbound and (
+                PilotPhase.TAKEOFF in pilot.phases
+                or pilot.phase in (PilotPhase.TAKEOFF, PilotPhase.CLIMB, PilotPhase.CRUISE)
+            ):
+                took_off.add(ident)
+    assert took_off, f"seed {seed}: ни один вылет не взлетел"
+    assert landed, f"seed {seed}: ни один прилёт не сел"
+    app._stop_live_traffic()
+
+
 def test_uuee_live_units_resolve_delivery_ground_tower_approach(monkeypatch):
     apt = _airport()
     clock = {"t": 7000.0}

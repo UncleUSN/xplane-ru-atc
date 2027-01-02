@@ -207,6 +207,7 @@ class Separation:
         self._player_yield_to = ""
         self._priority_over: dict[str, set[str]] = {}
         self._holds_now: dict[str, _Hold] = {}
+        self._active_strips: tuple = ()
         if taxi_network is not None:
             self._index_network(taxi_network)
 
@@ -232,6 +233,9 @@ class Separation:
         if player is not None and _player_present(player):
             contacts.append(player)
         strips = self._strips(pilots)
+        self._active_strips = strips
+        if not hasattr(self, "_active_strips"):
+            self._active_strips = ()
         self._air(pilots, contacts, strips)
         self._ground(pilots, contacts, dt)
 
@@ -296,6 +300,10 @@ class Separation:
                 self._corridors.append(tuple(chain))
                 for left, right in zip(chain, chain[1:]):
                     self._edge_corridor[(min(left, right), max(left, right))] = corridor_id
+
+    def _on_any_runway(self, contact: TrafficContact) -> bool:
+        strips = getattr(self, "_active_strips", ()) or self.runways
+        return any(_near_strip(contact, strip) for strip in strips)
 
     def _strips(self, pilots: Sequence[Pilot]) -> tuple[RunwayStrip, ...]:
         if self.runways:
@@ -378,6 +386,17 @@ class Separation:
                 self._stopped_s.pop(ident, None)
                 continue
             hold, blocker, reason, slow = self._ground_for(pilot, me, ground)
+            # Исполнительный уже выехал: встречный на РД не должен держать его
+            # на месте, иначе резерв ВПП запирает посадку.
+            if (
+                hold
+                and pilot.phase is PilotPhase.LINEUP
+                and reason != "gap"
+                and blocker
+            ):
+                other = by_ident.get(blocker)
+                if other is None or meters(me.lat, me.lon, other.state.lat, other.state.lon) >= HARD_GAP_M:
+                    hold = False
             if hold:
                 holds[ident] = _Hold(ident, blocker, reason)
             elif slow is not None:
@@ -450,6 +469,13 @@ class Separation:
         ground: Sequence[TrafficContact],
     ) -> tuple[bool, str, str, float | None]:
         target = pilot.taxi_target()
+        # Пока прилёт ещё на полосе, коридор и встречный не останавливают сход:
+        # иначе борт замирает на ВПП и запирает посадку и взлёт.
+        if me.vacating and self._on_any_runway(me):
+            leader, gap = _leader_ahead(me, ground)
+            if leader is not None and gap < FOLLOW_STOP_M:
+                return True, leader.ident, "follow", None
+            return False, "", "", None
         # Пока прилёт ещё на перроне, вылет не съезжает со стоянки в тот же коридор.
         if (
             not me.vacating
@@ -484,8 +510,9 @@ class Separation:
                 and head.gs_kt <= STILL_KT
                 and _route_opens_gap(pilot, me, head)
             )
-            if not clears and (other_moving or i_yield or gap < FOLLOW_STOP_M):
-                return True, head.ident, "head-on", None
+            if not clears and (other_moving or i_yield or gap < HEAD_ON_M):
+                if not self._yields_to(me.ident, head.ident):
+                    return True, head.ident, "head-on", None
 
         # Дистанция за впереди идущим. Тормоз 1.5 уз/с с 20 узлов — около 70 м.
         leader, gap = _leader_ahead(me, ground)
@@ -1026,6 +1053,8 @@ class Separation:
                 continue
             if gap < HARD_GAP_M and pilot is not None and _route_opens_gap(pilot, me, other):
                 continue
+            if pilot is not None and getattr(pilot, "back_taxi", False) and gap >= 24.0:
+                continue
             if ahead or gap < HARD_GAP_M:
                 return True
         return False
@@ -1239,7 +1268,7 @@ def _strip_for(name: str, strips: Sequence[RunwayStrip]) -> RunwayStrip | None:
     for strip in strips:
         if _same_runway(strip.name, name):
             return strip
-    return strips[0] if len(strips) == 1 else None
+    return None
 
 
 def _on_final(contact: TrafficContact, strip: RunwayStrip) -> bool:

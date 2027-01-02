@@ -577,6 +577,9 @@ class Pilot:
         self.separation_hold = False
         self.give_way_hold = False
         self.give_way_to = ""
+        self.back_taxi = False
+        self._back_taxi_from = None
+        self._was_on_final = False
         self.follow_gs_kt: float | None = None
         self.lineup_forced = False
         self.liftoff_m: float | None = None
@@ -973,6 +976,21 @@ class Pilot:
             return
 
     def _taxi(self, dt: float, *, to_lineup: bool) -> None:
+        if self.back_taxi:
+            # Нос к носу: уступающий сдаёт назад, иначе разъехаться нельзя.
+            if self._back_taxi_from is None:
+                self._back_taxi_from = (self.state.lat, self.state.lon)
+            moved = meters(
+                self._back_taxi_from[0], self._back_taxi_from[1],
+                self.state.lat, self.state.lon,
+            )
+            if moved >= 35.0:
+                self.back_taxi = False
+                self._back_taxi_from = None
+            else:
+                back = (self.state.heading_deg + 180.0) % 360.0
+                self._fly(dt, self._speed(SpeedSegment.TAXI, heading_deg=back, airborne=False))
+                return
         if self.held_on_ground():
             self._stop(dt, self.state.heading_deg)
             return
@@ -1161,6 +1179,18 @@ class Pilot:
             return
         state = self.state
         runway = self.plan.arrival_runway
+        _dist, _xtk, on_side = self._localizer()
+        if on_side:
+            self._was_on_final = True
+        # Порог уже позади после захода с прямой, а борт ещё высоко — это пролёт.
+        if (
+            not on_side
+            and getattr(self, "_was_on_final", False)
+            and not state.on_ground
+            and state.alt_ft - self._decision_floor_ft() > 60.0
+        ):
+            self.go_around()
+            return
         dist = meters(state.lat, state.lon, runway.lat, runway.lon)
         vs = self._approach_vs(dist)
         point = self._chase.current()
@@ -1392,13 +1422,13 @@ class Pilot:
             # С обратной стороны или встречным курсом точка входа дальше:
             # разворот 180° на 3°/с уносит борт на несколько километров,
             # и у ближней точки он пересекает порог, так и не сев на луч.
-            outer_km = ILS_FINAL_KM + (4.0 if self._going_around else 8.0)
+            outer_km = ILS_FINAL_KM + (2.0 if self._going_around else 8.0)
             outer_lat, outer_lon = destination(
                 runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outer_km,
             )
             outer_dist = meters(self.state.lat, self.state.lon, outer_lat, outer_lon)
             if not self._ils_inbound:
-                if outer_dist > 2200.0:
+                if outer_dist > (1200.0 if self._going_around else 2200.0):
                     self._fly(dt, self._speed(
                         segment, alt_ft=alt, lat=outer_lat, lon=outer_lon, airborne=True,
                     ))

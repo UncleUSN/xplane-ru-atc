@@ -115,6 +115,7 @@ class GroundAtc:
         self.separation = None
         self.session_seed = 0
         self._pass_issued: dict[str, str] = {}
+        self._pass_conflicts: set[tuple[str, str]] = set()
         self._continue_issued: set[str] = set()
         self.player_hold_for = ""
         self.player_release = False
@@ -557,7 +558,7 @@ class GroundAtc:
         holds = {}
         raw = sep.current_holds() if hasattr(sep, "current_holds") else {}
         for ident, (blocker, reason) in raw.items():
-            if reason in ("head-on", "corridor", "segment", "bubble", "node", "yield"):
+            if reason in ("head-on", "corridor", "segment", "bubble", "node", "yield", "gap", "follow"):
                 holds[ident] = blocker
         groups = deadlock_groups(holds)
         seen_pairs = {tuple(sorted(group)) for group in groups}
@@ -627,15 +628,24 @@ class GroundAtc:
                 reverse = yielder.ident in self.separation._priority_over and winner.ident in self.separation._priority_over.get(yielder.ident, ())
                 if reverse:
                     continue
+            conflict = (yielder.ident, winner.ident)
             if yielder.ident in self.flights:
-                already = bool(yielder_pilot.give_way_hold)
-                if not already:
+                if conflict not in self._pass_conflicts:
+                    self._pass_conflicts.add(conflict)
                     self.issue_pass_traffic(yielder.ident, winner.callsign)
                     self._maybe_reroute_yielder(self.flights[yielder.ident])
                 else:
                     yielder_pilot.set_give_way(winner.callsign, held=True)
             else:
                 yielder_pilot.set_give_way(winner.callsign, held=True)
+            gap_now = meters(
+                yielder_pilot.state.lat, yielder_pilot.state.lon,
+                winner_pilot.state.lat, winner_pilot.state.lon,
+            ) if winner_pilot is not None else 999.0
+            if gap_now < 50.0:
+                yielder_pilot.back_taxi = True
+                yielder_pilot.set_give_way(held=False)
+                yielder_pilot.set_separation(hold=False, follow_gs_kt=None)
 
     def _maybe_reroute_yielder(self, flight: GroundFlight) -> None:
         sep = self.separation
@@ -649,7 +659,7 @@ class GroundAtc:
             flight.pilot.state.lat, flight.pilot.state.lon,
             other.pilot.state.lat, other.pilot.state.lon,
         )
-        if gap >= 55.0:
+        if gap >= 90.0:
             return
         # Без кармана уступающий ищет другой путь, иначе разъехаться нельзя.
         try:
@@ -692,6 +702,18 @@ class GroundAtc:
 
     def _release_give_way(self) -> None:
         for flight in self.flights.values():
+            if (
+                flight.pilot.phase is PilotPhase.TAXI_IN
+                and flight.pilot.state.on_ground
+                and self.separation is not None
+                and hasattr(self.separation, "_on_any_runway")
+            ):
+                from ..traffic.separation import _contact_from_pilot
+                if self.separation._on_any_runway(_contact_from_pilot(flight.pilot)):
+                    if flight.pilot.give_way_hold:
+                        flight.pilot.set_give_way(held=False)
+                        flight.give_way_to = ""
+                    continue
             if not flight.pilot.give_way_hold:
                 continue
             other = self._find_other(
@@ -728,8 +750,10 @@ class GroundAtc:
                 other.pilot.state.lat, other.pilot.state.lon,
             )
             released = self._path_clear(flight.pilot, other.pilot)
+            # Пока конфликт не разошёлся, удержание не снимаем и команду не повторяем.
             if flight.ident in self._pass_issued:
-                released = gap_now >= GIVE_WAY_CLEAR_M or (behind and gap_now >= 40.0)
+                # Команду не повторяем, пока названный борт не ушёл дальше 160 м.
+                released = gap_now >= GIVE_WAY_CLEAR_M
             if released:
                 if flight.ident in self._pass_issued:
                     self.issue_continue_taxi(flight.ident)

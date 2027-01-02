@@ -222,7 +222,7 @@ def strip_for(name: str, strips: Sequence[RunwayStrip]) -> Optional[RunwayStrip]
                 length_m=strip.length_m,
                 opposite_lat=strip.lat, opposite_lon=strip.lon,
             )
-    return strips[0] if len(strips) == 1 else None
+    return None
 
 
 def exit_taxiway(
@@ -923,16 +923,23 @@ class RunwaySequencer:
             )
         busy = occupant is not None or reserved is not None
         first = number == 1
-        inbound_close = any(
-            craft.ident != item.ident
-            and craft.role == ROLE_ARRIVAL
-            and not craft.on_ground
-            and craft.distance_m <= LANDING_CLEAR_M
-            and craft.stage in (STAGE_FINAL, STAGE_APPROACH, STAGE_LANDING)
-            and craft.alt_ft <= 4500.0
-            and (not runway or not craft.runway or same_runway(craft.runway, runway))
-            for craft in self._aircraft.values()
-        )
+        inbound_close = False
+        if strip is not None:
+            for craft in self._aircraft.values():
+                if craft.ident == item.ident or craft.role != ROLE_ARRIVAL or craft.on_ground:
+                    continue
+                if craft.distance_m > LANDING_CLEAR_M or craft.alt_ft > 4500.0:
+                    continue
+                if runway and craft.runway and not same_runway(craft.runway, runway):
+                    continue
+                if angle_diff(craft.heading_deg, strip.heading_deg) > 40.0:
+                    continue
+                from_thr = bearing_deg(strip.lat, strip.lon, craft.lat, craft.lon)
+                reciprocal = (strip.heading_deg + 180.0) % 360.0
+                if angle_diff(from_thr, reciprocal) > 45.0:
+                    continue
+                inbound_close = True
+                break
         may_lineup = (
             item.role == ROLE_DEPARTURE
             and item.requested

@@ -770,6 +770,8 @@ class TrafficSpawner:
         for pilot in list(self.manager.pilots()):
             if pilot.phase not in _DEPARTING_AIR:
                 continue
+            if self._inbound_aircraft(pilot) or getattr(pilot, "_going_around", False):
+                continue
             if self._protected(pilot):
                 continue
             dist_airport = haversine_km(airport_lat, airport_lon, pilot.state.lat, pilot.state.lon)
