@@ -116,6 +116,7 @@ class GroundAtc:
         self.session_seed = 0
         self._pass_issued: dict[str, str] = {}
         self._pass_conflicts: set[tuple[str, str]] = set()
+        self._priority_lock: dict[tuple[str, ...], str] = {}
         self._continue_issued: set[str] = set()
         self.player_hold_for = ""
         self.player_release = False
@@ -598,6 +599,15 @@ class GroundAtc:
             winner = pick_priority(actors, seed=self.session_seed, player_keeps_priority=True)
             if winner is None:
                 continue
+            # Решение о приоритете держим, пока конфликт не разошёлся.
+            lock_key = tuple(sorted(pilot.plan.ident for pilot in pilots))
+            locked = self._priority_lock.get(lock_key)
+            if locked:
+                held = next((actor for actor in actors if actor.ident == locked), None)
+                if held is not None:
+                    winner = held
+            else:
+                self._priority_lock[lock_key] = winner.ident
             # Цикл или цепочка: приоритет одному борту, остальные уступают ему.
             if len(pilots) > 2:
                 self._release_cycle(winner, pilots)
@@ -838,6 +848,10 @@ class GroundAtc:
                 # Команду не повторяем, пока названный борт не ушёл дальше 160 м.
                 released = gap_now >= GIVE_WAY_CLEAR_M
             if released:
+                self._priority_lock = {
+                    key: value for key, value in self._priority_lock.items()
+                    if flight.ident not in key
+                }
                 if flight.ident in self._pass_issued:
                     self.issue_continue_taxi(flight.ident)
                 else:

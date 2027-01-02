@@ -34,8 +34,8 @@ def _plan(**kwargs):
     return replace(plan, ready_s=0.0, **kwargs)
 
 
-def test_taxi_radius_constant_is_five_km():
-    assert TAXI_RADIUS_M == 5000.0
+def test_taxi_radius_constant_is_off_graph_limit():
+    assert TAXI_RADIUS_M == 1000.0
 
 
 def test_off_airport_taxi_is_detected():

@@ -858,6 +858,13 @@ class TowerAtc:
         ) and not flight.reported_vacated
         if flight.pilot.phase is PilotPhase.CLIMB and flight.arrival:
             reserved = False
+        # Вылет уже в воздухе: бронь полосы не держит следующую посадку.
+        if (
+            not flight.arrival
+            and not flight.pilot.state.on_ground
+            and flight.pilot.phase in (PilotPhase.TAKEOFF, PilotPhase.CLIMB, PilotPhase.CRUISE)
+        ):
+            reserved = False
         if reserved:
             seq.reserve(flight.ident)
         elif not requested:

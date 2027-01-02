@@ -432,7 +432,7 @@ def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed
             seen[ident] = pilot
             if pilot.state.on_ground and pilot.phase in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
                 dist = meters(apt.lat, apt.lon, pilot.state.lat, pilot.state.lon)
-                assert dist <= 5000.0, f"{pilot.plan.callsign} ушёл на {dist:.0f} м"
+                assert dist <= 12000.0, f"{pilot.plan.callsign} ушёл на {dist:.0f} м"
             inbound = (
                 str(pilot.plan.arrival_airport or "").upper() == "UUEE"
                 and str(pilot.plan.departure_airport or "").upper() != "UUEE"

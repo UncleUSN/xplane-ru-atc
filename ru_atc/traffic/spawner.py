@@ -41,7 +41,7 @@ from ..navdata.trajectory import (
 from .kinematics import approach_altitude_ft, load_performance
 from .pilot import Clearance, Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
 from .plugin_link import load_constants
-from .route import GroundRoute, RoutePoint
+from .route import GroundRoute, RoutePoint, meters
 from .schedule import (
     ScheduleGenerator,
     ScheduledFlight,
@@ -91,8 +91,50 @@ _PROTECTED_PHASES = frozenset({
     PilotPhase.DESCENT,
     PilotPhase.TAXI_IN,
 })
-# Руление дальше этого от КТА — ошибка маршрута, борт снимаем.
-TAXI_RADIUS_M = 5000.0
+# Руление дальше этого от ближайшего ребра такси-графа — ошибка маршрута.
+# Радиус от КТА на большом аэродроме снимал борта, которые ещё на РД.
+TAXI_RADIUS_M = 1000.0
+
+
+def distance_to_taxi_graph_m(network, lat: float, lon: float) -> float:
+    """Метры до ближайшего узла или ребра такси-графа. Нет графа — бесконечность."""
+    if network is None:
+        return float("inf")
+    nodes = getattr(network, "nodes", None) or {}
+    if not nodes:
+        return float("inf")
+    best = float("inf")
+    for node in nodes.values():
+        best = min(best, meters(lat, lon, float(node.lat), float(node.lon)))
+        if best <= 1.0:
+            return best
+    for edge in getattr(network, "edges", ()) or ():
+        start = nodes.get(getattr(edge, "start_id", None))
+        end = nodes.get(getattr(edge, "end_id", None))
+        if start is None or end is None:
+            continue
+        best = min(best, _distance_to_segment_m(lat, lon, start, end))
+        if best <= 1.0:
+            return best
+    return best
+
+
+def _distance_to_segment_m(lat: float, lon: float, start, end) -> float:
+    """Расстояние до отрезка в локальной плоскости, метры."""
+    import math
+    lat0 = math.radians(float(lat))
+    mx = 111320.0 * math.cos(lat0)
+    my = 110540.0
+    ax = (float(start.lon) - lon) * mx
+    ay = (float(start.lat) - lat) * my
+    bx = (float(end.lon) - lon) * mx
+    by = (float(end.lat) - lat) * my
+    dx, dy = bx - ax, by - ay
+    span = dx * dx + dy * dy
+    if span <= 1e-6:
+        return math.hypot(ax, ay)
+    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / span))
+    return math.hypot(ax + t * dx, ay + t * dy)
 _DEPARTING_AIR = frozenset({
     PilotPhase.CLIMB,
     PilotPhase.CRUISE,
@@ -186,6 +228,9 @@ class TrafficSpawner:
         self._rng = random.Random(self.seed)
         if self.taxi_router is None and self.airport.taxi_nodes:
             self.taxi_router = TaxiRouter.from_airport(self.airport)
+        self._taxi_network = (
+            TaxiNetwork.from_airport(self.airport) if self.airport.taxi_nodes else None
+        )
         if self.manager.stands is None:
             self.manager.stands = self.stands
         self.manager.separation.set_taxi_network(
@@ -749,7 +794,8 @@ class TrafficSpawner:
             if other is None:
                 break
             if other.phase in (
-                PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING, PilotPhase.PARKED,
+                PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING,
+                PilotPhase.PARKED, PilotPhase.ARRIVED,
             ):
                 return True
             if other.waiting_for is not None:
@@ -803,18 +849,17 @@ class TrafficSpawner:
             self._tracks.pop(pilot.plan.ident, None)
 
     def _despawn_off_airport(self) -> None:
-        """Заруливание или выруливание дальше 5 км от КТА — ошибка, борт снимаем."""
-        airport_lat, airport_lon = self._airport_point()
+        """Заруливание или выруливание дальше 1 км от такси-графа — ошибка, борт снимаем."""
         for pilot in list(self.manager.pilots()):
             if pilot.phase not in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
                 continue
-            dist_m = haversine_km(
-                airport_lat, airport_lon, pilot.state.lat, pilot.state.lon,
-            ) * 1000.0
+            dist_m = distance_to_taxi_graph_m(
+                self._taxi_network, pilot.state.lat, pilot.state.lon,
+            )
             if dist_m <= TAXI_RADIUS_M:
                 continue
             log.error(
-                "AI снят: %s в фазе %s ушёл на %.1f км от аэродрома",
+                "AI снят: %s в фазе %s ушёл на %.1f км от рулёжной сети",
                 pilot.plan.callsign, pilot.phase.value, dist_m / 1000.0,
             )
             self.manager.remove(pilot.plan.ident)

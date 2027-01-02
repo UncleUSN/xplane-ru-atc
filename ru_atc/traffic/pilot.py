@@ -938,6 +938,21 @@ class Pilot:
         return Clearance.TAXI in self._granted
 
     def _pushback(self, dt: float) -> None:
+        if self.back_taxi:
+            # Буксировка тоже должна сдать назад, иначе нос к носу не разъехаться.
+            if self._back_taxi_from is None:
+                self._back_taxi_from = (self.state.lat, self.state.lon)
+            moved = meters(
+                self._back_taxi_from[0], self._back_taxi_from[1],
+                self.state.lat, self.state.lon,
+            )
+            if moved >= 35.0:
+                self.back_taxi = False
+                self._back_taxi_from = None
+            else:
+                back = (self.state.heading_deg + 180.0) % 360.0
+                self._fly(dt, self._speed(SpeedSegment.TAXI, heading_deg=back, airborne=False))
+                return
         if self._push_done and Clearance.TAXI in self._granted:
             self._enter(PilotPhase.TAXI_OUT)
             return
@@ -1186,6 +1201,12 @@ class Pilot:
         self._fly_towards(dt, SpeedSegment.DESCENT, target_alt, point)
         if self.atc.nav_locked():
             return
+        # Схема кончилась, а высота выше пола: снижаемся к полу, а не висим на снижении.
+        if self._chase.done and self.state.alt_ft > floor + 450.0:
+            self._fly(dt, self._speed(
+                SpeedSegment.DESCENT, alt_ft=floor, heading_deg=self.state.heading_deg, airborne=True,
+            ))
+            return
         if self._chase.done and abs(self.state.alt_ft - floor) < 450.0:
             self._enter(PilotPhase.APPROACH)
 
@@ -1205,10 +1226,11 @@ class Pilot:
         _dist, _xtk, on_side = self._localizer()
         if on_side:
             self._was_on_final = True
-        # Порог уже позади, посадка не состоялась. Высота на финале сама по себе не уход.
+        # Порог уже позади и борт был на оси. Сход с оси сам по себе не пролёт порога.
         if (
             not on_side
             and getattr(self, "_was_on_final", False)
+            and abs(_xtk) <= 250.0
             and not state.on_ground
             and state.alt_ft - self._decision_floor_ft() > 60.0
         ):
@@ -1255,6 +1277,10 @@ class Pilot:
             return False
         if self.state.on_ground:
             return True
+        # Вне оси ВПР не считается: борт ещё не на прямой своей полосы.
+        _dist, xtk, on_side = self._localizer()
+        if not on_side or abs(xtk) > 250.0:
+            return False
         agl = self.state.alt_ft - self._decision_floor_ft()
         return agl <= DH_AGL_FT
 
@@ -1314,6 +1340,11 @@ class Pilot:
             if self._going_around:
                 self._fly_missed_rejoin(dt)
                 return not self.atc.established
+            # На снижении далеко от поля луч ещё не ведём: иначе борт держит высоту.
+            if self.phase is PilotPhase.DESCENT:
+                dist, _xtk, _on_side = self._localizer()
+                if dist > 22000.0:
+                    return False
             self._fly_ils_intercept(dt)
             return not self.atc.established
         if not self.atc.nav_locked():

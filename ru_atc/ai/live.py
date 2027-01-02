@@ -33,8 +33,8 @@ _AIR = frozenset({
     PilotPhase.DESCENT, PilotPhase.APPROACH,
 })
 _STATIC = frozenset({PilotPhase.ARRIVED})
-# Дальше этого руление уже не аэродром, а ошибка маршрута.
-TAXI_RADIUS_M = 5000.0
+# Дальше этого от такси-графа маршрут уже не аэродром, а ошибка.
+TAXI_RADIUS_M = 1000.0
 TAXI_JOIN_M = 180.0
 
 
@@ -76,6 +76,7 @@ class LiveTrafficAtc:
         self.player_taxi_cleared = False
         self.player_pushback_cleared = False
         self.player_idle_s = 0.0
+        self.player_clear_s = 0.0
         self.player_hold_for = ""
         self.player_hold_said = False
         self.player_release_said = False
@@ -355,12 +356,11 @@ class LiveTrafficAtc:
             return None
         if route is None:
             return None
-        arp_lat = float(pilot.plan.arrival_runway.lat)
-        arp_lon = float(pilot.plan.arrival_runway.lon)
+        from ..traffic.spawner import distance_to_taxi_graph_m
         for point in getattr(route, "points", ()) or ():
-            if meters(arp_lat, arp_lon, float(point.lat), float(point.lon)) > 12000.0:
+            if distance_to_taxi_graph_m(network, float(point.lat), float(point.lon)) > TAXI_RADIUS_M:
                 log.error(
-                    "Трафик: маршрут заруливания %s уходит дальше %.0f м от аэродрома",
+                    "Трафик: маршрут заруливания %s уходит дальше %.0f м от рулёжной сети",
                     pilot.plan.callsign, TAXI_RADIUS_M,
                 )
                 return None
@@ -381,9 +381,12 @@ class LiveTrafficAtc:
                     continue
                 if getattr(pilot, "_taxi_in_replanned", False):
                     continue
-                runway = pilot.plan.arrival_runway
+                from ..traffic.spawner import distance_to_taxi_graph_m
+                network = None
+                if self.ground is not None and self.ground.separation is not None:
+                    network = getattr(self.ground.separation, "taxi_network", None)
                 need = any(
-                    meters(runway.lat, runway.lon, point.lat, point.lon) > TAXI_RADIUS_M
+                    distance_to_taxi_graph_m(network, point.lat, point.lon) > TAXI_RADIUS_M
                     for point in pilot.plan.taxi_in.points
                 )
                 if not need:
@@ -463,7 +466,15 @@ class LiveTrafficAtc:
                 if getattr(pilot, "_missed_recovered", False):
                     continue
                 seen.add(ident)
-                if int(getattr(pilot, "_ga_count", 0) or 0) >= 2 and not getattr(pilot, "_diverted_after_ga", False):
+                ga_count = int(getattr(pilot, "_ga_count", 0) or 0)
+                if ga_count >= 3:
+                    pilot._remove_after_ga = True
+                    log.warning(
+                        "AI снят: %s уход после перевода на другую ВПП, причина %s",
+                        pilot.plan.callsign, getattr(pilot, "_ga_reason", ""),
+                    )
+                    continue
+                if ga_count >= 2 and not getattr(pilot, "_diverted_after_ga", False):
                     if not self._divert_after_second_go_around(pilot):
                         pilot._remove_after_ga = True
                         log.warning(
@@ -530,6 +541,8 @@ class LiveTrafficAtc:
         pilot.plan = replace(pilot.plan, arrival_runway=runway)
         pilot._diverted_after_ga = True
         pilot._missed_recovered = False
+        pilot._rejoin_leg = "climb"
+        pilot._was_on_final = False
         pilot.atc.approach_cleared = False
         pilot.atc.established = False
         for unit in (self.tower, self.radar, self.approach):
@@ -542,6 +555,8 @@ class LiveTrafficAtc:
                     flight.approach_cleared = False
                 if hasattr(flight, "landing_cleared"):
                     flight.landing_cleared = False
+                if hasattr(flight, "requested_landing"):
+                    flight.requested_landing = False
         log.info("AI %s после второго ухода направлен на ВПП %s", pilot.plan.callsign, runway.name)
         return True
 
@@ -571,14 +586,21 @@ class LiveTrafficAtc:
                 waiting.append(ident)
         # В воздухе игрок руление не держит: команда «на месте» ему не нужна.
         if not on_ground or keeps or not idle or not waiting:
+            # Снимаем ожидание только после устойчивого свободного условия.
+            if self.player_hold_said:
+                self.player_clear_s = float(getattr(self, "player_clear_s", 0.0) or 0.0) + max(0.0, float(dt))
+                if self.player_clear_s < 12.0 and not keeps and idle and on_ground:
+                    return
             self.player_idle_s = 0.0
-            if self.player_hold_said and (not waiting or not idle or not on_ground):
+            self.player_clear_s = 0.0
+            if self.player_hold_said and (not waiting or not idle or not on_ground or keeps):
                 self.player_release_said = False
                 self.player_hold_for = ""
                 self.player_hold_said = False
                 sep.clear_player_yield()
                 self.ground.player_release = True
             return
+        self.player_clear_s = 0.0
         self.player_idle_s += max(0.0, float(dt))
         if self.player_idle_s < PLAYER_IDLE_YIELD_S:
             return
