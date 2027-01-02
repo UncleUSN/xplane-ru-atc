@@ -77,7 +77,7 @@ def test_go_around_then_returns_to_approach():
     pilot.clear_approach()
     pilot.grant(Clearance.LANDING)
     landed_or_approach = False
-    for _ in range(900):
+    for _ in range(1400):
         pilot.step(1.0)
         if pilot.phase in (PilotPhase.APPROACH, PilotPhase.LANDING) or pilot.state.on_ground:
             landed_or_approach = True

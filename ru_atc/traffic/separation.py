@@ -353,10 +353,10 @@ class Separation:
             if _runway_busy(strip, contacts, ignore=me.ident):
                 # Дальняя прямая ещё может дождаться освобождения. Уход — у порога.
                 if meters(me.lat, me.lon, strip.lat, strip.lon) <= 4500.0:
-                    pilot.go_around()
+                    pilot.go_around("ВПП занята")
                 continue
             if _final_conflict(me, strip, contacts, sep_m):
-                pilot.go_around()
+                pilot.go_around("мало дистанции на прямой")
 
     def _ground(self, pilots: Sequence[Pilot], contacts: Sequence[TrafficContact],
                 dt: float) -> None:

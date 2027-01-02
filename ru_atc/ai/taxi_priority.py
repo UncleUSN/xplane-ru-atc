@@ -153,7 +153,8 @@ def deadlock_groups(holds: dict) -> list[list[str]]:
         if start in seen:
             continue
         if graph.get(blocker) == start:
-            groups.append([start, blocker])
+            if blocker not in seen:
+                groups.append([start, blocker])
             seen.add(start)
             seen.add(blocker)
             continue

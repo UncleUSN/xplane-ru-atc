@@ -409,7 +409,7 @@ def test_uuee_live_session_keeps_taxiways_moving_and_departures_take_off(monkeyp
     app._stop_live_traffic()
 
 
-@pytest.mark.parametrize("seed", (3, 7))
+@pytest.mark.parametrize("seed", (3, 7, 19))
 def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed):
     """UUEE seed 3 и 7: вылеты взлетают, прилёты садятся, руление не уезжает за 5 км."""
     from ru_atc.traffic.route import meters

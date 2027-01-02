@@ -575,6 +575,8 @@ class GroundAtc:
             ]
             if not waited or max(waited) < DEADLOCK_DETECT_S:
                 continue
+            # Прилёт, который уже сел, едет раньше вылета, если стоит дольше 15 с.
+            self._prefer_arrival(group, raw)
             actors = []
             pilots = []
             for ident in group:
@@ -585,13 +587,18 @@ class GroundAtc:
                 pilots.append(pilot)
             if len(pilots) < 2:
                 continue
-            if any(pilot.state.gs_kt > 1.2 for pilot in pilots):
+            crawling = max(waited) >= 25.0 and all(pilot.state.gs_kt <= 3.0 for pilot in pilots)
+            if any(pilot.state.gs_kt > 1.2 for pilot in pilots) and not crawling:
                 continue
             for pilot in pilots:
                 other = next((item for item in pilots if item is not pilot), None)
                 actors.append(actor_from_pilot(pilot, other=other))
             winner = pick_priority(actors, seed=self.session_seed, player_keeps_priority=True)
             if winner is None:
+                continue
+            # Цикл или цепочка: приоритет одному борту, остальные уступают ему.
+            if len(pilots) > 2:
+                self._release_cycle(winner, pilots)
                 continue
             yielder = pick_yielder(actors, winner)
             if yielder is None:
@@ -625,9 +632,19 @@ class GroundAtc:
             if self.separation is not None:
                 self.separation.grant_priority(winner.ident, yielder.ident)
             if self.separation is not None:
-                reverse = yielder.ident in self.separation._priority_over and winner.ident in self.separation._priority_over.get(yielder.ident, ())
-                if reverse:
-                    continue
+                reverse = (
+                    yielder.ident in self.separation._priority_over
+                    and winner.ident in self.separation._priority_over.get(yielder.ident, ())
+                )
+            if reverse:
+                # Встречный приоритет запирает обоих. Снимаем его и сдаём одного назад.
+                self.separation.clear_priority(winner.ident, yielder.ident)
+                self.separation.clear_priority(yielder.ident, winner.ident)
+                self.separation.grant_priority(winner.ident, yielder.ident)
+                yielder_pilot.back_taxi = True
+                yielder_pilot.set_give_way(held=False)
+                yielder_pilot.set_separation(hold=False, follow_gs_kt=None)
+                continue
             conflict = (yielder.ident, winner.ident)
             if yielder.ident in self.flights:
                 if conflict not in self._pass_conflicts:
@@ -646,6 +663,57 @@ class GroundAtc:
                 yielder_pilot.back_taxi = True
                 yielder_pilot.set_give_way(held=False)
                 yielder_pilot.set_separation(hold=False, follow_gs_kt=None)
+
+    def _prefer_arrival(self, group, raw) -> None:
+        """Севший борт получает коридор, вылет ждёт."""
+        from ..traffic.pilot import PilotPhase
+        pilots = []
+        for ident in group:
+            flight = self.flights.get(ident)
+            pilot = flight.pilot if flight is not None else self.linked_pilots.get(ident)
+            if pilot is not None:
+                pilots.append(pilot)
+        arrivals = [pilot for pilot in pilots if pilot.phase is PilotPhase.TAXI_IN]
+        departures = [pilot for pilot in pilots if pilot.phase is PilotPhase.TAXI_OUT]
+        if not arrivals or not departures:
+            return
+        winner = arrivals[0]
+        for other in departures:
+            if self.separation is not None:
+                self.separation.grant_priority(winner.plan.ident, other.plan.ident)
+            other.set_give_way(winner.plan.callsign, held=True)
+            winner.set_give_way(held=False)
+
+    def _release_cycle(self, winner, pilots) -> None:
+        """Один борт цикла едет, остальные ждут его и не держат друг друга."""
+        winner_pilot = None
+        if winner.ident in self.flights:
+            winner_pilot = self.flights[winner.ident].pilot
+        else:
+            winner_pilot = self.linked_pilots.get(winner.ident)
+        if winner_pilot is not None:
+            winner_pilot.set_give_way(held=False)
+            winner_pilot.back_taxi = False
+        for pilot in pilots:
+            if pilot.plan.ident == winner.ident:
+                continue
+            if self.separation is not None:
+                self.separation.grant_priority(winner.ident, pilot.plan.ident)
+            pilot.set_give_way(winner.callsign, held=True)
+            if winner_pilot is not None:
+                gap = meters(
+                    pilot.state.lat, pilot.state.lon,
+                    winner_pilot.state.lat, winner_pilot.state.lon,
+                )
+                if gap < 50.0:
+                    pilot.back_taxi = True
+                    pilot.set_give_way(held=False)
+                    pilot.set_separation(hold=False, follow_gs_kt=None)
+            if pilot.plan.ident in self.flights:
+                conflict = (pilot.plan.ident, winner.ident)
+                if conflict not in self._pass_conflicts:
+                    self._pass_conflicts.add(conflict)
+                    self.issue_pass_traffic(pilot.plan.ident, winner.callsign)
 
     def _maybe_reroute_yielder(self, flight: GroundFlight) -> None:
         sep = self.separation
