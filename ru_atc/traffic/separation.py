@@ -1060,6 +1060,18 @@ class Separation:
                 continue
             if pilot is not None and getattr(pilot, "back_taxi", False) and gap >= 24.0:
                 continue
+            # Соседняя стоянка бывает ближе 30 м, и последняя прямая к своему
+            # месту проходит рядом с уже стоящим бортом. Чужое занятое место
+            # не запирает заруливание, если само место свободно и касания нет.
+            if (
+                pilot is not None
+                and pilot.phase is PilotPhase.TAXI_IN
+                and other.phase in _PARKED_PHASES
+                and gap >= 10.0
+            ):
+                goal = pilot.taxi_target() or pilot.plan.arrival_stand
+                if goal is not None and meters(other.lat, other.lon, goal.lat, goal.lon) >= 25.0:
+                    continue
             # Игрок стоит и уступил: жёсткий пол не держит борт вечно, если зазор ещё есть.
             if (
                 other.ident == PLAYER_IDENT

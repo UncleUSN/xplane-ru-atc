@@ -1262,7 +1262,7 @@ class Pilot:
             not on_side
             and getattr(self, "_was_on_final", False)
             and not state.on_ground
-            and state.alt_ft - self._decision_floor_ft() > 60.0
+            and state.alt_ft - self._decision_floor_ft() > self._threshold_pass_limit_ft()
         ):
             self.go_around("порог пройден без посадки")
             return
@@ -1314,6 +1314,16 @@ class Pilot:
         if ground <= 0.0 or ground + 1.0 < elev:
             return elev
         return ground
+
+    def _threshold_pass_limit_ft(self) -> float:
+        """Высота над порогом, выше которой пролёт порога — уход.
+
+        Нормальное выравнивание пересекает порог на высоте пересечения
+        порога (TCH) и касается полосы уже за ним. При TCH около 67 ft
+        это выше 60 ft, поэтому предел не ниже TCH плюс запас.
+        """
+        tch = float(getattr(self.plan.arrival_runway, "tch_ft", 50.0) or 50.0)
+        return max(60.0, tch + 30.0)
 
     def _must_go_around(self) -> bool:
         """На ВПР без посадки — уход. ``auto_clear`` сам выдаёт разрешение."""
@@ -1579,7 +1589,11 @@ class Pilot:
         if (
             self._ils_established()
             and on_side
-            and dist >= 8.0 * 1852.0 - 800.0
+            # Разворот на прямую может закончиться ближе 8 NM: если борт уже
+            # на оси со стороны захода, захват всё равно нужен, иначе он
+            # пролетает полосу в наборе и уходит.
+            and dist >= 3000.0
+            and abs(xtk) <= 150.0
             and abs(self.state.alt_ft - fly_alt) <= 250.0
         ):
             self.atc.established = True
@@ -1680,11 +1694,15 @@ class Pilot:
     def _ils_intercept_heading(self, xtk: float) -> float:
         """Курс перехвата: к оси, пока поперечное больше допуска захвата."""
         runway = self.plan.arrival_runway.heading_deg
-        if abs(xtk) <= ILS_CROSS_M:
+        # До 150 м курс полосы держит ось. Дальше, даже внутри допуска луча,
+        # нужно довернуть: иначе 300–400 м сбоку так и не сходятся.
+        if abs(xtk) <= 150.0:
             return runway
         lead = ILS_INTERCEPT_DEG if xtk > 0.0 else -ILS_INTERCEPT_DEG
         if abs(xtk) < 1200.0:
             lead = 20.0 if xtk > 0.0 else -20.0
+        if abs(xtk) <= 450.0:
+            lead = 12.0 if xtk > 0.0 else -12.0
         return (runway + lead) % 360.0
 
     def _localizer(self) -> tuple[float, float, bool]:

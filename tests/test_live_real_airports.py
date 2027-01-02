@@ -29,9 +29,8 @@ CASES = (
 
 def _run_session(monkeypatch, apt, icao: str, seed: int, seconds: int = 2400):
     clock = {"t": 1000.0}
-    app = _app(monkeypatch, apt, clock)
+    app = _app(monkeypatch, apt, clock, icao)
     app.cfg["traffic"]["seed"] = seed
-    app.cfg["flight_plan"]["departure"] = icao
     ground = app.airspace.airports[icao].unit("ground")
     state = _start(app, apt, clock, com_mhz=ground.freq)
     network = TaxiNetwork.from_airport(apt)

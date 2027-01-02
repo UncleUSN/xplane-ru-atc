@@ -1,7 +1,10 @@
 """Граничные случаи хотфикса: граф руления, уход, ось ВПП, игрок и тупик."""
 from __future__ import annotations
 
+import math
 from dataclasses import replace
+
+import pytest
 
 from ru_atc.ai.live import LiveTrafficAtc
 from ru_atc.ai.sequence import RunwaySequencer, strips_from_apt
@@ -158,13 +161,13 @@ def test_threshold_go_around_only_after_axis_and_off_axis_does_not_land():
             ground_ft=plan.elevation_ft,
         )
 
-    on_axis = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=place(0.3, 0.0, 80.0), auto_clear=True)
+    on_axis = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=place(0.3, 0.0, 250.0), auto_clear=True)
     on_axis._was_on_final = True
     on_axis.step(1.0)
     assert PilotEvent.GO_AROUND in on_axis.events
     assert on_axis._ga_reason == "порог пройден без посадки"
 
-    drifted = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=place(0.3, 300.0, 80.0), auto_clear=True)
+    drifted = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=place(0.3, 300.0, 250.0), auto_clear=True)
     drifted._was_on_final = True
     drifted.step(1.0)
     assert PilotEvent.GO_AROUND in drifted.events
@@ -425,3 +428,72 @@ def test_player_hold_is_not_repeated_right_after_continue(airspace):
     assert live.ground.player_hold_for == ""
     live._resolve_player_priority(45.0)
     assert live.player_hold_said is True
+
+
+def test_divert_shifts_approach_points_onto_new_runway_axis():
+    from ru_atc.traffic.pilot import Runway
+    from ru_atc.traffic.route import RoutePoint
+
+    old = Runway("10R", 59.799917, 30.218333, 104.0, 79.0, 67.0)
+    new = Runway("10L", 59.809744, 30.245403, 104.0, 79.0, 67.0)
+    back = (old.heading_deg + 180.0) % 360.0
+    lat, lon = destination(old.lat, old.lon, back, 8.0)
+    points = (RoutePoint(lat, lon, "faf", 1200.0), RoutePoint(old.lat, old.lon, "10R", 146.0))
+    shifted = LiveTrafficAtc._shift_to_runway(points, old, new)
+    assert shifted[-1].lat == pytest.approx(new.lat)
+    assert shifted[-1].lon == pytest.approx(new.lon)
+    # Точка на старой оси остаётся на оси новой полосы.
+    from ru_atc.airspace import bearing_deg
+    dist = meters(new.lat, new.lon, shifted[0].lat, shifted[0].lon)
+    brg = bearing_deg(new.lat, new.lon, shifted[0].lat, shifted[0].lon)
+    delta = (brg - ((new.heading_deg + 180.0) % 360.0) + 180.0) % 360.0 - 180.0
+    xtk = abs(dist * math.sin(math.radians(delta)))
+    assert xtk < 30.0
+    assert shifted[0].alt_ft == 1200.0
+
+
+def test_threshold_crossing_at_tch_67_is_not_a_go_around():
+    plan = _plan(ident="tch67", callsign="AFL18", mode_s=1404018)
+    runway = replace(plan.arrival_runway, tch_ft=67.0)
+    plan = replace(plan, arrival_runway=runway)
+    lat, lon = destination(runway.lat, runway.lon, runway.heading_deg, 0.05)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg,
+        alt_ft=runway.elevation_ft + 70.0, ias_kt=135.0, vs_fpm=-200.0,
+        ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=state, auto_clear=True)
+    pilot._was_on_final = True
+    pilot.step(1.0)
+    assert PilotEvent.GO_AROUND not in pilot.events
+    assert pilot._threshold_pass_limit_ft() == pytest.approx(97.0)
+
+
+def test_rejoin_captures_final_inside_14_km_when_on_axis():
+    plan = _plan(ident="rejoin-near", callsign="AFL19", mode_s=1404019)
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 10.0)
+    slope = runway.elevation_ft + 50.0 + 10.0 * 1000.0 * 0.0524 * 3.28084
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg,
+        alt_ft=slope, ias_kt=160.0, vs_fpm=-500.0,
+        ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.CLIMB, state=state, auto_clear=True)
+    pilot._going_around = True
+    pilot._rejoin_leg = "final"
+    pilot._missed = ()
+    pilot.atc.approach_cleared = True
+    pilot._fly_missed_rejoin(1.0)
+    assert pilot.atc.established is True
+    assert pilot.phase is PilotPhase.APPROACH
+    assert pilot._localizer()[0] < 8.0 * 1852.0
+
+
+def test_intercept_heading_corrects_cross_track_above_150_m():
+    plan = _plan(ident="xtk", callsign="AFL20", mode_s=1404020)
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, auto_clear=True)
+    heading = pilot._ils_intercept_heading(368.0)
+    assert heading != pytest.approx(plan.arrival_runway.heading_deg)
+    assert pilot._ils_intercept_heading(40.0) == pytest.approx(plan.arrival_runway.heading_deg)

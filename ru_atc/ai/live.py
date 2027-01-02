@@ -547,7 +547,12 @@ class LiveTrafficAtc:
             float(getattr(current, "tch_ft", 50.0) or 50.0),
         )
         from dataclasses import replace
-        pilot.plan = replace(pilot.plan, arrival_runway=runway)
+        pilot.plan = replace(
+            pilot.plan,
+            arrival_runway=runway,
+            approach=self._shift_to_runway(pilot.plan.approach, current, runway),
+            missed=self._shift_to_runway(pilot.plan.missed, current, runway),
+        )
         pilot._diverted_after_ga = True
         pilot._missed_recovered = False
         pilot._rejoin_leg = "climb"
@@ -568,6 +573,30 @@ class LiveTrafficAtc:
                     flight.requested_landing = False
         log.info("AI %s после второго ухода направлен на ВПП %s", pilot.plan.callsign, runway.name)
         return True
+
+    @staticmethod
+    def _shift_to_runway(points, old, new):
+        """Точки захода/ухода старой полосы переносим на новую параллельную.
+
+        Сдвиг и поворот считаются от порога старой полосы к порогу новой,
+        поэтому схема остаётся той же относительно своей оси.
+        """
+        from ..airspace import bearing_deg, destination
+        from ..traffic.route import meters
+        pts = tuple(points or ())
+        if not pts:
+            return pts
+        turn = float(new.heading_deg) - float(old.heading_deg)
+        out = []
+        for point in pts:
+            dist = meters(old.lat, old.lon, point.lat, point.lon)
+            if dist < 1.0:
+                lat, lon = float(new.lat), float(new.lon)
+            else:
+                brg = bearing_deg(old.lat, old.lon, point.lat, point.lon) + turn
+                lat, lon = destination(new.lat, new.lon, brg % 360.0, dist / 1000.0)
+            out.append(replace(point, lat=lat, lon=lon))
+        return tuple(out)
 
     def _resolve_player_priority(self, dt: float) -> None:
         """Игрок стоит без движения: AI получает приоритет, игроку — ожидание."""

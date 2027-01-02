@@ -78,13 +78,13 @@ def _freeze(manager) -> None:
     manager._stop.clear()
 
 
-def _app(monkeypatch, apt, clock):
+def _app(monkeypatch, apt, clock, icao: str = "UUEE"):
     cfg = load_config("/nonexistent/config.yaml")
     cfg["traffic"]["enabled"] = True
     cfg["traffic"]["density_percent"] = 100
     cfg["traffic"]["max_aircraft"] = 8
     cfg["traffic"]["seed"] = 7
-    cfg["flight_plan"]["departure"] = "UUEE"
+    cfg["flight_plan"]["departure"] = icao
     app = App(cfg, demo=True, no_voice=True)
     app.radio.clock = lambda: clock["t"]
     app.plugin_link = _Link()
