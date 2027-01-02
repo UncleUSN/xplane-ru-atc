@@ -220,6 +220,8 @@ class ApproachAtc:
         if arrival is None:
             arrival = pilot.phase in (
                 PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CRUISE,
+            ) or bool(getattr(pilot, "_going_around", False)) or (
+                PilotEvent.GO_AROUND in pilot.events
             )
         if radio is None:
             radio = AiPilotRadio(pilot.plan.callsign, airline=pilot.plan.airline)
@@ -687,8 +689,9 @@ class ApproachAtc:
                 missed_done = bool(chase is not None and getattr(chase, "done", False))
                 # Набрали высоту ухода и ушли за полосу — можно строить повторный заход,
                 # даже если последняя точка ухода ещё не захвачена.
+                ga_t = getattr(flight.pilot, "_ga_t", None)
                 ga_age = float(getattr(flight.pilot, "t", 0.0) or 0.0) - float(
-                    getattr(flight.pilot, "_ga_t", 0.0) or 0.0
+                    0.0 if ga_t is None else ga_t
                 )
                 runway = flight.pilot.plan.arrival_runway
                 from ..traffic.route import meters

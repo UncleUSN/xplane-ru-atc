@@ -1060,6 +1060,22 @@ class Separation:
                 continue
             if pilot is not None and getattr(pilot, "back_taxi", False) and gap >= 24.0:
                 continue
+            # Игрок стоит и уступил: жёсткий пол не держит борт вечно, если зазор ещё есть.
+            if (
+                other.ident == PLAYER_IDENT
+                and other.gs_kt <= STILL_KT
+                and self._yields_to(me.ident, PLAYER_IDENT)
+                and gap >= 18.0
+            ):
+                continue
+            # Победитель взаимной стоянки: второй стоит и уступил, зазор уже не схлопывается.
+            if (
+                other.gs_kt <= STILL_KT
+                and me.gs_kt <= STILL_KT
+                and gap >= 24.0
+                and other.ident in self._priority_over.get(me.ident, ())
+            ):
+                continue
             if ahead or gap < HARD_GAP_M:
                 return True
         return False

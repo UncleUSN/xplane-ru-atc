@@ -94,6 +94,65 @@ _PROTECTED_PHASES = frozenset({
 # Руление дальше этого от ближайшего ребра такси-графа — ошибка маршрута.
 # Радиус от КТА на большом аэродроме снимал борта, которые ещё на РД.
 TAXI_RADIUS_M = 1000.0
+# Без такси-графа в apt.dat остаётся прежний радиус от КТА.
+TAXI_ARP_RADIUS_M = 5000.0
+# Разворот на месте шире рулёжки: дальше этого от графа сдавать назад нельзя.
+BACK_TAXI_CORRIDOR_M = 50.0
+
+
+def taxi_network_ready(network) -> bool:
+    """Есть ли узлы, по которым можно мерить сход с рулёжной сети."""
+    nodes = getattr(network, "nodes", None) or {}
+    return bool(nodes)
+
+
+def taxi_error_limit_m(network) -> float:
+    """Порог снятия: от графа, а без графа — от КТА."""
+    return TAXI_RADIUS_M if taxi_network_ready(network) else TAXI_ARP_RADIUS_M
+
+
+def taxi_error_distance_m(
+    network, lat: float, lon: float, *, airport_lat: float, airport_lon: float,
+) -> float:
+    """Сход с маршрута руления. Нет графа — расстояние до КТА, не бесконечность."""
+    if taxi_network_ready(network):
+        return distance_to_taxi_graph_m(network, lat, lon)
+    return haversine_km(float(airport_lat), float(airport_lon), float(lat), float(lon)) * 1000.0
+
+
+def back_taxi_has_room(
+    network,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    *,
+    airport_lat: float | None = None,
+    airport_lon: float | None = None,
+) -> bool:
+    """Хватит ли места на разворот назад. В тупике у стоянки дуга уходит с сети."""
+    heading = float(heading_deg) % 360.0
+    samples = (
+        (0.030, (heading + 180.0) % 360.0),
+        (0.030, (heading + 120.0) % 360.0),
+        (0.030, (heading + 240.0) % 360.0),
+        (0.045, (heading + 90.0) % 360.0),
+        (0.045, (heading + 270.0) % 360.0),
+    )
+    if taxi_network_ready(network):
+        now = distance_to_taxi_graph_m(network, lat, lon)
+        limit = max(BACK_TAXI_CORRIDOR_M, now + 18.0)
+        for dist_km, sample_hdg in samples:
+            slat, slon = destination(lat, lon, sample_hdg, dist_km)
+            if distance_to_taxi_graph_m(network, slat, slon) > limit:
+                return False
+        return True
+    if airport_lat is None or airport_lon is None:
+        return True
+    for dist_km, sample_hdg in samples:
+        slat, slon = destination(lat, lon, sample_hdg, dist_km)
+        if haversine_km(float(airport_lat), float(airport_lon), slat, slon) * 1000.0 > TAXI_ARP_RADIUS_M:
+            return False
+    return True
 
 
 def distance_to_taxi_graph_m(network, lat: float, lon: float) -> float:
@@ -135,6 +194,8 @@ def _distance_to_segment_m(lat: float, lon: float, start, end) -> float:
         return math.hypot(ax, ay)
     t = max(0.0, min(1.0, -(ax * dx + ay * dy) / span))
     return math.hypot(ax + t * dx, ay + t * dy)
+
+
 _DEPARTING_AIR = frozenset({
     PilotPhase.CLIMB,
     PilotPhase.CRUISE,
@@ -816,10 +877,18 @@ class TrafficSpawner:
         for pilot in list(self.manager.pilots()):
             if not getattr(pilot, "_remove_after_ga", False):
                 continue
-            log.warning(
-                "AI снят: %s второй уход, свободной параллельной ВПП нет",
-                pilot.plan.callsign,
-            )
+            ga_count = int(getattr(pilot, "_ga_count", 0) or 0)
+            reason = str(getattr(pilot, "_ga_reason", "") or "")
+            if ga_count >= 3:
+                log.warning(
+                    "AI снят: %s уход после перевода на другую ВПП, причина %s",
+                    pilot.plan.callsign, reason or "третий уход",
+                )
+            else:
+                log.warning(
+                    "AI снят: %s второй уход, свободной параллельной ВПП нет, причина %s",
+                    pilot.plan.callsign, reason or "второй уход",
+                )
             self.manager.remove(pilot.plan.ident)
             self._tracks.pop(pilot.plan.ident, None)
 
@@ -849,18 +918,22 @@ class TrafficSpawner:
             self._tracks.pop(pilot.plan.ident, None)
 
     def _despawn_off_airport(self) -> None:
-        """Заруливание или выруливание дальше 1 км от такси-графа — ошибка, борт снимаем."""
+        """Заруливание или выруливание дальше допуска сети — ошибка, борт снимаем."""
+        airport_lat, airport_lon = self._airport_point()
+        limit_m = taxi_error_limit_m(self._taxi_network)
         for pilot in list(self.manager.pilots()):
             if pilot.phase not in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
                 continue
-            dist_m = distance_to_taxi_graph_m(
+            dist_m = taxi_error_distance_m(
                 self._taxi_network, pilot.state.lat, pilot.state.lon,
+                airport_lat=airport_lat, airport_lon=airport_lon,
             )
-            if dist_m <= TAXI_RADIUS_M:
+            if dist_m <= limit_m:
                 continue
+            where = "рулёжной сети" if taxi_network_ready(self._taxi_network) else "аэродрома"
             log.error(
-                "AI снят: %s в фазе %s ушёл на %.1f км от рулёжной сети",
-                pilot.plan.callsign, pilot.phase.value, dist_m / 1000.0,
+                "AI снят: %s в фазе %s ушёл на %.1f км от %s",
+                pilot.plan.callsign, pilot.phase.value, dist_m / 1000.0, where,
             )
             self.manager.remove(pilot.plan.ident)
             self._tracks.pop(pilot.plan.ident, None)
