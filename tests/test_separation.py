@@ -348,10 +348,15 @@ def test_go_around_when_runway_occupied_by_ai_and_by_player():
     manager = TrafficManager()
     manager.add(occupant)
     manager.add(inbound)
-    manager.tick(1.0)
+    occupant_phase = occupant.phase
+    for _ in range(180):
+        manager.tick(1.0)
+        if PilotEvent.GO_AROUND in inbound.events:
+            occupant_phase = occupant.phase
+            break
     assert inbound.phase is PilotPhase.CLIMB
     assert PilotEvent.GO_AROUND in inbound.events
-    assert occupant.phase is PilotPhase.LANDING
+    assert occupant_phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN)
 
     inbound2 = Pilot(
         replace(plan, ident="final2", callsign="AFL503", mode_s=1400503),
@@ -369,7 +374,10 @@ def test_go_around_when_runway_occupied_by_ai_and_by_player():
         alt_ft=ELEV_FT,
         is_player=True,
     ))
-    player_manager.tick(1.0)
+    for _ in range(180):
+        player_manager.tick(1.0)
+        if PilotEvent.GO_AROUND in inbound2.events:
+            break
     assert inbound2.phase is PilotPhase.CLIMB
     assert PilotEvent.GO_AROUND in inbound2.events
 

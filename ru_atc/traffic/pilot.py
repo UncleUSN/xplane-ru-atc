@@ -114,6 +114,8 @@ ILS_HEADING_DEG = 28.0
 ILS_INTERCEPT_DEG = 30.0
 ILS_ESTABLISH_MIN_M = 250.0
 ILS_FINAL_KM = 10.0
+# Повторный заход после ухода: перехват прямой примерно на 9 NM.
+REJOIN_FINAL_KM = 16.7
 _CHUNK_S = 0.25
 _MAX_STEP_S = 30.0
 
@@ -580,6 +582,9 @@ class Pilot:
         self.back_taxi = False
         self._back_taxi_from = None
         self._was_on_final = False
+        self._ga_count = 0
+        self._diverted_after_ga = False
+        self._remove_after_ga = False
         self.follow_gs_kt: float | None = None
         self.lineup_forced = False
         self.liftoff_m: float | None = None
@@ -698,6 +703,7 @@ class Pilot:
         self._granted.discard(Clearance.LANDING)
         self.waiting_for = None
         self._going_around = True
+        self._ga_count = int(getattr(self, "_ga_count", 0) or 0) + 1
         self._ga_t = self.t
         self._missed_recovered = False
         self._ils_inbound = False
@@ -1284,6 +1290,9 @@ class Pilot:
         if self.phase is PilotPhase.TAKEOFF:
             return False
         if self.atc.approach_cleared and not self.atc.established:
+            if self._going_around:
+                self._fly_missed_rejoin(dt)
+                return not self.atc.established
             self._fly_ils_intercept(dt)
             return not self.atc.established
         if not self.atc.nav_locked():
@@ -1378,6 +1387,60 @@ class Pilot:
         if err_left <= 180.0:
             return target % 360.0
         return (current - 90.0) % 360.0
+
+    def rejoin_altitude_ft(self) -> float:
+        """Высота перехвата прямой после ухода."""
+        from .kinematics import approach_altitude_ft
+        runway = self.plan.arrival_runway
+        threshold = float(runway.elevation_ft) + float(getattr(runway, "tch_ft", 50.0) or 50.0)
+        return approach_altitude_ft(REJOIN_FINAL_KM * 1000.0, threshold)
+
+    def _fly_missed_rejoin(self, dt: float) -> None:
+        """После ухода: на точку прямой ~9 NM, снижение до высоты перехвата, затем ILS."""
+        if self._ils_established():
+            self.atc.established = True
+            self.atc.heading_deg = None
+            self.atc.direct = None
+            self.atc.altitude_ft = None
+            if self.phase is not PilotPhase.APPROACH:
+                self._enter(PilotPhase.APPROACH)
+            self._emit(PilotEvent.ESTABLISHED)
+            self._ils_inbound = False
+            self._ils_committed = False
+            return
+        runway = self.plan.arrival_runway
+        fix_lat, fix_lon = destination(
+            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, REJOIN_FINAL_KM,
+        )
+        alt = self.rejoin_altitude_ft()
+        if self.atc.altitude_ft is not None:
+            alt = float(self.atc.altitude_ft)
+        dist, xtk, on_side = self._localizer()
+        fix_dist = meters(self.state.lat, self.state.lon, fix_lat, fix_lon)
+        hdg_err = angle_diff(self.state.heading_deg, runway.heading_deg)
+        # На своей стороне прямой точку больше не догоняем: иначе круг у фикса.
+        if on_side and dist >= 3500.0 and (abs(xtk) <= 1800.0 or fix_dist <= 2500.0 or self._ils_committed):
+            self._ils_committed = True
+            heading = self._ils_intercept_heading(xtk)
+            if hdg_err > 60.0 and abs(xtk) > 1800.0:
+                heading = runway.heading_deg
+            # На прямой снижаемся к глиссаде, иначе к порогу борт приходит выше луча.
+            if dist <= 12000.0:
+                from .kinematics import approach_altitude_ft
+                threshold = float(runway.elevation_ft) + float(getattr(runway, "tch_ft", 50.0) or 50.0)
+                alt = min(alt, approach_altitude_ft(dist, threshold) + 80.0)
+            if abs(xtk) < 2000.0:
+                lead = 15.0 if xtk > 0.0 else -15.0
+                heading = (runway.heading_deg + lead) % 360.0
+                if abs(xtk) <= ILS_CROSS_M:
+                    heading = runway.heading_deg
+            self._fly(dt, self._speed(
+                SpeedSegment.APPROACH, alt_ft=alt, heading_deg=heading, airborne=True,
+            ))
+            return
+        self._fly(dt, self._speed(
+            SpeedSegment.TERMINAL, alt_ft=alt, lat=fix_lat, lon=fix_lon, airborne=True,
+        ))
 
     def _fly_ils_intercept(self, dt: float) -> None:
         if self._ils_established():

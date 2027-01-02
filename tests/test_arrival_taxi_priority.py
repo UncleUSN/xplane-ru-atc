@@ -83,6 +83,8 @@ def test_go_around_then_returns_to_approach():
             landed_or_approach = True
             break
     assert landed_or_approach, "после ухода борт так и не вернулся на заход"
+    assert pilot.phase is not PilotPhase.CLIMB
+    assert pilot.state.alt_ft < runway.elevation_ft + 2800.0 or pilot.phase is PilotPhase.APPROACH
 
 
 def test_returning_arrival_blocks_departure_lineup():

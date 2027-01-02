@@ -855,7 +855,10 @@ class ApproachAtc:
             flight.auto_issue = ""
             if kind == "approach" and not flight.approach_cleared and not flight.handed_off:
                 try:
-                    self.issue_approach(flight.ident, runway=flight.runway)
+                    altitude = None
+                    if getattr(flight.pilot, "_going_around", False):
+                        altitude = int(round(flight.pilot.rejoin_altitude_ft()))
+                    self.issue_approach(flight.ident, runway=flight.runway, altitude_ft=altitude)
                 except ValueError:
                     continue
             elif kind == "contact_tower" and not flight.handed_off:

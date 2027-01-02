@@ -275,6 +275,7 @@ class TrafficSpawner:
         self._age_parked(step)
         self._release_arrived()
         self._despawn_departed()
+        self._despawn_second_go_around()
         self._despawn_stuck()
         self._despawn_off_airport()
         if self.schedule.density_percent <= 0:
@@ -764,6 +765,17 @@ class TrafficSpawner:
                 nxt, _reason = separation.hold_info(current)
             current = nxt
         return False
+
+    def _despawn_second_go_around(self) -> None:
+        for pilot in list(self.manager.pilots()):
+            if not getattr(pilot, "_remove_after_ga", False):
+                continue
+            log.warning(
+                "AI снят: %s второй уход, свободной параллельной ВПП нет",
+                pilot.plan.callsign,
+            )
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
 
     def _despawn_departed(self) -> None:
         airport_lat, airport_lon = self._airport_point()

@@ -12,7 +12,7 @@ from ru_atc.config import load_config
 from ru_atc.model import SimState
 from ru_atc.navdata.parse_apt import parse_apt_file
 from ru_atc.radio_bus import ROLE_AI, ROLE_ATC
-from ru_atc.traffic.pilot import PilotPhase
+from ru_atc.traffic.pilot import PilotEvent, PilotPhase
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "tests" / "fixtures" / "gateway"
@@ -423,6 +423,8 @@ def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed
     landed = set()
     took_off = set()
     seen = {}
+    stuck_climb = set()
+    landed_at = {}
     for step in range(2400):
         _step(app, state, clock)
         for pilot in app.live.pilots():
@@ -441,6 +443,11 @@ def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed
             )
             if inbound and pilot.phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN, PilotPhase.ARRIVED):
                 landed.add(ident)
+                landed_at.setdefault(ident, step)
+            if inbound and pilot.phase is PilotPhase.CLIMB and PilotEvent.GO_AROUND in pilot.events:
+                stuck_climb.add(pilot.plan.callsign)
+            elif pilot.plan.callsign in stuck_climb and pilot.phase is not PilotPhase.CLIMB:
+                stuck_climb.discard(pilot.plan.callsign)
             if outbound and (
                 PilotPhase.TAKEOFF in pilot.phases
                 or pilot.phase in (PilotPhase.TAKEOFF, PilotPhase.CLIMB, PilotPhase.CRUISE)
@@ -448,6 +455,26 @@ def test_uuee_live_seed_lands_arrivals_and_launches_departures(monkeypatch, seed
                 took_off.add(ident)
     assert took_off, f"seed {seed}: ни один вылет не взлетел"
     assert landed, f"seed {seed}: ни один прилёт не сел"
+    still = []
+    for pilot in app.live.pilots():
+        inbound = (
+            str(pilot.plan.arrival_airport or "").upper() == "UUEE"
+            and str(pilot.plan.departure_airport or "").upper() != "UUEE"
+        )
+        if inbound and pilot.phase is PilotPhase.CLIMB and PilotEvent.GO_AROUND in pilot.events:
+            still.append(pilot.plan.callsign)
+    assert not still, f"seed {seed}: после ухода остались в наборе {still}"
+    for pilot in app.live.pilots():
+        inbound = (
+            str(pilot.plan.arrival_airport or "").upper() == "UUEE"
+            and str(pilot.plan.departure_airport or "").upper() != "UUEE"
+        )
+        if not inbound or pilot.phase is not PilotPhase.TAXI_IN:
+            continue
+        landed_step = landed_at.get(pilot.plan.ident, 0)
+        if 2400 - landed_step <= 240:
+            continue
+        raise AssertionError(f"seed {seed}: {pilot.plan.callsign} не дорулил до стоянки")
     app._stop_live_traffic()
 
 

@@ -351,7 +351,9 @@ class Separation:
             ) > FINAL_WINDOW_KM * 1000.0:
                 continue
             if _runway_busy(strip, contacts, ignore=me.ident):
-                pilot.go_around()
+                # Дальняя прямая ещё может дождаться освобождения. Уход — у порога.
+                if meters(me.lat, me.lon, strip.lat, strip.lon) <= 4500.0:
+                    pilot.go_around()
                 continue
             if _final_conflict(me, strip, contacts, sep_m):
                 pilot.go_around()

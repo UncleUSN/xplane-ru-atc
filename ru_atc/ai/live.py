@@ -463,6 +463,14 @@ class LiveTrafficAtc:
                 if getattr(pilot, "_missed_recovered", False):
                     continue
                 seen.add(ident)
+                if int(getattr(pilot, "_ga_count", 0) or 0) >= 2 and not getattr(pilot, "_diverted_after_ga", False):
+                    if not self._divert_after_second_go_around(pilot):
+                        pilot._remove_after_ga = True
+                        log.warning(
+                            "AI снят: %s второй уход, свободной параллельной ВПП нет",
+                            pilot.plan.callsign,
+                        )
+                    continue
                 if unit is target:
                     flight.handed_off = False
                     if hasattr(flight, "approach_cleared"):
@@ -476,6 +484,66 @@ class LiveTrafficAtc:
                 except Exception:
                     log.exception("Трафик: борт %s не вернулся на круг после ухода", ident)
                     pilot.auto_clear = True
+
+    def _divert_after_second_go_around(self, pilot: Pilot) -> bool:
+        """Второй уход: другая свободная параллельная полоса того же курса."""
+        from ..airspace import angle_diff
+        from ..traffic.pilot import Runway
+        from .sequence import same_runway
+
+        current = pilot.plan.arrival_runway
+        chosen = None
+        strip = None
+        for item in getattr(self.airport, "runways", ()) or ():
+            ident = str(getattr(item, "ident", "") or getattr(item, "id", "") or "")
+            if not ident or same_runway(ident, current.name):
+                continue
+            heading = float(
+                getattr(item, "heading_true", None)
+                or getattr(item, "heading_deg", None)
+                or getattr(item, "hdg", 0.0)
+                or 0.0
+            )
+            if angle_diff(heading, current.heading_deg) > 40.0:
+                continue
+            if self.sequencer is not None and (
+                self.sequencer.runway_busy(ident) or self.sequencer.runway_reserved(ident)
+            ):
+                continue
+            found = self.sequencer._strip(ident) if self.sequencer is not None else None
+            if found is None:
+                continue
+            chosen = ident
+            strip = found
+            break
+        if chosen is None or strip is None:
+            return False
+        runway = Runway(
+            chosen,
+            float(strip.lat),
+            float(strip.lon),
+            float(strip.heading_deg),
+            float(current.elevation_ft),
+            float(getattr(current, "tch_ft", 50.0) or 50.0),
+        )
+        from dataclasses import replace
+        pilot.plan = replace(pilot.plan, arrival_runway=runway)
+        pilot._diverted_after_ga = True
+        pilot._missed_recovered = False
+        pilot.atc.approach_cleared = False
+        pilot.atc.established = False
+        for unit in (self.tower, self.radar, self.approach):
+            if unit is None:
+                continue
+            flight = unit.flights.get(pilot.plan.ident)
+            if flight is not None:
+                flight.runway = runway.name
+                if hasattr(flight, "approach_cleared"):
+                    flight.approach_cleared = False
+                if hasattr(flight, "landing_cleared"):
+                    flight.landing_cleared = False
+        log.info("AI %s после второго ухода направлен на ВПП %s", pilot.plan.callsign, runway.name)
+        return True
 
     def _resolve_player_priority(self, dt: float) -> None:
         """Игрок стоит без движения: AI получает приоритет, игроку — ожидание."""
