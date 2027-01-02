@@ -562,6 +562,8 @@ class GroundAtc:
                 holds[ident] = blocker
         groups = deadlock_groups(holds)
         seen_pairs = {tuple(sorted(group)) for group in groups}
+        # Кольцо — основной случай. Пара, которая стоит друг перед другом,
+        # тоже разбирается: иначе коридор без замкнутого графа ждёт до снятия.
         for ident, blocker in holds.items():
             if not blocker:
                 continue
@@ -678,7 +680,14 @@ class GroundAtc:
         if not arrivals or not departures:
             return
         winner = arrivals[0]
+        arrival_ids = {pilot.plan.ident for pilot in arrivals}
         for other in departures:
+            blocker = ""
+            if self.separation is not None:
+                blocker, _reason = self.separation.hold_info(other.plan.ident)
+            # Вылет уступает только тому прилёту, которого сам ждёт.
+            if blocker and blocker not in arrival_ids:
+                continue
             if self.separation is not None:
                 self.separation.grant_priority(winner.plan.ident, other.plan.ident)
             other.set_give_way(winner.plan.callsign, held=True)
@@ -745,6 +754,12 @@ class GroundAtc:
             if start is None:
                 return
             avoid = ()
+            if self.separation is not None and hasattr(self.separation, "_nearest_node"):
+                node_id = self.separation._nearest_node(
+                    other.pilot.state.lat, other.pilot.state.lon, 80.0,
+                )
+                if node_id is not None:
+                    avoid = (int(node_id),)
             if flight.arrival:
                 route = router.to_stand(
                     start, flight.pilot.plan.arrival_stand.name,

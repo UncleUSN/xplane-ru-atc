@@ -556,21 +556,23 @@ class LiveTrafficAtc:
         sep = self.separation
         if sep is None or contact is None or self.ground is None:
             return
+        on_ground = bool(getattr(contact, "on_ground", True))
         gs_kt = float(getattr(contact, "gs_kt", 0.0) or 0.0)
         keeps = player_keeps_priority(
             gs_kt=gs_kt,
             taxi_cleared=self.player_taxi_cleared,
             pushback_cleared=self.player_pushback_cleared,
         ) or gs_kt > STILL_KT
-        idle = gs_kt <= STILL_KT
+        idle = on_ground and gs_kt <= STILL_KT
         waiting = []
         holds = sep.current_holds() if hasattr(sep, "current_holds") else {}
         for ident, (blocker, _reason) in holds.items():
             if blocker == PLAYER_IDENT:
                 waiting.append(ident)
-        if keeps or not idle or not waiting:
+        # В воздухе игрок руление не держит: команда «на месте» ему не нужна.
+        if not on_ground or keeps or not idle or not waiting:
             self.player_idle_s = 0.0
-            if self.player_hold_said and not waiting:
+            if self.player_hold_said and (not waiting or not idle or not on_ground):
                 self.player_release_said = False
                 self.player_hold_for = ""
                 self.player_hold_said = False
@@ -580,7 +582,8 @@ class LiveTrafficAtc:
         self.player_idle_s += max(0.0, float(dt))
         if self.player_idle_s < PLAYER_IDLE_YIELD_S:
             return
-        winner = waiting[0]
+        # Сначала тот, кто дольше стоит за игроком.
+        winner = max(waiting, key=lambda ident: sep.wait_seconds(ident) if hasattr(sep, "wait_seconds") else 0.0)
         flight = self.ground.flights.get(winner)
         callsign = flight.callsign if flight is not None else winner
         sep.set_player_yield(winner)

@@ -332,7 +332,7 @@ class TowerAtc:
     def issue_go_around(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
-            if not flight.pilot.go_around():
+            if not flight.pilot.go_around("указание вышки"):
                 raise ValueError("уход на второй круг: борт уже на земле")
             flight.commanded_go_around = True
             flight.landing_cleared = False

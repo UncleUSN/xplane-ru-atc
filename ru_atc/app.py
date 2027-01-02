@@ -740,6 +740,7 @@ class App:
                 strips = strips_from_apt(airport)
                 if strips:
                     self.sequencer.set_strips(strips)
+                    manager.separation.set_runways(strips)
                 if taxi_network is not None:
                     self.sequencer.set_taxi_network(taxi_network)
             manager.separation.set_taxi_router(spawner.taxi_router)

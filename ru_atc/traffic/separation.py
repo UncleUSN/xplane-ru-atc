@@ -5,8 +5,8 @@
 скорость, курсор маршрута не прыгает. Узел или участок, где уже стоит
 чужой борт, не занимается. На пересечении проходит один, остальные ждут;
 если ожидания замкнулись в круг, младший по приоритету остаётся, старший
-едет. На финале ближе ``final_separation_km`` (по умолчанию 5) или при
-занятой ВПП борт уходит на второй круг. Самолёт игрока — такой же участник:
+едет. На финале при занятой ВПП борт уходит на второй круг. Дистанцию
+``final_separation_km`` держит очередь посадки. Самолёт игрока — такой же участник:
 его не двигаем, но дистанцию, узлы, пересечения и полосу он занимает.
 """
 from __future__ import annotations
@@ -225,6 +225,10 @@ class Separation:
         if network is not None:
             self.set_taxi_network(network)
 
+    def set_runways(self, runways: Sequence[RunwayStrip]) -> None:
+        """Полосы аэродрома. 06L/24R — одна лента, 06C и 06R — соседние."""
+        self.runways = tuple(runways or ())
+
     def apply(self, pilots: Sequence[Pilot], player: TrafficContact | None, dt: float) -> None:
         """Выставить удержания и уходы. Пилотов ещё не шагает."""
         self._t += max(0.0, float(dt))
@@ -331,7 +335,6 @@ class Separation:
     def _air(self, pilots: Sequence[Pilot], contacts: Sequence[TrafficContact],
              strips: Sequence[RunwayStrip]) -> None:
         by_ident = {contact.ident: contact for contact in contacts}
-        sep_m = self.final_separation_km * 1000.0
         for pilot in pilots:
             if pilot.phase not in _APPROACH_PHASES or pilot.state.on_ground:
                 continue
@@ -352,11 +355,11 @@ class Separation:
                 continue
             if _runway_busy(strip, contacts, ignore=me.ident):
                 # Дальняя прямая ещё может дождаться освобождения. Уход — у порога.
+                # Дистанцию на прямой держит очередь: без посадки борт уйдёт на ВПР.
                 if meters(me.lat, me.lon, strip.lat, strip.lon) <= 4500.0:
                     pilot.go_around("ВПП занята")
                 continue
-            if _final_conflict(me, strip, contacts, sep_m):
-                pilot.go_around("мало дистанции на прямой")
+            # Мало дистанции само по себе на второй круг не уводит.
 
     def _ground(self, pilots: Sequence[Pilot], contacts: Sequence[TrafficContact],
                 dt: float) -> None:
@@ -1245,14 +1248,21 @@ def _player_present(player: TrafficContact) -> bool:
     return not (abs(lat) < 1e-6 and abs(lon) < 1e-6)
 
 
+_OPPOSITE_SIDE = {"L": "R", "R": "L"}
+
+
 def _runway_family(name: str) -> str:
+    """Одна лента: 06L/24R, 06R/24L, 06C/24C. Параллельные не смешиваются."""
     text = (name or "").strip().upper()
     if len(text) >= 2 and text[:2].isdigit():
         number = int(text[:2])
         side = text[2:]
-        other = number + 18 if number <= 18 else number - 18
-        left, right = sorted((number, other))
-        return f"{left:02d}/{right:02d}{side}"
+        if number > 18:
+            number -= 18
+            side = _OPPOSITE_SIDE.get(side, side)
+        other = number + 18
+        other_side = _OPPOSITE_SIDE.get(side, side)
+        return f"{number:02d}{side}/{other:02d}{other_side}"
     return text
 
 
@@ -1263,13 +1273,30 @@ def _same_runway(left: str, right: str) -> bool:
         return False
     if a == b:
         return True
-    return _runway_family(a) == _runway_family(b) and _runway_family(a) != ""
+    if len(a) < 2 or len(b) < 2 or not a[:2].isdigit() or not b[:2].isdigit():
+        return False
+    na, nb = int(a[:2]), int(b[:2])
+    sa, sb = a[2:], b[2:]
+    if na == nb:
+        return sa == sb
+    if (na - nb) % 36 != 18:
+        return False
+    return _OPPOSITE_SIDE.get(sa, sa) == sb
 
 
 def _strip_for(name: str, strips: Sequence[RunwayStrip]) -> RunwayStrip | None:
+    want = (name or "").strip().upper()
     for strip in strips:
-        if _same_runway(strip.name, name):
+        if not _same_runway(strip.name, want):
+            continue
+        if (strip.name or "").strip().upper() == want:
             return strip
+        other_lat, other_lon = strip.other_end()
+        return RunwayStrip(
+            want, other_lat, other_lon, (strip.heading_deg + 180.0) % 360.0,
+            length_m=strip.length_m,
+            opposite_lat=strip.lat, opposite_lon=strip.lon,
+        )
     return None
 
 
@@ -1323,30 +1350,6 @@ def _runway_occupant(
         if _occupies_runway(contact, strip):
             return contact
     return None
-
-
-def _final_conflict(
-    me: TrafficContact,
-    strip: RunwayStrip,
-    contacts: Sequence[TrafficContact],
-    sep_m: float,
-) -> bool:
-    my_dist = meters(me.lat, me.lon, strip.lat, strip.lon)
-    for other in contacts:
-        if other.ident == me.ident:
-            continue
-        if not _on_final(other, strip):
-            continue
-        other_dist = meters(other.lat, other.lon, strip.lat, strip.lon)
-        # Ведомый — тот, кто дальше от порога. При равенстве уходит больший ident.
-        trailing = my_dist > other_dist + 5.0 or (
-            abs(my_dist - other_dist) <= 5.0 and me.ident > other.ident
-        )
-        if not trailing:
-            continue
-        if meters(me.lat, me.lon, other.lat, other.lon) + 1.0 < sep_m:
-            return True
-    return False
 
 
 def _leader_ahead(

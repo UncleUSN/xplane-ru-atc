@@ -2033,6 +2033,8 @@ class Controller:
         """Игрок стоит: уступить AI, который уже ждёт."""
         if self._traffic_hold_said and self._traffic_hold_for == other:
             return None
+        if not getattr(s, "on_ground", True):
+            return None
         unit = self.unit_of(self.dep if s.on_ground else self.arr, "ground", s)
         if unit is None:
             unit = self.controlling

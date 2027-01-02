@@ -229,3 +229,130 @@ def test_three_aircraft_cycle_picks_one_winner():
     winner = pick_priority(actors, seed=3)
     assert winner is not None
     assert winner.ident == "a"
+
+
+def test_deadlock_groups_finds_cycles_and_ignores_chains():
+    from ru_atc.ai.taxi_priority import deadlock_groups
+
+    pair = deadlock_groups({"a": "b", "b": "a"})
+    assert len(pair) == 1
+    assert set(pair[0]) == {"a", "b"}
+
+    ring = deadlock_groups({"a": "b", "b": "c", "c": "a", "d": "a"})
+    assert len(ring) == 1
+    assert set(ring[0]) == {"a", "b", "c"}
+
+    chain = deadlock_groups({"a": "b", "b": "c"})
+    assert chain == []
+
+
+def test_can_pass_prefers_aircraft_with_room():
+    tight = TaxiActor("tight", "T", False, 0, 0, 0, 80, False)
+    room = TaxiActor("room", "R", False, 0, 0, 0, 400, True)
+    winner = pick_priority([tight, room], seed=1)
+    assert winner is not None and winner.ident == "room"
+
+
+def test_player_airborne_is_not_told_to_hold(cfg, airspace):
+    from ru_atc.ai.live import LiveTrafficAtc
+    from ru_atc.radio_bus import RadioBus
+    from ru_atc.traffic.separation import TrafficContact
+
+    class Sep:
+        def __init__(self):
+            self.yielded = ""
+            self.cleared = False
+
+        def current_holds(self):
+            return {"ai1": ("player", "gap")}
+
+        def wait_seconds(self, ident):
+            return 60.0
+
+        def set_player_yield(self, ident):
+            self.yielded = ident
+
+        def grant_priority(self, winner, yielder):
+            return None
+
+        def clear_player_yield(self):
+            self.cleared = True
+
+    live = LiveTrafficAtc(RadioBus(), airspace.airports["UUEE"])
+    live.separation = Sep()
+    airborne = TrafficContact(
+        ident="player", lat=55.97, lon=37.41, heading_deg=60.0,
+        gs_kt=0.0, on_ground=False, alt_ft=3000.0, is_player=True,
+    )
+    live.set_player_motion(airborne)
+    live._resolve_player_priority(50.0)
+    assert live.player_hold_said is False
+    assert live.separation.yielded == ""
+
+    ground = TrafficContact(
+        ident="player", lat=55.97, lon=37.41, heading_deg=60.0,
+        gs_kt=0.0, on_ground=True, alt_ft=628.0, is_player=True,
+    )
+    live.set_player_motion(ground)
+    live._resolve_player_priority(50.0)
+    assert live.player_hold_said is True
+    assert live.player_hold_for == "ai1"
+    assert live.separation.yielded == "ai1"
+
+    moving = TrafficContact(
+        ident="player", lat=55.97, lon=37.41, heading_deg=60.0,
+        gs_kt=8.0, on_ground=True, alt_ft=628.0, is_player=True,
+    )
+    live.set_player_motion(moving, taxi_cleared=True)
+    live._resolve_player_priority(1.0)
+    assert live.ground.player_release is True
+    assert live.separation.cleared is True
+
+
+def test_airborne_player_hold_phrase_is_silent(cfg, airspace):
+    ctl = make_ctl(cfg, airspace)
+    state = sim(ctl, "ground")
+    state.on_ground = False
+    assert ctl.issue_traffic_hold(state, "Сибирь 1689") is None
+
+
+def test_go_around_without_ils_or_missed_returns_to_approach():
+    plan = _plan(ident="ga-noils", callsign="AFL9", airline="AFL", mode_s=1404009)
+    plan = replace(plan, missed=(), approach_name="")
+    runway = plan.arrival_runway
+    back = (runway.heading_deg + 180.0) % 360.0
+    lat, lon = destination(runway.lat, runway.lon, back, 2.0)
+    state = KinematicState.flying(
+        lat, lon, heading_deg=runway.heading_deg, alt_ft=runway.elevation_ft + 180.0,
+        ias_kt=140.0, vs_fpm=-400.0, ground_ft=plan.elevation_ft,
+    )
+    pilot = Pilot(plan, _perf(), phase=PilotPhase.APPROACH, state=state, auto_clear=False)
+    pilot.step(1.0)
+    assert PilotEvent.GO_AROUND in pilot.events
+    assert pilot._ga_reason
+    pilot.clear_approach()
+    pilot.grant(Clearance.LANDING)
+    max_cross = 0.0
+    intercept_m = None
+    returned = False
+    for _ in range(1600):
+        pilot.step(1.0)
+        # Поперечное от оси по местной проекции.
+        from ru_atc.airspace import bearing_deg
+        dist = meters(pilot.state.lat, pilot.state.lon, runway.lat, runway.lon)
+        brg = bearing_deg(runway.lat, runway.lon, pilot.state.lat, pilot.state.lon)
+        import math
+        delta = (brg - ((runway.heading_deg + 180.0) % 360.0) + 180.0) % 360.0 - 180.0
+        cross = abs(dist * math.sin(math.radians(delta)))
+        if cross > max_cross:
+            max_cross = cross
+        if pilot.atc.established and intercept_m is None:
+            intercept_m = dist
+        if pilot.phase in (PilotPhase.APPROACH, PilotPhase.LANDING) or pilot.state.on_ground:
+            returned = True
+            if intercept_m is None:
+                intercept_m = dist
+            break
+    assert returned, "без ILS и схемы ухода борт не вернулся на заход"
+    assert max_cross >= 2500.0, f"круг не ушёл в сторону, поперечное {max_cross:.0f} м"
+    assert intercept_m is not None and intercept_m >= 8.0 * 1852.0 - 1200.0

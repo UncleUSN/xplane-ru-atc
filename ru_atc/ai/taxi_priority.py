@@ -145,35 +145,32 @@ def pick_yielder(actors: Sequence[TaxiActor], winner: TaxiActor) -> Optional[Tax
 
 
 def deadlock_groups(holds: dict) -> list[list[str]]:
-    """Пары встречных и циклы ожиданий. ``holds`` — ident → blocker."""
+    """Циклы ожиданий, включая взаимную пару. Цепочка без кольца — не цикл.
+
+    ``holds`` — ident → blocker. Узел, который только ведёт в цикл, в группу
+    не входит: иначе попутная очередь получает ту же команду, что и кольцо.
+    """
     graph = {ident: blocker for ident, blocker in holds.items() if blocker}
     groups: list[list[str]] = []
-    seen: set[str] = set()
-    for start, blocker in graph.items():
-        if start in seen:
-            continue
-        if graph.get(blocker) == start:
-            if blocker not in seen:
-                groups.append([start, blocker])
-            seen.add(start)
-            seen.add(blocker)
-            continue
-        chain = [start]
+    seen_cycles: set[tuple[str, ...]] = set()
+    for start in graph:
+        chain: list[str] = []
+        index: dict[str, int] = {}
         cur = start
-        local = {start}
-        while cur in graph:
-            nxt = graph[cur]
-            if nxt in local:
-                cycle = chain[chain.index(nxt):]
-                if len(cycle) >= 2:
-                    groups.append(cycle)
-                    seen.update(cycle)
-                break
-            if nxt not in graph:
-                break
-            chain.append(nxt)
-            local.add(nxt)
-            cur = nxt
+        while cur in graph and cur not in index:
+            index[cur] = len(chain)
+            chain.append(cur)
+            cur = graph[cur]
+        if cur not in index:
+            continue
+        cycle = chain[index[cur]:]
+        if len(cycle) < 2:
+            continue
+        key = tuple(sorted(cycle))
+        if key in seen_cycles:
+            continue
+        seen_cycles.add(key)
+        groups.append(cycle)
     return groups
 
 
