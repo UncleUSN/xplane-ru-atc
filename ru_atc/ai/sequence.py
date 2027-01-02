@@ -222,7 +222,7 @@ def strip_for(name: str, strips: Sequence[RunwayStrip]) -> Optional[RunwayStrip]
                 length_m=strip.length_m,
                 opposite_lat=strip.lat, opposite_lon=strip.lon,
             )
-    return strips[0] if len(strips) == 1 else None
+    return None
 
 
 def exit_taxiway(
@@ -514,10 +514,24 @@ class RunwaySequencer:
             PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.LANDING,
             PilotPhase.TAXI_IN, PilotPhase.ARRIVED,
         )
+        from ..traffic.pilot import PilotEvent
+        returning = bool(getattr(pilot, "_going_around", False)) or (
+            phase is PilotPhase.CLIMB and PilotEvent.GO_AROUND in getattr(pilot, "events", ())
+        )
+        if returning:
+            arrival = True
         if phase in (
             PilotPhase.PARKED, PilotPhase.PUSHBACK, PilotPhase.TAXI_OUT,
             PilotPhase.LINEUP, PilotPhase.TAKEOFF,
         ):
+            arrival = False
+        dep = str(getattr(pilot.plan, "departure_airport", "") or "").strip().upper()
+        arr = str(getattr(pilot.plan, "arrival_airport", "") or "").strip().upper()
+        if dep and arr and dep != arr and phase in (
+            PilotPhase.CLIMB, PilotPhase.CRUISE, PilotPhase.DESCENT,
+        ) and not returning:
+            # Вылет на другой аэродром не становится прилётом, даже если
+            # фаза когда-то ушла в снижение.
             arrival = False
         runway = (
             pilot.plan.arrival_runway.name if arrival else pilot.plan.departure_runway.name
@@ -546,8 +560,9 @@ class RunwaySequencer:
                 craft.requested = _infer_pilot_requested(pilot, arrival=arrival)
             if prev is not None:
                 craft.reserved = prev.reserved
-            if phase is PilotPhase.CLIMB and prev is not None and prev.role == ROLE_ARRIVAL:
-                # Уход на второй круг: из посадочной очереди выходит.
+            if phase is PilotPhase.CLIMB and (returning or (prev is not None and prev.role == ROLE_ARRIVAL)):
+                # Уход: из посадочной очереди выходит, но остаётся прилётом рядом
+                # с полосой — вылет не занимает ВПП, пока борт не ушёл на круг.
                 craft.role = ROLE_ARRIVAL
                 craft.requested = False
                 craft.stage = STAGE_APPROACH
@@ -908,12 +923,30 @@ class RunwaySequencer:
             )
         busy = occupant is not None or reserved is not None
         first = number == 1
+        inbound_close = False
+        if strip is not None:
+            for craft in self._aircraft.values():
+                if craft.ident == item.ident or craft.role != ROLE_ARRIVAL or craft.on_ground:
+                    continue
+                if craft.distance_m > LANDING_CLEAR_M or craft.alt_ft > 4500.0:
+                    continue
+                if runway and craft.runway and not same_runway(craft.runway, runway):
+                    continue
+                if angle_diff(craft.heading_deg, strip.heading_deg) > 40.0:
+                    continue
+                from_thr = bearing_deg(strip.lat, strip.lon, craft.lat, craft.lon)
+                reciprocal = (strip.heading_deg + 180.0) % 360.0
+                if angle_diff(from_thr, reciprocal) > 45.0:
+                    continue
+                inbound_close = True
+                break
         may_lineup = (
             item.role == ROLE_DEPARTURE
             and item.requested
             and first
             and not busy
             and not short
+            and not inbound_close
             and item.stage in (STAGE_HOLD, "")
         )
         may_takeoff = (

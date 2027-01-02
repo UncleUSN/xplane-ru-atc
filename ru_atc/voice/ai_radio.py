@@ -208,10 +208,12 @@ class AiRadioVoice:
                 player(audio, sr)
                 return
             try:
-                from .audio import play_audio, resolve_device
+                from .audio import play_audio, resolve_output_device
                 device = None
                 try:
-                    device = resolve_device(self.cfg.get("output_device"), "output", self.cfg.get("host_api"))
+                    device = resolve_output_device(
+                        self.cfg.get("output_device"), self.cfg.get("host_api"),
+                    )
                 except Exception:
                     device = None
                 play_audio(audio, sr, device=device)

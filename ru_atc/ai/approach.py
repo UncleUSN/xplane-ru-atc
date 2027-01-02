@@ -220,6 +220,8 @@ class ApproachAtc:
         if arrival is None:
             arrival = pilot.phase in (
                 PilotPhase.DESCENT, PilotPhase.APPROACH, PilotPhase.CRUISE,
+            ) or bool(getattr(pilot, "_going_around", False)) or (
+                PilotEvent.GO_AROUND in pilot.events
             )
         if radio is None:
             radio = AiPilotRadio(pilot.plan.callsign, airline=pilot.plan.airline)
@@ -659,12 +661,14 @@ class ApproachAtc:
         events = flight.pilot.events
         fresh = events[flight.event_cursor:]
         flight.event_cursor = len(events)
-        if not self.auto_respond or not flight.arrival or flight.handed_off:
-            return
         if any(event is PilotEvent.GO_AROUND for event in fresh):
             # Уход: снова разрешаем заход, иначе борт так и останется в наборе.
             flight.approach_cleared = False
             flight.auto_issue = ""
+            flight.handed_off = False
+            flight.peer_checked_in = False
+        if not self.auto_respond or not flight.arrival or flight.handed_off:
+            return
         airborne = not flight.pilot.state.on_ground
         phase = flight.pilot.phase
         if (
@@ -678,7 +682,31 @@ class ApproachAtc:
         ):
             # После ухода ждём набор, иначе сразу развернём на глиссаду у земли.
             agl = flight.pilot.state.alt_ft - flight.pilot.state.ground_ft
-            if phase is not PilotPhase.CLIMB or agl >= 800.0:
+            going_around = bool(getattr(flight.pilot, "_going_around", False))
+            missed_done = True
+            if going_around:
+                chase = getattr(flight.pilot, "_chase", None)
+                missed_done = bool(chase is not None and getattr(chase, "done", False))
+                # Набрали высоту ухода и ушли за полосу — можно строить повторный заход,
+                # даже если последняя точка ухода ещё не захвачена.
+                ga_t = getattr(flight.pilot, "_ga_t", None)
+                ga_age = float(getattr(flight.pilot, "t", 0.0) or 0.0) - float(
+                    0.0 if ga_t is None else ga_t
+                )
+                runway = flight.pilot.plan.arrival_runway
+                from ..traffic.route import meters
+                dist = meters(
+                    flight.pilot.state.lat, flight.pilot.state.lon, runway.lat, runway.lon,
+                )
+                # Над полосой и сразу после ухода заход не выдаём: иначе борт
+                # снова проходит порог на высоте ухода и уходит ещё раз.
+                if agl < 800.0 or ga_age < 40.0:
+                    missed_done = False
+                else:
+                    missed_done = True
+            # На уходе сначала долетаем опубликованный уход, иначе заход
+            # перебивает набор и борт крутит повтор разрешений.
+            if (phase is not PilotPhase.CLIMB or agl >= 800.0) and (not going_around or missed_done):
                 flight.auto_issue = "approach"
         established = flight.pilot.atc.established or (
             phase is PilotPhase.APPROACH and flight.pilot._ils_established()
@@ -830,7 +858,10 @@ class ApproachAtc:
             flight.auto_issue = ""
             if kind == "approach" and not flight.approach_cleared and not flight.handed_off:
                 try:
-                    self.issue_approach(flight.ident, runway=flight.runway)
+                    altitude = None
+                    if getattr(flight.pilot, "_going_around", False):
+                        altitude = int(round(flight.pilot.rejoin_altitude_ft()))
+                    self.issue_approach(flight.ident, runway=flight.runway, altitude_ft=altitude)
                 except ValueError:
                     continue
             elif kind == "contact_tower" and not flight.handed_off:

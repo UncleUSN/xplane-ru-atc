@@ -39,9 +39,9 @@ from ..navdata.trajectory import (
     regional_variation,
 )
 from .kinematics import approach_altitude_ft, load_performance
-from .pilot import Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
+from .pilot import Clearance, Pilot, PilotPhase, PilotPlan, Runway, Stand, with_taxi_routes
 from .plugin_link import load_constants
-from .route import GroundRoute, RoutePoint
+from .route import GroundRoute, RoutePoint, meters
 from .schedule import (
     ScheduleGenerator,
     ScheduledFlight,
@@ -88,7 +88,114 @@ _PROTECTED_PHASES = frozenset({
     PilotPhase.TAKEOFF,
     PilotPhase.LANDING,
     PilotPhase.APPROACH,
+    PilotPhase.DESCENT,
+    PilotPhase.TAXI_IN,
 })
+# Руление дальше этого от ближайшего ребра такси-графа — ошибка маршрута.
+# Радиус от КТА на большом аэродроме снимал борта, которые ещё на РД.
+TAXI_RADIUS_M = 1000.0
+# Без такси-графа в apt.dat остаётся прежний радиус от КТА.
+TAXI_ARP_RADIUS_M = 5000.0
+# Разворот на месте шире рулёжки: дальше этого от графа сдавать назад нельзя.
+BACK_TAXI_CORRIDOR_M = 50.0
+
+
+def taxi_network_ready(network) -> bool:
+    """Есть ли узлы, по которым можно мерить сход с рулёжной сети."""
+    nodes = getattr(network, "nodes", None) or {}
+    return bool(nodes)
+
+
+def taxi_error_limit_m(network) -> float:
+    """Порог снятия: от графа, а без графа — от КТА."""
+    return TAXI_RADIUS_M if taxi_network_ready(network) else TAXI_ARP_RADIUS_M
+
+
+def taxi_error_distance_m(
+    network, lat: float, lon: float, *, airport_lat: float, airport_lon: float,
+) -> float:
+    """Сход с маршрута руления. Нет графа — расстояние до КТА, не бесконечность."""
+    if taxi_network_ready(network):
+        return distance_to_taxi_graph_m(network, lat, lon)
+    return haversine_km(float(airport_lat), float(airport_lon), float(lat), float(lon)) * 1000.0
+
+
+def back_taxi_has_room(
+    network,
+    lat: float,
+    lon: float,
+    heading_deg: float,
+    *,
+    airport_lat: float | None = None,
+    airport_lon: float | None = None,
+) -> bool:
+    """Хватит ли места на разворот назад. В тупике у стоянки дуга уходит с сети."""
+    heading = float(heading_deg) % 360.0
+    samples = (
+        (0.030, (heading + 180.0) % 360.0),
+        (0.030, (heading + 120.0) % 360.0),
+        (0.030, (heading + 240.0) % 360.0),
+        (0.045, (heading + 90.0) % 360.0),
+        (0.045, (heading + 270.0) % 360.0),
+    )
+    if taxi_network_ready(network):
+        now = distance_to_taxi_graph_m(network, lat, lon)
+        limit = max(BACK_TAXI_CORRIDOR_M, now + 18.0)
+        for dist_km, sample_hdg in samples:
+            slat, slon = destination(lat, lon, sample_hdg, dist_km)
+            if distance_to_taxi_graph_m(network, slat, slon) > limit:
+                return False
+        return True
+    if airport_lat is None or airport_lon is None:
+        return True
+    for dist_km, sample_hdg in samples:
+        slat, slon = destination(lat, lon, sample_hdg, dist_km)
+        if haversine_km(float(airport_lat), float(airport_lon), slat, slon) * 1000.0 > TAXI_ARP_RADIUS_M:
+            return False
+    return True
+
+
+def distance_to_taxi_graph_m(network, lat: float, lon: float) -> float:
+    """Метры до ближайшего узла или ребра такси-графа. Нет графа — бесконечность."""
+    if network is None:
+        return float("inf")
+    nodes = getattr(network, "nodes", None) or {}
+    if not nodes:
+        return float("inf")
+    best = float("inf")
+    for node in nodes.values():
+        best = min(best, meters(lat, lon, float(node.lat), float(node.lon)))
+        if best <= 1.0:
+            return best
+    for edge in getattr(network, "edges", ()) or ():
+        start = nodes.get(getattr(edge, "start_id", None))
+        end = nodes.get(getattr(edge, "end_id", None))
+        if start is None or end is None:
+            continue
+        best = min(best, _distance_to_segment_m(lat, lon, start, end))
+        if best <= 1.0:
+            return best
+    return best
+
+
+def _distance_to_segment_m(lat: float, lon: float, start, end) -> float:
+    """Расстояние до отрезка в локальной плоскости, метры."""
+    import math
+    lat0 = math.radians(float(lat))
+    mx = 111320.0 * math.cos(lat0)
+    my = 110540.0
+    ax = (float(start.lon) - lon) * mx
+    ay = (float(start.lat) - lat) * my
+    bx = (float(end.lon) - lon) * mx
+    by = (float(end.lat) - lat) * my
+    dx, dy = bx - ax, by - ay
+    span = dx * dx + dy * dy
+    if span <= 1e-6:
+        return math.hypot(ax, ay)
+    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / span))
+    return math.hypot(ax + t * dx, ay + t * dy)
+
+
 _DEPARTING_AIR = frozenset({
     PilotPhase.CLIMB,
     PilotPhase.CRUISE,
@@ -182,6 +289,9 @@ class TrafficSpawner:
         self._rng = random.Random(self.seed)
         if self.taxi_router is None and self.airport.taxi_nodes:
             self.taxi_router = TaxiRouter.from_airport(self.airport)
+        self._taxi_network = (
+            TaxiNetwork.from_airport(self.airport) if self.airport.taxi_nodes else None
+        )
         if self.manager.stands is None:
             self.manager.stands = self.stands
         self.manager.separation.set_taxi_network(
@@ -271,6 +381,9 @@ class TrafficSpawner:
         self._age_parked(step)
         self._release_arrived()
         self._despawn_departed()
+        self._despawn_second_go_around()
+        self._despawn_stuck()
+        self._despawn_off_airport()
         if self.schedule.density_percent <= 0:
             return
         self._ensure_schedule()
@@ -480,6 +593,10 @@ class TrafficSpawner:
         )
         if stand is None:
             return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — прилёт %s не бронируем", stand.name, ident)
+            self.stands.release(ident)
+            return False
         plan = self._build_plan(flight, dep_stand=stand, arr_stand=stand, **plan_bits)
         if plan is None:
             self.stands.release(ident)
@@ -499,6 +616,10 @@ class TrafficSpawner:
         if stand is None:
             return False
         if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
+            return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — борт %s не ставим", stand.name, ident)
             self.stands.release(ident)
             return False
         arrival = stand
@@ -529,6 +650,10 @@ class TrafficSpawner:
         if stand is None:
             return False
         if not self._stand_clear_of_player(stand):
+            self.stands.release(ident)
+            return False
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — борт %s не ставим", stand.name, ident)
             self.stands.release(ident)
             return False
         plan = self._build_plan(
@@ -637,10 +762,142 @@ class TrafficSpawner:
     def stand_near_player_km(self) -> float:
         return STAND_NEAR_PLAYER_KM
 
+    def _stand_is_parking(self, stand: AptStand) -> bool:
+        """Стоянка, а не точка на рулёжке или полосе."""
+        from .separation import RUNWAY_HALF_WIDTH_M, _along_cross
+
+        lat, lon = float(stand.lat), float(stand.lon)
+        for runway in self.airport.runways:
+            other_lat = getattr(runway, "opposite_lat", None)
+            other_lon = getattr(runway, "opposite_lon", None)
+            if other_lat is None or other_lon is None:
+                continue
+            along, cross = _along_cross(
+                lat, lon, float(runway.lat), float(runway.lon),
+                float(other_lat), float(other_lon),
+            )
+            length = haversine_km(runway.lat, runway.lon, other_lat, other_lon) * 1000.0
+            if -40.0 <= along <= length + 40.0 and abs(cross) <= RUNWAY_HALF_WIDTH_M:
+                return False
+        # Осевая рулёжки: стоянка обычно в стороне. Если точка лежит на ребре
+        # ближе 12 м, это уже рулёжная дорожка, а не место стоянки.
+        nodes = {node.node_id: node for node in self.airport.taxi_nodes}
+        for edge in self.airport.taxi_edges:
+            if getattr(edge, "kind", "") == "runway":
+                continue
+            start = nodes.get(edge.start_id)
+            end = nodes.get(edge.end_id)
+            if start is None or end is None:
+                continue
+            along, cross = _along_cross(
+                lat, lon, float(start.lat), float(start.lon), float(end.lat), float(end.lon),
+            )
+            length = haversine_km(start.lat, start.lon, end.lat, end.lon) * 1000.0
+            if 0.0 <= along <= length and abs(cross) <= 12.0:
+                return False
+        return True
+
+    def _despawn_stuck(self) -> None:
+        """Крайний рубеж: борт, который держит руление дольше срока, снимаем."""
+        from .separation import STUCK_DESPAWN_S
+
+        separation = getattr(self.manager, "separation", None)
+        if separation is None or not hasattr(separation, "stuck_idents"):
+            return
+        for ident in separation.stuck_idents(STUCK_DESPAWN_S):
+            pilot = self._pilot(ident)
+            if pilot is None:
+                continue
+            if pilot.phase in _PROTECTED_PHASES:
+                continue
+            if not pilot.state.on_ground or pilot.state.gs_kt > 1.2:
+                continue
+            if not pilot.separation_hold:
+                continue
+            if pilot.waiting_for is not None or pilot.ground_hold or pilot.give_way_hold:
+                continue
+            if pilot.waiting_for is Clearance.LINEUP or pilot.phase is PilotPhase.TAXI_OUT and (
+                getattr(pilot._chase, "holding", False)
+            ):
+                continue
+            blocker, reason = ("", "")
+            if hasattr(separation, "hold_info"):
+                blocker, reason = separation.hold_info(ident)
+            if reason == "runway" or self._legit_ground_wait(pilot, blocker, separation):
+                continue
+            # Очередь к ВПП не снимаем даже по крайнему сроку.
+            if pilot.phase is PilotPhase.TAXI_OUT and pilot.waiting_for is not None:
+                continue
+            other = self._pilot(blocker) if blocker else None
+            if other is not None and other.state.gs_kt > 1.2:
+                # Блокер ещё едет: это очередь, а не взаимная остановка.
+                continue
+            callsign = pilot.plan.callsign
+            log.warning(
+                "AI снят: %s стоял на рулении дольше %.0f с, ждёт %s, причина %s",
+                callsign, STUCK_DESPAWN_S, blocker or "-", reason or "separation_hold",
+            )
+            self.manager.remove(ident)
+            self._tracks.pop(ident, None)
+            self.stands.release(ident)
+
+    def _legit_ground_wait(self, pilot: Pilot, blocker: str, separation) -> bool:
+        """Очередь на ВПП, ожидание игрока и стоянка до выруливания — не зависание."""
+        if pilot.phase in (PilotPhase.PARKED, PilotPhase.ARRIVED, PilotPhase.LINEUP, PilotPhase.TAKEOFF):
+            return True
+        seen = set()
+        current = blocker
+        while current and current not in seen:
+            seen.add(current)
+            if current == "player":
+                return True
+            other = self._pilot(current)
+            if other is None:
+                break
+            if other.phase in (
+                PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING,
+                PilotPhase.PARKED, PilotPhase.ARRIVED,
+            ):
+                return True
+            if other.waiting_for is not None:
+                return True
+            if hasattr(separation, "hold_info"):
+                _blk, other_reason = separation.hold_info(current)
+                if other_reason == "runway":
+                    return True
+            if other.ground_hold:
+                return True
+            nxt = ""
+            if hasattr(separation, "hold_info"):
+                nxt, _reason = separation.hold_info(current)
+            current = nxt
+        return False
+
+    def _despawn_second_go_around(self) -> None:
+        for pilot in list(self.manager.pilots()):
+            if not getattr(pilot, "_remove_after_ga", False):
+                continue
+            ga_count = int(getattr(pilot, "_ga_count", 0) or 0)
+            reason = str(getattr(pilot, "_ga_reason", "") or "")
+            if ga_count >= 3:
+                log.warning(
+                    "AI снят: %s уход после перевода на другую ВПП, причина %s",
+                    pilot.plan.callsign, reason or "третий уход",
+                )
+            else:
+                log.warning(
+                    "AI снят: %s второй уход, свободной параллельной ВПП нет, причина %s",
+                    pilot.plan.callsign, reason or "второй уход",
+                )
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
+
     def _despawn_departed(self) -> None:
         airport_lat, airport_lon = self._airport_point()
         for pilot in list(self.manager.pilots()):
             if pilot.phase not in _DEPARTING_AIR:
+                continue
+            if self._inbound_aircraft(pilot) or getattr(pilot, "_going_around", False):
                 continue
             if self._protected(pilot):
                 continue
@@ -653,8 +910,34 @@ class TrafficSpawner:
                 )
                 if dist_player < DESPAWN_PLAYER_KM:
                     continue
+            log.info(
+                "AI снят: %s вылет ушёл из зоны, фаза %s",
+                pilot.plan.callsign, pilot.phase.value,
+            )
             self.manager.remove(pilot.plan.ident)
             self._tracks.pop(pilot.plan.ident, None)
+
+    def _despawn_off_airport(self) -> None:
+        """Заруливание или выруливание дальше допуска сети — ошибка, борт снимаем."""
+        airport_lat, airport_lon = self._airport_point()
+        limit_m = taxi_error_limit_m(self._taxi_network)
+        for pilot in list(self.manager.pilots()):
+            if pilot.phase not in (PilotPhase.TAXI_IN, PilotPhase.TAXI_OUT):
+                continue
+            dist_m = taxi_error_distance_m(
+                self._taxi_network, pilot.state.lat, pilot.state.lon,
+                airport_lat=airport_lat, airport_lon=airport_lon,
+            )
+            if dist_m <= limit_m:
+                continue
+            where = "рулёжной сети" if taxi_network_ready(self._taxi_network) else "аэродрома"
+            log.error(
+                "AI снят: %s в фазе %s ушёл на %.1f км от %s",
+                pilot.plan.callsign, pilot.phase.value, dist_m / 1000.0, where,
+            )
+            self.manager.remove(pilot.plan.ident)
+            self._tracks.pop(pilot.plan.ident, None)
+            self.stands.release(pilot.plan.ident)
 
     def _protected(self, pilot: Pilot) -> bool:
         if pilot.phase in _PROTECTED_PHASES:
@@ -753,6 +1036,10 @@ class TrafficSpawner:
             ident, airline=flight.airline, icao_type=flight.icao_type, occupy=True,
         )
         if stand is None:
+            return None
+        if not self._stand_is_parking(stand):
+            log.warning("стоянка %s похожа на рулёжку или ВПП — вылет %s не ставим", stand.name, ident)
+            self.stands.release(ident)
             return None
         if not prefer_far or self._player_lat is None or not self._player_on_ground:
             if self._stand_clear_of_player(stand):
@@ -1123,7 +1410,7 @@ class TrafficSpawner:
             departure = router.to_runway(dep_stand, runway_dep.name, width=width)
         except Exception:
             departure = None
-        start = _nearest_node(self.airport, runway_arr.lat, runway_arr.lon)
+        start = _nearest_node(self.airport, runway_arr.lat, runway_arr.lon, limit_m=400.0)
         if start is not None:
             try:
                 arrival = router.to_stand(
@@ -1341,12 +1628,12 @@ def _fallback_cruise(runway: Runway | None, outbound: float, elev_ft: float) -> 
     return (RoutePoint(far[0], far[1], "cruise", elev_ft + 9000.0),)
 
 
-def _nearest_node(airport: AptAirport, lat: float, lon: float) -> int | None:
+def _nearest_node(airport: AptAirport, lat: float, lon: float, limit_m: float = 400.0) -> int | None:
     best = None
-    best_m = 1e12
+    best_m = float(limit_m)
     for node in airport.taxi_nodes:
         dist = haversine_km(lat, lon, node.lat, node.lon) * 1000.0
-        if dist < best_m:
+        if dist <= best_m:
             best_m = dist
             best = node.node_id
     return best

@@ -390,9 +390,18 @@ def test_go_around_levels_off_and_does_not_turn_back_to_the_threshold():
     assert past
     assert pilot.phase is PilotPhase.CLIMB
     assert pilot.state.on_ground is False
-    assert pilot.state.alt_ft == pytest.approx(missed, abs=350)
+    # После набора ухода борт переходит на высоту круга, а не остаётся на эшелоне вылета.
+    circuit = pilot._circuit_altitude_ft()
+    assert (
+        pilot.state.alt_ft == pytest.approx(missed, abs=350)
+        or pilot.state.alt_ft == pytest.approx(circuit, abs=350)
+    )
     assert pilot.state.alt_ft < 7000
-    assert angle_diff(pilot.state.heading_deg, runway.heading_deg) < 20
+    # На круге курс уже не курс полосы, но к порогу борт не разворачивается.
+    back_to_threshold = bearing_deg(
+        pilot.state.lat, pilot.state.lon, runway.lat, runway.lon,
+    )
+    assert angle_diff(pilot.state.heading_deg, back_to_threshold) > 60.0
     assert pilot.last_command.vs_fpm is None and pilot.last_command.alt_ft is not None
 
 

@@ -110,10 +110,18 @@ DIRECT_CAPTURE_M = 700.0
 HOLD_LEG_S = 60.0
 # Луч курсового: борт уже на прямой, можно вести глиссаду фазы захода.
 ILS_CROSS_M = 450.0
+# Ось захода: порог считается пройденным только после полёта в этом коридоре.
+FINAL_AXIS_M = 250.0
+# Ближе этого сход с оси на малой высоте — промах, а не ещё непойманный луч.
+FINAL_CLOSE_M = 2500.0
+# Касание дальше полуширины полосы — не посадка.
+RUNWAY_TOUCH_M = 45.0
 ILS_HEADING_DEG = 28.0
 ILS_INTERCEPT_DEG = 30.0
 ILS_ESTABLISH_MIN_M = 250.0
 ILS_FINAL_KM = 10.0
+# Повторный заход после ухода: перехват прямой примерно на 9 NM.
+REJOIN_FINAL_KM = 16.7
 _CHUNK_S = 0.25
 _MAX_STEP_S = 30.0
 
@@ -577,6 +585,18 @@ class Pilot:
         self.separation_hold = False
         self.give_way_hold = False
         self.give_way_to = ""
+        self.back_taxi = False
+        self.back_taxi_escape = False
+        self._back_taxi_from = None
+        self.taxi_network = None
+        self._was_on_final = False
+        self._ga_count = 0
+        self._ga_reason = ""
+        self._ga_reasons: list = []
+        self._rejoin_leg = ""
+        self._circuit_loops = 0
+        self._diverted_after_ga = False
+        self._remove_after_ga = False
         self.follow_gs_kt: float | None = None
         self.lineup_forced = False
         self.liftoff_m: float | None = None
@@ -594,6 +614,9 @@ class Pilot:
         self._announced_ready = False
         self._missed: tuple[RoutePoint, ...] | None = None
         self._going_around = False
+        self._missed_recovered = False
+        self._ils_inbound = False
+        self._ils_committed = False
         self._leg_heading = plan.departure_runway.heading_deg
         self.atc = AtcGuidance()
         wind = wind if wind is not None else Wind.calm()
@@ -672,7 +695,7 @@ class Pilot:
     def held_on_ground(self) -> bool:
         return self.ground_hold or self.separation_hold or self.give_way_hold
 
-    def go_around(self) -> bool:
+    def go_around(self, reason: str = "") -> bool:
         """Уход с захода или с ещё не приземлённой посадки.
 
         Если в плане есть опубликованный уход, борт идёт по его точкам.
@@ -680,8 +703,15 @@ class Pilot:
         крейсер вылета сюда не подставляется. Разворота назад к порогу нет.
         """
         state = self.state
-        if self.phase not in (PilotPhase.APPROACH, PilotPhase.LANDING) or state.on_ground:
+        if self.phase not in (PilotPhase.APPROACH, PilotPhase.LANDING):
             return False
+        if state.on_ground:
+            _dist, xtk, _on_side = self._localizer()
+            if abs(xtk) <= RUNWAY_TOUCH_M:
+                return False
+            # Касание вне полосы — не пробег: поднимаем борт на уход.
+            state.on_ground = False
+            state.alt_ft = float(state.ground_ft) + 1.0
         if self.plan.missed:
             self._missed = tuple(self.plan.missed)
         else:
@@ -692,6 +722,20 @@ class Pilot:
         self._granted.discard(Clearance.LANDING)
         self.waiting_for = None
         self._going_around = True
+        self._ga_count = int(getattr(self, "_ga_count", 0) or 0) + 1
+        self._ga_t = self.t
+        self._ga_reason = str(reason or "уход")
+        self._ga_reasons = list(getattr(self, "_ga_reasons", []) or [])
+        self._ga_reasons.append((round(self.t, 1), self._ga_reason))
+        self._rejoin_leg = "climb"
+        self._circuit_loops = 0
+        log.warning(
+            "AI уход: %s причина %s",
+            self.plan.callsign, self._ga_reason,
+        )
+        self._missed_recovered = False
+        self._ils_inbound = False
+        self._ils_committed = False
         self.atc.approach_cleared = False
         self.atc.established = False
         self.atc.direct = None
@@ -783,6 +827,8 @@ class Pilot:
         self.atc.established = False
         self.atc.hold_fix = None
         self.atc.hold_leg = ""
+        self._ils_inbound = False
+        self._ils_committed = False
 
     def resume_own_navigation(self) -> None:
         """Снять курс, точку, схему и заход. Высота и скорость остаются."""
@@ -855,10 +901,10 @@ class Pilot:
     def _once(self, dt: float) -> None:
         # ВПР смотрим и при векторении: иначе курс на заходе пропускает второй круг.
         if self.phase is PilotPhase.APPROACH and self._must_go_around():
-            self.go_around()
+            self.go_around("нет разрешения на посадку к высоте решения")
         if self._fly_assigned_nav(dt):
             if self.phase is PilotPhase.APPROACH and self._must_go_around():
-                self.go_around()
+                self.go_around("нет разрешения на посадку к высоте решения")
             return
         phase = self.phase
         if phase is PilotPhase.PARKED:
@@ -906,7 +952,50 @@ class Pilot:
             return Clearance.PUSHBACK in self._granted
         return Clearance.TAXI in self._granted
 
+    def _back_taxi_room(self) -> bool:
+        """Разворот назад допустим, только если дуга остаётся на рулёжной сети."""
+        from .spawner import back_taxi_has_room
+        runway = (
+            self.plan.arrival_runway
+            if self.phase is PilotPhase.TAXI_IN
+            else self.plan.departure_runway
+        )
+        return back_taxi_has_room(
+            getattr(self, "taxi_network", None),
+            self.state.lat, self.state.lon, self.state.heading_deg,
+            airport_lat=float(runway.lat), airport_lon=float(runway.lon),
+        )
+
+    def _begin_or_continue_back_taxi(self, dt: float) -> bool:
+        """Сдать назад. В тупике места нет — стоим и не сходим с покрытия."""
+        if not self.back_taxi:
+            return False
+        if not self.back_taxi_escape and not self._back_taxi_room():
+            self.back_taxi = False
+            self._back_taxi_from = None
+            # В тупике разворот увёл бы со стоянки: остаёмся и ждём.
+            self.set_give_way(held=True)
+            self._stop(dt, self.state.heading_deg)
+            return True
+        if self._back_taxi_from is None:
+            self._back_taxi_from = (self.state.lat, self.state.lon)
+        moved = meters(
+            self._back_taxi_from[0], self._back_taxi_from[1],
+            self.state.lat, self.state.lon,
+        )
+        limit = 18.0 if self.back_taxi_escape else 35.0
+        if moved >= limit:
+            self.back_taxi = False
+            self.back_taxi_escape = False
+            self._back_taxi_from = None
+            return False
+        back = (self.state.heading_deg + 180.0) % 360.0
+        self._fly(dt, self._speed(SpeedSegment.TAXI, heading_deg=back, airborne=False))
+        return True
+
     def _pushback(self, dt: float) -> None:
+        if self._begin_or_continue_back_taxi(dt):
+            return
         if self._push_done and Clearance.TAXI in self._granted:
             self._enter(PilotPhase.TAXI_OUT)
             return
@@ -964,6 +1053,8 @@ class Pilot:
             return
 
     def _taxi(self, dt: float, *, to_lineup: bool) -> None:
+        if self._begin_or_continue_back_taxi(dt):
+            return
         if self.held_on_ground():
             self._stop(dt, self.state.heading_deg)
             return
@@ -1080,6 +1171,21 @@ class Pilot:
         # Уход держит свою высоту и курс ВПП. Эшелон вылета здесь чужой:
         # после захвата точки борт выравнивается, а не лезет на FL350.
         if self._missed is not None:
+            agl = self.state.alt_ft - self.state.ground_ft
+            # Круг строим сами после набора, даже если разрешение на заход ещё в эфире.
+            ga_t = getattr(self, "_ga_t", None)
+            if agl >= 800.0 and self.t - float(self.t if ga_t is None else ga_t) >= 40.0:
+                self._fly_missed_rejoin(dt)
+                return
+            # Точка ухода иногда не захватывается. После набора высоты
+            # повторный заход всё равно должен начаться.
+            if (
+                not self._chase.done
+                and self.t - float(self.t if getattr(self, "_ga_t", None) is None else self._ga_t) >= 80.0
+                and agl >= 700.0
+            ):
+                self._chase.done = True
+                self._chase.index = len(self._chase.points)
             point = self._chase.current()
             target = self._missed_altitude()
             if point is not None and point.alt_ft is not None:
@@ -1113,6 +1219,10 @@ class Pilot:
         if self.atc.nav_locked():
             return
         if self._chase.done and self._leveled(cruise):
+            # Вылет на другой аэродром после SID уходит из зоны и снимается.
+            # Иначе пилот сам начинает STAR обратно и садится на ту же ВПП.
+            if self._leaves_airport():
+                return
             self._enter(PilotPhase.DESCENT)
 
     def _descent(self, dt: float) -> None:
@@ -1121,6 +1231,12 @@ class Pilot:
         target_alt = self._assigned_altitude(target_alt)
         self._fly_towards(dt, SpeedSegment.DESCENT, target_alt, point)
         if self.atc.nav_locked():
+            return
+        # Схема кончилась, а высота выше пола: снижаемся к полу, а не висим на снижении.
+        if self._chase.done and self.state.alt_ft > floor + 450.0:
+            self._fly(dt, self._speed(
+                SpeedSegment.DESCENT, alt_ft=floor, heading_deg=self.state.heading_deg, airborne=True,
+            ))
             return
         if self._chase.done and abs(self.state.alt_ft - floor) < 450.0:
             self._enter(PilotPhase.APPROACH)
@@ -1134,10 +1250,32 @@ class Pilot:
         if Clearance.LANDING not in self._granted:
             self.waiting_for = Clearance.LANDING
         if self._must_go_around():
-            self.go_around()
+            self.go_around("нет разрешения на посадку к высоте решения")
             return
         state = self.state
         runway = self.plan.arrival_runway
+        _dist, _xtk, on_side = self._localizer()
+        if on_side and abs(_xtk) <= FINAL_AXIS_M:
+            self._was_on_final = True
+        # Порог уже позади и борт был на оси. Сход с оси сам по себе не пролёт порога.
+        if (
+            not on_side
+            and getattr(self, "_was_on_final", False)
+            and not state.on_ground
+            and state.alt_ft - self._decision_floor_ft() > self._threshold_pass_limit_ft()
+        ):
+            self.go_around("порог пройден без посадки")
+            return
+        # У полосы на высоте решения сход с оси — промах, даже если посадка разрешена.
+        if (
+            not state.on_ground
+            and on_side
+            and _dist <= FINAL_CLOSE_M
+            and state.alt_ft - self._decision_floor_ft() <= DH_AGL_FT
+            and abs(_xtk) > FINAL_AXIS_M
+        ):
+            self.go_around("заход вне оси полосы")
+            return
         dist = meters(state.lat, state.lon, runway.lat, runway.lon)
         vs = self._approach_vs(dist)
         point = self._chase.current()
@@ -1156,11 +1294,15 @@ class Pilot:
             if error > self.approach_heading_error:
                 self.approach_heading_error = error
         if self._must_go_around():
-            self.go_around()
+            self.go_around("нет разрешения на посадку к высоте решения")
             return
         if state.on_ground:
+            _land_dist, land_xtk, _land_side = self._localizer()
+            if abs(land_xtk) > RUNWAY_TOUCH_M:
+                self.go_around("касание вне полосы")
+                return
             if Clearance.LANDING not in self._granted and not self.auto_clear:
-                self.go_around()
+                self.go_around("касание без разрешения на посадку")
                 return
             self.waiting_for = None
             self._enter(PilotPhase.LANDING)
@@ -1173,13 +1315,28 @@ class Pilot:
             return elev
         return ground
 
+    def _threshold_pass_limit_ft(self) -> float:
+        """Высота над порогом, выше которой пролёт порога — уход.
+
+        Нормальное выравнивание пересекает порог на высоте пересечения
+        порога (TCH) и касается полосы уже за ним. При TCH около 67 ft
+        это выше 60 ft, поэтому предел не ниже TCH плюс запас.
+        """
+        tch = float(getattr(self.plan.arrival_runway, "tch_ft", 50.0) or 50.0)
+        return max(60.0, tch + 30.0)
+
     def _must_go_around(self) -> bool:
         """На ВПР без посадки — уход. ``auto_clear`` сам выдаёт разрешение."""
         if self.auto_clear or Clearance.LANDING in self._granted:
             return False
         if self.state.on_ground:
             return True
+        # Вне оси ВПР не считается: борт ещё не на прямой своей полосы.
+        dist, xtk, on_side = self._localizer()
         agl = self.state.alt_ft - self._decision_floor_ft()
+        if not on_side or abs(xtk) > FINAL_AXIS_M:
+            # Далеко от поля сход с оси — ещё перехват. У полосы на ВПР это промах.
+            return bool(on_side and agl <= DH_AGL_FT and dist <= FINAL_CLOSE_M)
         return agl <= DH_AGL_FT
 
     def _approach_vs(self, dist_m: float) -> float:
@@ -1192,8 +1349,12 @@ class Pilot:
         vs = glideslope_vs_fpm(gs)
         if not behind:
             desired = approach_altitude_ft(dist_m, runway.elevation_ft + runway.tch_ft)
-            vs += _clamp((desired - state.alt_ft) / 10.0 * 60.0, -800.0, 1000.0)
-        return _clamp(vs, -self.performance.max_descent_fpm, 600.0)
+            agl = state.alt_ft - self._decision_floor_ft()
+            # Выше глиссады на финале снижаемся быстрее, а не уходим на второй круг.
+            floor = -1500.0 if agl > 1000.0 and state.alt_ft > desired + 150.0 else -800.0
+            vs += _clamp((desired - state.alt_ft) / 10.0 * 60.0, floor, 1000.0)
+        limit = -1500.0 if (state.alt_ft - self._decision_floor_ft()) > 1000.0 else -self.performance.max_descent_fpm
+        return _clamp(vs, max(limit, -self.performance.max_descent_fpm), 600.0)
 
     def _landing(self, dt: float) -> None:
         runway = self.plan.arrival_runway
@@ -1231,6 +1392,14 @@ class Pilot:
         if self.phase is PilotPhase.TAKEOFF:
             return False
         if self.atc.approach_cleared and not self.atc.established:
+            if self._going_around:
+                self._fly_missed_rejoin(dt)
+                return not self.atc.established
+            # На снижении далеко от поля луч ещё не ведём: иначе борт держит высоту.
+            if self.phase is PilotPhase.DESCENT:
+                dist, _xtk, _on_side = self._localizer()
+                if dist > 22000.0:
+                    return False
             self._fly_ils_intercept(dt)
             return not self.atc.established
         if not self.atc.nav_locked():
@@ -1326,6 +1495,117 @@ class Pilot:
             return target % 360.0
         return (current - 90.0) % 360.0
 
+    def rejoin_altitude_ft(self) -> float:
+        """Высота перехвата прямой после ухода."""
+        from .kinematics import approach_altitude_ft
+        runway = self.plan.arrival_runway
+        threshold = float(runway.elevation_ft) + float(getattr(runway, "tch_ft", 50.0) or 50.0)
+        return approach_altitude_ft(8.0 * 1852.0, threshold)
+
+    def _circuit_altitude_ft(self) -> float:
+        """Высота круга: глиссада на 8 NM, не ниже 1500 ft над полосой."""
+        runway = self.plan.arrival_runway
+        return max(self.rejoin_altitude_ft(), float(runway.elevation_ft) + 1500.0)
+
+    def _circuit_points(self) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+        """Вход на боковую, траверз точки 8 NM и сама точка выхода на ось."""
+        runway = self.plan.arrival_runway
+        heading = runway.heading_deg
+        side = (heading + 90.0) % 360.0
+        offset_km = 3.5 * 1.852
+        far_lat, far_lon = destination(runway.lat, runway.lon, heading, 3.2)
+        entry = destination(far_lat, far_lon, side, offset_km)
+        final = destination(
+            runway.lat, runway.lon, (heading + 180.0) % 360.0, 9.5 * 1.852,
+        )
+        abeam = destination(final[0], final[1], side, offset_km)
+        return entry, abeam, final
+
+    def _fly_missed_rejoin(self, dt: float) -> None:
+        """После ухода: круг и выход на ось не ближе 8 NM на высоте глиссады."""
+        runway = self.plan.arrival_runway
+        circuit_alt = self._circuit_altitude_ft()
+        entry, abeam, final = self._circuit_points()
+        leg = getattr(self, "_rejoin_leg", "") or "climb"
+        agl = self.state.alt_ft - self.state.ground_ft
+        if leg == "climb":
+            self._fly(dt, self._speed(
+                SpeedSegment.TERMINAL, alt_ft=circuit_alt,
+                heading_deg=runway.heading_deg, airborne=True,
+            ))
+            ga_t = getattr(self, "_ga_t", None)
+            ga_age = self.t - float(self.t if ga_t is None else ga_t)
+            # Низкая высота ухода не должна держать борт на прямой: иначе он
+            # так и уходит от поля, не начав круг.
+            near_circuit = self.state.alt_ft >= circuit_alt - 150.0
+            if (agl >= 1400.0 and (near_circuit or ga_age >= 60.0)) or (
+                ga_age >= 90.0 and agl >= 700.0
+            ):
+                self._rejoin_leg = "entry"
+            return
+        target = {"entry": entry, "downwind": abeam, "base": final}.get(leg)
+        if leg in ("entry", "downwind", "base") and target is not None:
+            if getattr(self, "_rejoin_leg_seen", "") != leg:
+                self._rejoin_leg_seen = leg
+                self._rejoin_leg_t = self.t
+            self._fly(dt, self._speed(
+                SpeedSegment.TERMINAL, alt_ft=circuit_alt,
+                lat=target[0], lon=target[1], airborne=True,
+            ))
+            gap = meters(self.state.lat, self.state.lon, target[0], target[1])
+            if self.t - float(getattr(self, "_rejoin_leg_t", self.t) or self.t) >= 180.0:
+                self._rejoin_leg = {"entry": "downwind", "downwind": "base", "base": "final"}[leg]
+                return
+            behind = angle_diff(
+                bearing_deg(self.state.lat, self.state.lon, target[0], target[1]),
+                self.state.heading_deg,
+            ) > 100.0
+            if gap <= 1800.0 or (behind and gap <= 4000.0):
+                self._rejoin_leg = {"entry": "downwind", "downwind": "base", "base": "final"}[leg]
+            return
+        # На оси: если выше глиссады больше чем на 200 ft, ещё одна петля круга.
+        dist, xtk, on_side = self._localizer()
+        slope = self.rejoin_altitude_ft()
+        if self.state.alt_ft > slope + 200.0 and int(getattr(self, "_circuit_loops", 0) or 0) < 2:
+            self._circuit_loops = int(getattr(self, "_circuit_loops", 0) or 0) + 1
+            self._rejoin_leg = "entry"
+            self._fly(dt, self._speed(
+                SpeedSegment.TERMINAL, alt_ft=circuit_alt,
+                lat=entry[0], lon=entry[1], airborne=True,
+            ))
+            return
+        heading = runway.heading_deg
+        if on_side and abs(xtk) > 80.0:
+            heading = self._ils_intercept_heading(xtk)
+        from .kinematics import approach_altitude_ft
+        threshold = float(runway.elevation_ft) + float(getattr(runway, "tch_ft", 50.0) or 50.0)
+        fly_alt = min(slope, approach_altitude_ft(max(dist, 8.0 * 1852.0), threshold) + 80.0)
+        if dist < 8.0 * 1852.0:
+            fly_alt = approach_altitude_ft(dist, threshold)
+        self._fly(dt, self._speed(
+            SpeedSegment.APPROACH, alt_ft=fly_alt, heading_deg=heading, airborne=True,
+        ))
+        # Захват только после круга и не ближе 8 NM.
+        if (
+            self._ils_established()
+            and on_side
+            # Разворот на прямую может закончиться ближе 8 NM: если борт уже
+            # на оси со стороны захода, захват всё равно нужен, иначе он
+            # пролетает полосу в наборе и уходит.
+            and dist >= 3000.0
+            and abs(xtk) <= 150.0
+            and abs(self.state.alt_ft - fly_alt) <= 250.0
+        ):
+            self.atc.established = True
+            self.atc.heading_deg = None
+            self.atc.direct = None
+            self.atc.altitude_ft = None
+            if self.phase is not PilotPhase.APPROACH:
+                self._enter(PilotPhase.APPROACH)
+            self._emit(PilotEvent.ESTABLISHED)
+            self._ils_inbound = False
+            self._ils_committed = False
+
     def _fly_ils_intercept(self, dt: float) -> None:
         if self._ils_established():
             self.atc.established = True
@@ -1335,36 +1615,94 @@ class Pilot:
             if self.phase is not PilotPhase.APPROACH:
                 self._enter(PilotPhase.APPROACH)
             self._emit(PilotEvent.ESTABLISHED)
+            self._ils_inbound = False
+            self._ils_committed = False
             return
         alt = self._assigned_altitude(self.state.alt_ft)
         segment = self._air_segment()
         runway = self.plan.arrival_runway
         dist, xtk, on_side = self._localizer()
-        # После разрешения захода ведём луч, а не старый курс векторения:
-        # параллельный курс в стороне от оси иначе так и не перехватит ILS.
-        if on_side:
-            heading = self._ils_intercept_heading(xtk)
+        # Сначала выходим на фиксированную точку прямой, и только рядом с ней
+        # ведём луч. Иначе после ухода борт цепляет «свою» сторону далеко от оси
+        # и снова уходит с курса, так и не захватив ILS.
+        hdg_err = angle_diff(self.state.heading_deg, runway.heading_deg)
+        lined_up = (
+            on_side
+            and dist >= ILS_ESTABLISH_MIN_M
+            and abs(xtk) <= ILS_CROSS_M * 2.0
+            and hdg_err <= 50.0
+        )
+        reverse = (not on_side) or hdg_err > 80.0
+        if lined_up or (
+            self._ils_inbound and on_side and hdg_err <= 40.0
+        ) or (
+            self._ils_committed and on_side and not reverse
+        ):
+            heading = self._ils_intercept_heading(xtk if on_side else 0.0)
+            if not on_side:
+                heading = runway.heading_deg
             self._fly(dt, self._speed(
                 segment, alt_ft=alt, heading_deg=heading, airborne=True,
             ))
             return
-        # Заход с обратной стороны или из-за порога: выходим на прямую спереди.
-        outbound_km = max(ILS_FINAL_KM, dist / 1000.0 + 2.0)
-        lat, lon = destination(
-            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outbound_km,
+        if reverse or self._ils_inbound:
+            # С обратной стороны или встречным курсом точка входа дальше:
+            # разворот 180° на 3°/с уносит борт на несколько километров,
+            # и у ближней точки он пересекает порог, так и не сев на луч.
+            outer_km = ILS_FINAL_KM + (2.0 if self._going_around else 8.0)
+            outer_lat, outer_lon = destination(
+                runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, outer_km,
+            )
+            outer_dist = meters(self.state.lat, self.state.lon, outer_lat, outer_lon)
+            if not self._ils_inbound:
+                if outer_dist > (1200.0 if self._going_around else 2200.0):
+                    self._fly(dt, self._speed(
+                        segment, alt_ft=alt, lat=outer_lat, lon=outer_lon, airborne=True,
+                    ))
+                    return
+                self._ils_inbound = True
+            if not on_side and outer_dist > 7000.0:
+                self._ils_inbound = False
+                self._fly(dt, self._speed(
+                    segment, alt_ft=alt, lat=outer_lat, lon=outer_lon, airborne=True,
+                ))
+                return
+            self._fly(dt, self._speed(
+                segment, alt_ft=alt, heading_deg=runway.heading_deg, airborne=True,
+            ))
+            return
+        join_km = ILS_FINAL_KM + 2.0
+        join_lat, join_lon = destination(
+            runway.lat, runway.lon, (runway.heading_deg + 180.0) % 360.0, join_km,
         )
+        join_dist = meters(self.state.lat, self.state.lon, join_lat, join_lon)
+        if not lined_up and join_dist > 1800.0:
+            self._fly(dt, self._speed(
+                segment, alt_ft=alt, lat=join_lat, lon=join_lon, airborne=True,
+            ))
+            return
+        # У точки прямой ведём луч и больше не возвращаемся к ней:
+        # иначе разворот срывается в круг.
+        self._ils_committed = True
+        heading = self._ils_intercept_heading(xtk if on_side else 0.0)
+        if not on_side:
+            heading = runway.heading_deg
         self._fly(dt, self._speed(
-            segment, alt_ft=alt, lat=lat, lon=lon, airborne=True,
+            segment, alt_ft=alt, heading_deg=heading, airborne=True,
         ))
 
     def _ils_intercept_heading(self, xtk: float) -> float:
         """Курс перехвата: к оси, пока поперечное больше допуска захвата."""
         runway = self.plan.arrival_runway.heading_deg
-        if abs(xtk) <= ILS_CROSS_M:
+        # До 150 м курс полосы держит ось. Дальше, даже внутри допуска луча,
+        # нужно довернуть: иначе 300–400 м сбоку так и не сходятся.
+        if abs(xtk) <= 150.0:
             return runway
         lead = ILS_INTERCEPT_DEG if xtk > 0.0 else -ILS_INTERCEPT_DEG
         if abs(xtk) < 1200.0:
             lead = 20.0 if xtk > 0.0 else -20.0
+        if abs(xtk) <= 450.0:
+            lead = 12.0 if xtk > 0.0 else -12.0
         return (runway + lead) % 360.0
 
     def _localizer(self) -> tuple[float, float, bool]:
@@ -1424,6 +1762,12 @@ class Pilot:
         state = self.state
         return abs(state.alt_ft - alt_ft) < ALT_TOL_FT and abs(state.vs_fpm) < VS_LEVEL_FPM
 
+    def _leaves_airport(self) -> bool:
+        """Вылет на другой аэродром: после круиза не снижаться обратно."""
+        dep = str(self.plan.departure_airport or "").strip().upper()
+        arr = str(self.plan.arrival_airport or "").strip().upper()
+        return bool(dep and arr and dep != arr)
+
     def _speed(self, segment: SpeedSegment, point: RoutePoint | None = None, **kwargs) -> KinematicCommand:
         if kwargs.get("alt_ft") is not None and kwargs.get("vs_fpm") is not None:
             raise RuntimeError("высота и вертикальная скорость заданы вместе")
@@ -1473,7 +1817,10 @@ class Pilot:
         self.phase_at.append(self.t)
         self.phase_started = self.t
         self._arm_phase(phase)
-        log.info("AI-фаза: %s -> %s", PHASE_RU[old], PHASE_RU[phase])
+        log.info(
+            "AI-фаза: %s %s -> %s",
+            self.plan.callsign, PHASE_RU[old], PHASE_RU[phase],
+        )
         if phase is PilotPhase.CRUISE:
             self._emit(PilotEvent.LEVEL_CRUISE)
         elif phase is PilotPhase.APPROACH:

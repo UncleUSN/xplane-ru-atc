@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import logging
+import sys
+import threading
+import time
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -16,6 +19,14 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 TARGET_SR = 16000
+# PortAudio перечитываем не чаще, чем перед фразой: этого хватает, чтобы
+# смена динамиков на гарнитуру попала в следующую реплику без заметной паузы.
+_REFRESH_MIN_S = 0.35
+_pa_lock = threading.RLock()
+_active_inputs = 0
+_active_outputs = 0
+_last_refresh = 0.0
+_last_output_name: Optional[str] = None
 HOSTAPI_ALIASES = {"wasapi": "wasapi", "mme": "mme", "directsound": "directsound", "ds": "directsound",
                    "wdm": "wdm-ks", "wdm-ks": "wdm-ks", "asio": "asio"}
 
@@ -61,6 +72,335 @@ def _hostapi_matches(api_name: str, pref: Optional[str]) -> bool:
         return True
     p = HOSTAPI_ALIASES.get(pref.strip().lower(), pref.strip().lower())
     return p in api_name.lower().replace(" ", "")  # "Windows WASAPI", "MME", "Windows DirectSound"
+
+
+def _note_input_locked(delta: int) -> None:
+    global _active_inputs
+    _active_inputs = max(0, _active_inputs + int(delta))
+
+
+def _note_output_locked(delta: int) -> None:
+    global _active_outputs
+    _active_outputs = max(0, _active_outputs + int(delta))
+
+
+def note_input_stream(delta: int) -> None:
+    """Учёт открытых потоков записи: переинициализация PortAudio их рвёт."""
+    with _pa_lock:
+        _note_input_locked(delta)
+
+
+def note_output_stream(delta: int) -> None:
+    with _pa_lock:
+        _note_output_locked(delta)
+
+
+def portaudio_lock():
+    """Общая блокировка PortAudio: открытие потока и переинициализация не пересекаются."""
+    return _pa_lock
+
+
+def active_input_streams() -> int:
+    with _pa_lock:
+        return _active_inputs
+
+
+def active_output_streams() -> int:
+    with _pa_lock:
+        return _active_outputs
+
+
+def refresh_portaudio(sd=None, *, force: bool = False) -> bool:
+    """Перечитать список устройств PortAudio, если нет открытых потоков.
+
+    ``Pa_Initialize`` кэширует и список, и устройство по умолчанию. Повторный
+    ``_terminate``/``_initialize`` обновляет кэш, но закрывает любой живой
+    ``InputStream`` тангенты. Поэтому переинициализация только когда запись
+    и воспроизведение уже остановлены. Пока микрофон открыт, default endpoint
+    берём у Windows Core Audio и сопоставляем с уже известным списком.
+    """
+    global _last_refresh
+    sd = sd or _sd()
+    with _pa_lock:
+        return _refresh_portaudio_locked(sd, force=force)
+
+
+def _refresh_portaudio_locked(sd, *, force: bool = False) -> bool:
+    """То же, что ``refresh_portaudio``, но вызывающий уже держит ``_pa_lock``."""
+    global _last_refresh
+    if _active_inputs or _active_outputs:
+        return False
+    now = time.monotonic()
+    if not force and now - _last_refresh < _REFRESH_MIN_S:
+        return False
+    terminate = getattr(sd, "_terminate", None)
+    initialize = getattr(sd, "_initialize", None)
+    if not callable(terminate) or not callable(initialize):
+        _last_refresh = now
+        return False
+    try:
+        terminate()
+        initialize()
+    except Exception as e:
+        log.warning("Не удалось обновить список аудиоустройств: %s", e)
+        return False
+    _last_refresh = now
+    return True
+
+
+def windows_default_output_name() -> Optional[str]:
+    """Имя текущего устройства вывода Windows (WASAPI), без PortAudio.
+
+    Нужно, чтобы смена динамиков на гарнитуру была видна даже когда
+    микрофонный поток не даёт переинициализировать PortAudio.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        return _windows_default_render_name()
+    except Exception as e:
+        log.debug("WASAPI default output: %s", e)
+        return None
+
+
+def _com_release(obj) -> None:
+    if not obj:
+        return
+    try:
+        import ctypes
+        from ctypes import POINTER, c_void_p
+        vtbl = ctypes.cast(obj, POINTER(c_void_p))[0]
+        fn = ctypes.cast(vtbl, POINTER(c_void_p))[2]
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(fn)
+        release(obj)
+    except Exception:
+        pass
+
+
+def _windows_default_render_name() -> Optional[str]:
+    import ctypes
+    from ctypes import POINTER, byref, c_void_p, wintypes
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitialize.argtypes = [c_void_p]
+    ole32.CoInitialize.restype = ctypes.HRESULT
+    hr_init = int(ole32.CoInitialize(None))
+    # S_OK = 0, S_FALSE = 1: этот вызов должен быть уравновешен CoUninitialize.
+    # RPC_E_CHANGED_MODE: поток уже в другой модели COM, чужой init не трогаем.
+    should_uninit = hr_init in (0, 1)
+    if hr_init < 0 and hr_init != -2147417850:  # RPC_E_CHANGED_MODE
+        return None
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", wintypes.BYTE * 8),
+        ]
+
+    def _guid(text: str) -> GUID:
+        import uuid
+        parsed = uuid.UUID(text)
+        data = parsed.bytes_le
+        guid = GUID()
+        ctypes.memmove(ctypes.byref(guid), data, 16)
+        return guid
+
+    cls_enum = _guid("BCDE0395-E52F-467C-8E3D-C4579291692E")
+    iid_enum = _guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
+    fmtid = _guid("A45C254E-DF1C-4EFD-8020-67D146A850E0")
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+    class PROPVARIANT(ctypes.Structure):
+        # x64: заголовок 8 байт и объединение 16 байт. Указатель строки лежит в начале объединения.
+        _fields_ = [
+            ("vt", wintypes.USHORT),
+            ("wReserved1", wintypes.USHORT),
+            ("wReserved2", wintypes.USHORT),
+            ("wReserved3", wintypes.USHORT),
+            ("pwszVal", ctypes.c_void_p),
+            ("pad", ctypes.c_byte * 8),
+        ]
+
+    enumerator = c_void_p()
+    device = c_void_p()
+    store = c_void_p()
+    value = PROPVARIANT()
+    name = None
+    try:
+        ole32.CoCreateInstance.argtypes = [
+            POINTER(GUID), c_void_p, wintypes.DWORD, POINTER(GUID), POINTER(c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.HRESULT
+        hr = ole32.CoCreateInstance(byref(cls_enum), None, 1, byref(iid_enum), byref(enumerator))
+        if hr != 0 or not enumerator:
+            return None
+
+        def _vtbl(obj, index, restype, *argtypes):
+            vtbl = ctypes.cast(obj, POINTER(c_void_p))[0]
+            fn = ctypes.cast(vtbl, POINTER(c_void_p))[index]
+            proto = ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)
+            return proto(fn)
+
+        # GetDefaultAudioEndpoint(eRender=0, eConsole=0)
+        get_default = _vtbl(enumerator, 4, ctypes.HRESULT, ctypes.c_int, ctypes.c_int, POINTER(c_void_p))
+        hr = get_default(enumerator, 0, 0, byref(device))
+        if hr != 0 or not device:
+            return None
+        open_store = _vtbl(device, 4, ctypes.HRESULT, wintypes.DWORD, POINTER(c_void_p))
+        hr = open_store(device, 0, byref(store))  # STGM_READ
+        if hr != 0 or not store:
+            return None
+        key = PROPERTYKEY(fmtid, 14)  # PKEY_Device_FriendlyName
+        get_value = _vtbl(store, 5, ctypes.HRESULT, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))
+        hr = get_value(store, byref(key), byref(value))
+        if hr == 0 and value.vt == 31 and value.pwszVal:  # VT_LPWSTR
+            name = ctypes.wstring_at(value.pwszVal)
+        return name or None
+    finally:
+        try:
+            ole32.PropVariantClear(byref(value))
+        except Exception:
+            pass
+        _com_release(store)
+        _com_release(device)
+        _com_release(enumerator)
+        if should_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _device_name(sd, index: Optional[int]) -> str:
+    try:
+        if index is None:
+            info = sd.query_devices(kind="output")
+        else:
+            info = sd.query_devices(index)
+        return str(info.get("name") or index)
+    except Exception:
+        return "устройство по умолчанию" if index is None else str(index)
+
+
+def _log_output_device(name: str) -> None:
+    global _last_output_name
+    text = " ".join(str(name or "").split()) or "устройство по умолчанию"
+    if text == _last_output_name:
+        return
+    _last_output_name = text
+    log.info("Устройство вывода: %s", text)
+
+
+def _names_match_score(want: str, name: str) -> int:
+    """Сопоставить имя Core Audio с PortAudio, включая обрезку MME до 31 символа."""
+    if not want or not name:
+        return 0
+    if want == name:
+        return 3
+    if want in name or name in want:
+        return 2
+    # MME отдаёт не больше 31 символа, WASAPI — полное имя. Кириллица тоже режется по символам.
+    want31 = want[:31]
+    name31 = name[:31]
+    if want31 and name31 and (want31 == name31 or want.startswith(name31) or name.startswith(want31)):
+        return 2
+    return 0
+
+
+def _match_output_by_name(sd, needle: str, hostapi: Optional[str] = None) -> Optional[int]:
+    want = " ".join(str(needle or "").lower().split())
+    if not want:
+        return None
+    best = None
+    best_score = -1
+    for item in list_devices("output", sd):
+        name = " ".join(str(item["name"] or "").lower().split())
+        if not name:
+            continue
+        score = _names_match_score(want, name)
+        if score <= 0:
+            continue
+        if hostapi and _hostapi_matches(item["hostapi"], hostapi):
+            score += 2
+        elif "wasapi" in str(item["hostapi"]).lower():
+            score += 1
+        if score > best_score:
+            best_score = score
+            best = int(item["index"])
+    return best
+
+
+def _portaudio_default_output(sd, hostapi: Optional[str] = None) -> Optional[int]:
+    if hostapi:
+        try:
+            for api in sd.query_hostapis():
+                if _hostapi_matches(api["name"], hostapi):
+                    idx = api.get("default_output_device", -1)
+                    if idx is not None and int(idx) >= 0:
+                        return int(idx)
+        except Exception:
+            pass
+    try:
+        info = sd.query_devices(kind="output")
+        # sounddevice кладёт индекс в default.device или отдаёт сам словарь устройства.
+        index = info.get("index") if isinstance(info, dict) else None
+        if index is None:
+            default = getattr(sd, "default", None)
+            pair = getattr(default, "device", None)
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[1] is not None:
+                index = pair[1]
+        if index is not None and int(index) >= 0:
+            return int(index)
+    except Exception:
+        pass
+    devices = list_devices("output", sd)
+    return int(devices[0]["index"]) if devices else None
+
+
+def resolve_output_device(
+    spec: Union[None, int, str] = None,
+    hostapi: Optional[str] = None,
+    sd=None,
+    *,
+    windows_name: Optional[str] = None,
+) -> Optional[int]:
+    """Индекс устройства вывода для очередной фразы.
+
+    ``spec is None`` — текущее системное устройство по умолчанию, с учётом
+    смены динамиков и гарнитуры на лету. Заданное имя или индекс, которого
+    больше нет, даёт предупреждение и откат на текущее устройство по умолчанию.
+    """
+    sd = sd or _sd()
+    # Имя endpoint читаем до блокировки PortAudio: COM не должен держать открытие потоков.
+    endpoint = windows_name if windows_name is not None else windows_default_output_name()
+    with _pa_lock:
+        _refresh_portaudio_locked(sd)
+        chosen: Optional[int] = None
+        if spec is None or (isinstance(spec, str) and spec.strip() == ""):
+            if endpoint:
+                chosen = _match_output_by_name(sd, endpoint, hostapi)
+            if chosen is None:
+                chosen = _portaudio_default_output(sd, hostapi)
+        else:
+            try:
+                chosen = resolve_device(spec, "output", hostapi, sd)
+            except MicError as e:
+                log.warning("Устройство вывода «%s» не найдено (%s) — беру текущее по умолчанию", spec, e)
+                chosen = None
+            except Exception as e:
+                log.warning("Устройство вывода «%s» недоступно (%s) — беру текущее по умолчанию", spec, e)
+                chosen = None
+            if chosen is None:
+                if endpoint:
+                    chosen = _match_output_by_name(sd, endpoint, hostapi)
+                if chosen is None:
+                    chosen = _portaudio_default_output(sd, hostapi)
+        _log_output_device(_device_name(sd, chosen))
+        return chosen
 
 
 def resolve_device(spec: Union[None, int, str], kind: str = "input", hostapi: Optional[str] = None,
@@ -207,18 +547,32 @@ class Recorder:
 
         last_err: Optional[Exception] = None
         for sr, ch in self._candidates():
-            try:
+            stream = None
+            # Счётчик поднимаем до открытия: иначе другой поток успевает
+            # сделать _terminate, пока InputStream ещё создаётся.
+            with _pa_lock:
+                note_held = False
                 try:
-                    sd.check_input_settings(device=self.device_index, samplerate=sr, channels=ch, dtype="int16")
-                except AttributeError:
-                    pass
-                stream = sd.InputStream(samplerate=sr, channels=ch, dtype="int16", device=self.device_index,
-                                        callback=cb)
-                stream.start()
-            except Exception as e:  # PortAudioError / ValueError
-                last_err = e
-                log.debug("Микрофон: %d Гц / %d кан. не подошло: %s", sr, ch, e)
-                continue
+                    try:
+                        sd.check_input_settings(device=self.device_index, samplerate=sr, channels=ch, dtype="int16")
+                    except AttributeError:
+                        pass
+                    _note_input_locked(1)
+                    note_held = True
+                    stream = sd.InputStream(samplerate=sr, channels=ch, dtype="int16", device=self.device_index,
+                                            callback=cb)
+                    stream.start()
+                except Exception as e:  # PortAudioError / ValueError
+                    last_err = e
+                    if note_held:
+                        _note_input_locked(-1)
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                    log.debug("Микрофон: %d Гц / %d кан. не подошло: %s", sr, ch, e)
+                    continue
             self.stream, self.sr, self.channels = stream, sr, ch
             if (sr, ch) != (TARGET_SR, 1):
                 log.info("Микрофон открыт на %d Гц, %d кан. (сведение в моно и пересчёт в 16 кГц)", sr, ch)
@@ -227,11 +581,13 @@ class Recorder:
 
     def stop(self) -> np.ndarray:
         if self.stream:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            finally:
-                self.stream = None
+            with _pa_lock:
+                try:
+                    self.stream.stop()
+                    self.stream.close()
+                finally:
+                    self.stream = None
+                    _note_input_locked(-1)
         if not self.frames:
             return np.zeros(0, dtype=np.int16)
         mono = to_mono(np.concatenate(self.frames, axis=0))
@@ -250,20 +606,25 @@ def play_audio(audio: np.ndarray, sr: int, device=None, timeout_extra: float = 1
     Поэтому: всегда пересчитываем в default_samplerate устройства, ждём с таймаутом
     и принудительно останавливаем поток.
     """
-    import time
     sd = _sd()
     data = np.asarray(audio, dtype=np.float32)
     if data.dtype != np.float32:
         data = data.astype(np.float32)
-    try:
-        native = int(sd.query_devices(device, "output")["default_samplerate"])
-    except Exception:
-        native = sr
-    if native and native != sr:
-        data = resample_to(data, sr, native).astype(np.float32)
-        sr = native
-    duration = len(data) / float(sr) if sr else 0.0
-    sd.play(data, sr, device=device)
+    with _pa_lock:
+        try:
+            native = int(sd.query_devices(device, "output")["default_samplerate"])
+        except Exception:
+            native = sr
+        if native and native != sr:
+            data = resample_to(data, sr, native).astype(np.float32)
+            sr = native
+        duration = len(data) / float(sr) if sr else 0.0
+        _note_output_locked(1)
+        try:
+            sd.play(data, sr, device=device)
+        except Exception:
+            _note_output_locked(-1)
+            raise
     deadline = time.monotonic() + duration + timeout_extra
     try:
         while time.monotonic() < deadline:
@@ -276,7 +637,9 @@ def play_audio(audio: np.ndarray, sr: int, device=None, timeout_extra: float = 1
     except Exception:
         time.sleep(max(0.0, deadline - time.monotonic()))
     finally:
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        with _pa_lock:
+            try:
+                sd.stop()
+            except Exception:
+                pass
+            _note_output_locked(-1)

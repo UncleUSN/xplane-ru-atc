@@ -634,12 +634,40 @@ class App:
         except (TypeError, ValueError):
             qnh = 1013
         atc.set_qnh(qnh)
+        from .traffic.separation import player_from_sim
+        atc.set_player_motion(
+            player_from_sim(state),
+            callsign=str(getattr(self.ctl.r, "callsign", "") or ""),
+            taxi_cleared=bool(self.ctl.flags.get("taxi")),
+            pushback_cleared=bool(self.ctl.flags.get("pushback")),
+        )
         now = float(self.radio.clock())
         last = self._live_atc_t
         dt = 0.5 if last is None else max(0.0, now - last)
         self._live_atc_t = now
         atc.sync(manager.pilots())
         atc.after_traffic(dt if dt > 0.0 else 0.5)
+        self._speak_player_taxi_priority(state, atc)
+
+    def _speak_player_taxi_priority(self, state, atc) -> None:
+        """Фраза игроку на частоте Руления: ожидание или продолжение."""
+        ground = getattr(atc, "ground", None)
+        if ground is None:
+            return
+        hold_for = str(getattr(atc, "player_hold_for", "") or getattr(ground, "player_hold_for", "") or "")
+        if hold_for and not getattr(self.ctl, "_traffic_hold_said", False):
+            tx = self.ctl.issue_traffic_hold(state, hold_for)
+            if tx is not None:
+                self._dispatch([tx])
+                self.ctl._traffic_hold_said = True
+        if getattr(ground, "player_release", False) and getattr(self.ctl, "_traffic_hold_said", False):
+            tx = self.ctl.issue_traffic_continue(state)
+            if tx is not None:
+                self._dispatch([tx])
+            ground.player_release = False
+            self.ctl._traffic_hold_said = False
+            atc.player_hold_said = False
+            atc.player_hold_for = ""
 
     def _live_state_ready(self, state) -> bool:
         """Первый снимок годится, когда есть связь и координаты игрока."""
@@ -706,6 +734,16 @@ class App:
                 cifp=load_cifp_for(icao, self.cfg), auto_clear=not live_atc.ready,
             )
             live_atc.taxi_router = spawner.taxi_router
+            live_atc.bind_runtime(separation=manager.separation, seed=0 if seed is None else seed)
+            if self.sequencer is not None:
+                from .ai.sequence import strips_from_apt
+                strips = strips_from_apt(airport)
+                if strips:
+                    self.sequencer.set_strips(strips)
+                    manager.separation.set_runways(strips)
+                if taxi_network is not None:
+                    self.sequencer.set_taxi_network(taxi_network)
+            manager.separation.set_taxi_router(spawner.taxi_router)
             manager.attach_spawner(spawner)
             player_lat = float(state.lat)
             player_lon = float(state.lon)

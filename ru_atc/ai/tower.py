@@ -332,7 +332,7 @@ class TowerAtc:
     def issue_go_around(self, ident: str) -> AtcInstruction:
         with self._lock:
             flight = self._flight(ident)
-            if not flight.pilot.go_around():
+            if not flight.pilot.go_around("указание вышки"):
                 raise ValueError("уход на второй круг: борт уже на земле")
             flight.commanded_go_around = True
             flight.landing_cleared = False
@@ -857,6 +857,13 @@ class TowerAtc:
             flight.landing_cleared or flight.lineup_cleared or flight.takeoff_cleared
         ) and not flight.reported_vacated
         if flight.pilot.phase is PilotPhase.CLIMB and flight.arrival:
+            reserved = False
+        # Вылет уже в воздухе: бронь полосы не держит следующую посадку.
+        if (
+            not flight.arrival
+            and not flight.pilot.state.on_ground
+            and flight.pilot.phase in (PilotPhase.TAKEOFF, PilotPhase.CLIMB, PilotPhase.CRUISE)
+        ):
             reserved = False
         if reserved:
             seq.reserve(flight.ident)

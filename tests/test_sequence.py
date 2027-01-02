@@ -702,6 +702,57 @@ def test_parallel_runways_do_not_share_queue():
     assert seq.slot("AFL24L", "24L").may_lineup
 
 
+def test_parallel_runways_keep_separate_queues():
+    seq = _seq()
+    apt = _apt()
+    by_ident = {item.ident: item for item in apt.runways}
+    for ident, other in (("06L", "dep-l"), ("06C", "dep-c"), ("06R", "dep-r")):
+        runway = by_ident[ident]
+        seq.observe(SequenceAircraft(
+            ident=other, icao_type="A320", lat=runway.lat, lon=runway.lon,
+            heading_deg=runway.heading_true, on_ground=True, runway=ident,
+            role=ROLE_DEPARTURE, stage="hold", requested=True,
+        ))
+        seq.join_departure(other, runway=ident)
+    # Занятая 06L не запирает соседние параллельные.
+    left = by_ident["06L"]
+    from ru_atc.airspace import destination
+    lat, lon = destination(left.lat, left.lon, left.heading_true, 0.4)
+    seq.observe(SequenceAircraft(
+        ident="roll", icao_type="A320", lat=lat, lon=lon,
+        heading_deg=left.heading_true, on_ground=True, runway="06L",
+        role=ROLE_DEPARTURE, stage="lineup", requested=True,
+    ))
+    seq.reserve("roll")
+    assert seq.runway_busy("06L")
+    assert not seq.runway_busy("06C")
+    assert not seq.runway_busy("06R")
+    assert seq.may_lineup("dep-c", "06C")
+    assert seq.may_lineup("dep-r", "06R")
+    assert not seq.may_lineup("dep-l", "06L")
+
+
+def test_single_runway_queue_has_one_strip():
+    seq = RunwaySequencer(strips=(
+        RunwayStrip("14", 55.42, 37.91, 140.0, length_m=3000.0,
+                    opposite_lat=55.40, opposite_lon=37.94),
+    ))
+    seq.observe(SequenceAircraft(
+        ident="dep", icao_type="A320", lat=55.42, lon=37.91, heading_deg=140.0,
+        on_ground=True, runway="14", role=ROLE_DEPARTURE, stage="hold", requested=True,
+    ))
+    seq.join_departure("dep", runway="14")
+    seq.observe(SequenceAircraft(
+        ident="arr", icao_type="A320", lat=55.45, lon=37.88, heading_deg=140.0,
+        on_ground=False, runway="32", role=ROLE_ARRIVAL, stage="final", requested=True,
+        alt_ft=1800.0,
+    ))
+    seq.join_arrival("arr", runway="32")
+    # Встречный конец той же единственной полосы — та же очередь.
+    assert seq.slot("arr", "32") is not None
+    assert seq.may_lineup("dep", "14") is False
+
+
 def test_opposite_ends_share_occupancy():
     seq = _seq()
     apt = _apt()

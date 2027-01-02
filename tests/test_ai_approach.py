@@ -751,6 +751,16 @@ def test_ils_does_not_capture_behind_or_from_wrong_end():
             break
     else:
         assert pilot.atc.established is False
+    # Дальняя фиксированная точка даёт развернуться и сесть на луч, а не кружить.
+    captured = False
+    for _ in range(700):
+        pilot.step(1.0)
+        if pilot.atc.established:
+            err = abs((pilot.state.heading_deg - runway.heading_deg + 180) % 360 - 180)
+            assert err <= 28
+            captured = True
+            break
+    assert captured, "заход с обратной стороны так и не захватил ILS"
 
 
 def test_close_final_does_not_fly_back_to_ten_km_fix():

@@ -74,16 +74,12 @@ def main():
     if not a.no_play and audio.size:
         import sounddevice as sd
         from ru_atc.voice.audio import resample_to
-        from ru_atc.voice.audio import play_audio
-        out = None
-        for spec in (a.output, a.device):
-            if spec is None:
-                continue
-            try:
-                out = resolve_device(spec, "output", a.hostapi)
-                break
-            except Exception:
-                pass
+        from ru_atc.voice.audio import play_audio, resolve_output_device
+        spec = a.output if a.output is not None else a.device
+        try:
+            out = resolve_output_device(spec, a.hostapi)
+        except Exception:
+            out = None
         print(f"Воспроизведение… (устройство вывода: {out if out is not None else 'по умолчанию'})")
         play_audio(audio.astype(np.float32) / 32768, 16000, device=out)
     if a.vosk and audio.size:

@@ -5,12 +5,13 @@
 скорость, курсор маршрута не прыгает. Узел или участок, где уже стоит
 чужой борт, не занимается. На пересечении проходит один, остальные ждут;
 если ожидания замкнулись в круг, младший по приоритету остаётся, старший
-едет. На финале ближе ``final_separation_km`` (по умолчанию 5) или при
-занятой ВПП борт уходит на второй круг. Самолёт игрока — такой же участник:
+едет. На финале при занятой ВПП борт уходит на второй круг. Дистанцию
+``final_separation_km`` держит очередь посадки. Самолёт игрока — такой же участник:
 его не двигаем, но дистанцию, узлы, пересечения и полосу он занимает.
 """
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
@@ -19,6 +20,8 @@ from ..airspace import angle_diff, bearing_deg, destination
 from ..navdata.trajectory import regional_variation
 from .pilot import Pilot, PilotPhase
 from .route import meters
+
+log = logging.getLogger(__name__)
 
 PLAYER_IDENT = "player"
 DEFAULT_FINAL_SEPARATION_KM = 5.0
@@ -63,6 +66,13 @@ FINAL_HEADING_DEG = 35.0
 FINAL_CORRIDOR_DEG = 40.0
 # Ниже этой путевой борт на земле считается стоящим.
 STILL_KT = 1.2
+# Стоящий на рулении дольше этого — уже не обычная очередь у развилки.
+STUCK_WAIT_S = 75.0
+# Крайний срок: борт снимаем, чтобы не держать рулёжку всю сессию.
+STUCK_DESPAWN_S = 300.0
+# Занятая ВПП уводит на второй круг только на короткой прямой:
+# дальше вылет ещё успевает освободить полосу.
+RUNWAY_GO_AROUND_M = 6500.0
 
 _GROUND_PHASES = frozenset({
     PilotPhase.PARKED,
@@ -84,6 +94,7 @@ _APPROACH_PHASES = frozenset({PilotPhase.APPROACH, PilotPhase.LANDING})
 _RUNWAY_PHASES = frozenset({
     PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING,
 })
+_PARKED_PHASES = frozenset({PilotPhase.PARKED, PilotPhase.ARRIVED})
 
 
 def normalize_final_separation_km(value) -> float:
@@ -178,6 +189,9 @@ class Separation:
         self.runways = tuple(runways)
         self._held: set[str] = set()
         self._wait_s: dict[str, float] = {}
+        self._hold_s: dict[str, float] = {}
+        self._hold_why: dict[str, tuple[str, str]] = {}
+        self._stopped_s: dict[str, float] = {}
         self._degree: dict[int, int] = {}
         self._nodes: list[tuple[int, float, float]] = []
         self._edges: list[tuple[int, int, float, float, float, float, str]] = []
@@ -188,6 +202,12 @@ class Separation:
         self._corridors: list[tuple[int, ...]] = []
         self._edge_corridor: dict[tuple[int, int], int] = {}
         self._rerouted_at: dict[str, float] = {}
+        self._hold_note: dict[str, tuple[str, str, str]] = {}
+        self._corridor_claim: dict[int, tuple[str, int]] = {}
+        self._player_yield_to = ""
+        self._priority_over: dict[str, set[str]] = {}
+        self._holds_now: dict[str, _Hold] = {}
+        self._active_strips: tuple = ()
         if taxi_network is not None:
             self._index_network(taxi_network)
 
@@ -205,6 +225,10 @@ class Separation:
         if network is not None:
             self.set_taxi_network(network)
 
+    def set_runways(self, runways: Sequence[RunwayStrip]) -> None:
+        """Полосы аэродрома. 06L/24R — одна лента, 06C и 06R — соседние."""
+        self.runways = tuple(runways or ())
+
     def apply(self, pilots: Sequence[Pilot], player: TrafficContact | None, dt: float) -> None:
         """Выставить удержания и уходы. Пилотов ещё не шагает."""
         self._t += max(0.0, float(dt))
@@ -213,6 +237,9 @@ class Separation:
         if player is not None and _player_present(player):
             contacts.append(player)
         strips = self._strips(pilots)
+        self._active_strips = strips
+        if not hasattr(self, "_active_strips"):
+            self._active_strips = ()
         self._air(pilots, contacts, strips)
         self._ground(pilots, contacts, dt)
 
@@ -222,6 +249,7 @@ class Separation:
         self._edges = []
         self._corridors = []
         self._edge_corridor = {}
+        self._corridor_claim = {}
         if network is None:
             return
         nodes = getattr(network, "nodes", {}) or {}
@@ -277,6 +305,10 @@ class Separation:
                 for left, right in zip(chain, chain[1:]):
                     self._edge_corridor[(min(left, right), max(left, right))] = corridor_id
 
+    def _on_any_runway(self, contact: TrafficContact) -> bool:
+        strips = getattr(self, "_active_strips", ()) or self.runways
+        return any(_near_strip(contact, strip) for strip in strips)
+
     def _strips(self, pilots: Sequence[Pilot]) -> tuple[RunwayStrip, ...]:
         if self.runways:
             return self.runways
@@ -303,9 +335,10 @@ class Separation:
     def _air(self, pilots: Sequence[Pilot], contacts: Sequence[TrafficContact],
              strips: Sequence[RunwayStrip]) -> None:
         by_ident = {contact.ident: contact for contact in contacts}
-        sep_m = self.final_separation_km * 1000.0
         for pilot in pilots:
             if pilot.phase not in _APPROACH_PHASES or pilot.state.on_ground:
+                continue
+            if getattr(pilot, "_going_around", False):
                 continue
             strip = _strip_for(pilot.plan.arrival_runway.name, strips)
             if strip is None:
@@ -321,10 +354,12 @@ class Separation:
             ) > FINAL_WINDOW_KM * 1000.0:
                 continue
             if _runway_busy(strip, contacts, ignore=me.ident):
-                pilot.go_around()
+                # Дальняя прямая ещё может дождаться освобождения. Уход — у порога.
+                # Дистанцию на прямой держит очередь: без посадки борт уйдёт на ВПР.
+                if meters(me.lat, me.lon, strip.lat, strip.lon) <= 4500.0:
+                    pilot.go_around("ВПП занята")
                 continue
-            if _final_conflict(me, strip, contacts, sep_m):
-                pilot.go_around()
+            # Мало дистанции само по себе на второй круг не уводит.
 
     def _ground(self, pilots: Sequence[Pilot], contacts: Sequence[TrafficContact],
                 dt: float) -> None:
@@ -342,14 +377,31 @@ class Separation:
                 pilot.set_separation(hold=False, follow_gs_kt=None)
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 continue
             me = next((contact for contact in ground if contact.ident == ident), None)
             if me is None:
                 pilot.set_separation(hold=False, follow_gs_kt=None)
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 continue
             hold, blocker, reason, slow = self._ground_for(pilot, me, ground)
+            # Исполнительный уже выехал: встречный на РД не должен держать его
+            # на месте, иначе резерв ВПП запирает посадку.
+            if (
+                hold
+                and pilot.phase is PilotPhase.LINEUP
+                and reason != "gap"
+                and blocker
+            ):
+                other = by_ident.get(blocker)
+                if other is None or meters(me.lat, me.lon, other.state.lat, other.state.lon) >= HARD_GAP_M:
+                    hold = False
             if hold:
                 holds[ident] = _Hold(ident, blocker, reason)
             elif slow is not None:
@@ -360,6 +412,8 @@ class Separation:
         self._apply_passage(holds, ground)
         self._enforce_hard_gap(holds, ground, by_ident)
         self._reroute_stuck(holds, ground, by_ident)
+        self._holds_now = dict(holds)
+        self._log_holds(holds, by_ident)
 
         step = max(0.0, float(dt))
         for pilot in pilots:
@@ -367,21 +421,51 @@ class Separation:
             if ident in holds:
                 self._held.add(ident)
                 self._wait_s[ident] = self._wait_s.get(ident, 0.0) + step
+                self._hold_s[ident] = self._hold_s.get(ident, 0.0) + step
+                hold = holds[ident]
+                self._hold_why[ident] = (hold.blocker, hold.reason)
+                if pilot.state.gs_kt <= STILL_KT:
+                    self._stopped_s[ident] = self._stopped_s.get(ident, 0.0) + step
+                else:
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=True, follow_gs_kt=None)
             elif ident in self._go_until:
                 # На разъезде старший идёт медленно: уступивший уже стоит рядом.
                 self._held.discard(ident)
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                if pilot.state.gs_kt > STILL_KT:
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=pilot.performance.taxi_slow_kt)
             elif ident in follow_gs:
+                # Замедление за лидером — не стоянка. Крайний срок снятия
+                # считает только полную остановку separation_hold.
                 self._held.discard(ident)
+                # Прежний смысл _wait_s: и удержание, и медленное следование.
+                # Перестроение маршрута смотрит на это время.
                 self._wait_s[ident] = self._wait_s.get(ident, 0.0) + step
+                self._hold_s.pop(ident, None)
+                self._hold_why.pop(ident, None)
+                self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=follow_gs[ident])
             elif pilot.phase in _TAXI_PHASES or (
                 pilot.phase is PilotPhase.TAKEOFF and pilot.state.on_ground
             ):
                 self._held.discard(ident)
                 self._wait_s.pop(ident, None)
+                self._hold_s.pop(ident, None)
+                # Короткий сброс hold не обнуляет стоянку: иначе взаимная
+                # остановка мигает и не доходит до крайнего срока.
+                if pilot.state.gs_kt > STILL_KT:
+                    self._hold_why.pop(ident, None)
+                    self._stopped_s.pop(ident, None)
                 pilot.set_separation(hold=False, follow_gs_kt=None)
+        live = {pilot.plan.ident for pilot in pilots}
+        for stale in [ident for ident in list(self._hold_s) + list(self._stopped_s) if ident not in live]:
+            self._hold_s.pop(stale, None)
+            self._hold_why.pop(stale, None)
+            self._wait_s.pop(stale, None)
+            self._stopped_s.pop(stale, None)
 
     def _ground_for(
         self,
@@ -390,6 +474,13 @@ class Separation:
         ground: Sequence[TrafficContact],
     ) -> tuple[bool, str, str, float | None]:
         target = pilot.taxi_target()
+        # Пока прилёт ещё на полосе, коридор и встречный не останавливают сход:
+        # иначе борт замирает на ВПП и запирает посадку и взлёт.
+        if me.vacating and self._on_any_runway(me):
+            leader, gap = _leader_ahead(me, ground)
+            if leader is not None and gap < FOLLOW_STOP_M:
+                return True, leader.ident, "follow", None
+            return False, "", "", None
         # Пока прилёт ещё на перроне, вылет не съезжает со стоянки в тот же коридор.
         if (
             not me.vacating
@@ -407,8 +498,11 @@ class Separation:
         if head is None and me.ident in self._held:
             head = _head_on(me, ground, limit_m=HEAD_ON_M + 40.0)
         reserved = self._edge_conflict(me, pilot, ground)
-        if reserved is not None:
+        if reserved is not None and not self._yields_to(me.ident, reserved.ident):
             return True, reserved.ident, "head-on", None
+        if head is not None:
+            if self._yields_to(me.ident, head.ident):
+                head = None
         if head is not None:
             # Пока встречный ещё катится, тормозить должны оба: иначе старший
             # не успевает встать. Когда младший уже стоит, старший едет, пока
@@ -421,14 +515,16 @@ class Separation:
                 and head.gs_kt <= STILL_KT
                 and _route_opens_gap(pilot, me, head)
             )
-            if not clears and (other_moving or i_yield or gap < FOLLOW_STOP_M):
-                return True, head.ident, "head-on", None
+            if not clears and (other_moving or i_yield or gap < HEAD_ON_M):
+                if not self._yields_to(me.ident, head.ident):
+                    return True, head.ident, "head-on", None
 
         # Дистанция за впереди идущим. Тормоз 1.5 уз/с с 20 узлов — около 70 м.
         leader, gap = _leader_ahead(me, ground)
         resume = FOLLOW_RESUME_M if me.ident in self._held else FOLLOW_STOP_M
         if leader is not None and gap < resume:
-            return True, leader.ident, "follow", None
+            if not self._yields_to(me.ident, leader.ident):
+                return True, leader.ident, "follow", None
         slow = None
         if leader is not None and gap < FOLLOW_SLOW_M:
             slow = max(pilot.performance.taxi_slow_kt, min(
@@ -446,7 +542,8 @@ class Separation:
                 or moving_close
                 or _priority(me, self._wait_s) < _priority(near, self._wait_s)
             ):
-                return True, near.ident, "bubble", None
+                if not self._yields_to(me.ident, near.ident):
+                    return True, near.ident, "bubble", None
             if near_gap < BUBBLE_SLOW_M:
                 cap = max(pilot.performance.taxi_slow_kt, min(
                     pilot.performance.taxi_kt,
@@ -458,15 +555,23 @@ class Separation:
         if target is not None:
             occupant = _occupant_of(target.lat, target.lon, ground, ignore=me.ident)
             if occupant is not None:
-                dist = meters(me.lat, me.lon, target.lat, target.lon)
-                if dist <= NODE_HOLD_M or gap_or_inf(me, occupant) < FOLLOW_RESUME_M:
-                    return True, occupant.ident, "node", None
+                if not self._yields_to(me.ident, occupant.ident):
+                    dist = meters(me.lat, me.lon, target.lat, target.lon)
+                    if dist <= NODE_HOLD_M or gap_or_inf(me, occupant) < FOLLOW_RESUME_M:
+                        return True, occupant.ident, "node", None
 
         # Занятый участок: чужой борт на отрезке к следующей точке.
         if target is not None:
             blocker = _segment_blocker(me, target.lat, target.lon, ground)
-            if blocker is not None:
-                return True, blocker.ident, "segment", None
+            # На длинном участке едущий лидер в километре не должен держать
+            # хвост полной остановкой: ближе 400 м снова работает обычный резерв.
+            if blocker is not None and not (
+                self.taxi_network is not None
+                and blocker.gs_kt > STILL_KT
+                and meters(me.lat, me.lon, blocker.lat, blocker.lon) > FOLLOW_SLOW_M
+            ):
+                if not self._yields_to(me.ident, blocker.ident):
+                    return True, blocker.ident, "segment", None
 
         # ВПП занята — на исполнительный и на полосу не выезжаем.
         if pilot.phase in (PilotPhase.TAXI_OUT, PilotPhase.LINEUP) or (
@@ -484,18 +589,18 @@ class Separation:
         junction = self._junction_ahead(me, target)
         if junction is not None:
             rival = self._intersection_rival(me, junction, ground, pilot)
-            if rival is not None:
+            if rival is not None and not self._yields_to(me.ident, rival.ident):
                 return True, rival.ident, "intersection", None
 
         blocked = self._corridor_blocker(me, pilot, ground)
-        if blocked is not None:
+        if blocked is not None and not self._yields_to(me.ident, blocked.ident):
             return True, blocked.ident, "corridor", None
 
         # Прилёт освобождает полосу: вылет с пересекающимся курсом ждёт,
         # пока прилетевший не пройдёт общую точку. На одних вылетах этого нет.
         if target is not None and not me.vacating:
             arrival = _vacating_crossing(me, target, ground)
-            if arrival is not None:
+            if arrival is not None and not self._yields_to(me.ident, arrival.ident):
                 return True, arrival.ident, "node", None
 
         return False, "", "", slow
@@ -568,7 +673,8 @@ class Separation:
         if ahead is not None and (mine is None or ahead[0] != mine[0]):
             keys.append(ahead)
         for key, direction, name in keys:
-            claim_key = name or f"{key[0]}-{key[1]}"
+            # Участок, а не вся длина РД: иначе стоящий на «B» запирает всю Браво.
+            claim_key = f"{key[0]}-{key[1]}"
             claimed = self._claim.get(claim_key)
             if claimed is None:
                 continue
@@ -576,18 +682,23 @@ class Separation:
             if owner == me.ident or owner_dir == direction:
                 continue
             blocker = next((item for item in ground if item.ident == owner), None)
-            if blocker is not None:
-                return blocker
+            if blocker is None:
+                continue
+            if meters(me.lat, me.lon, blocker.lat, blocker.lon) > HEAD_ON_M + 40.0:
+                continue
+            return blocker
         return None
 
     def _refresh_claims(self, ground: Sequence[TrafficContact]) -> None:
         on_taxiway: dict[str, list[tuple[str, int]]] = {}
         for contact in ground:
+            if contact.phase in _PARKED_PHASES:
+                continue
             found = self._nearest_edge(contact)
             if found is None:
                 continue
             key, direction, name = found
-            claim_key = name or f"{key[0]}-{key[1]}"
+            claim_key = f"{key[0]}-{key[1]}"
             on_taxiway.setdefault(claim_key, []).append((contact.ident, direction))
         kept: dict[str, tuple[str, int]] = {}
         for name, (owner, direction) in self._claim.items():
@@ -745,6 +856,123 @@ class Separation:
                 return False
         return True
 
+    def _log_holds(self, holds: dict[str, _Hold], pilots: dict[str, Pilot]) -> None:
+        current = {}
+        for ident, hold in holds.items():
+            pilot = pilots.get(ident)
+            callsign = pilot.plan.callsign if pilot is not None else ident
+            blocker = pilots.get(hold.blocker)
+            blocker_cs = blocker.plan.callsign if blocker is not None else (hold.blocker or "-")
+            segment = ""
+            if pilot is not None:
+                target = pilot.taxi_target()
+                segment = str(getattr(target, "name", "") or "")
+            note = (callsign, segment, blocker_cs, hold.reason)
+            current[ident] = note
+            prev = self._hold_note.get(ident)
+            if prev != note:
+                log.info(
+                    "AI стоит: %s, участок %s, ждёт %s, причина %s",
+                    callsign, segment or "-", blocker_cs, hold.reason,
+                )
+        self._hold_note = current
+
+    def stuck_idents(self, limit_s: float = STUCK_DESPAWN_S) -> list[str]:
+        """Борта, которые стоят в separation дольше крайнего срока.
+
+        Считаем время стоянки, а не непрерывный hold: удержание может
+        мигнуть на тик, и взаимная остановка иначе не доходит до срока.
+        """
+        limit = float(limit_s)
+        found = []
+        for ident, waited in self._stopped_s.items():
+            if waited >= limit:
+                found.append(ident)
+        return found
+
+    def hold_info(self, ident: str) -> tuple[str, str]:
+        """Кого ждёт борт и почему. Пустая пара — удержания нет."""
+        return self._hold_why.get(ident, ("", ""))
+
+    def current_holds(self) -> dict[str, tuple[str, str]]:
+        """Снимок удержаний: ident → (кого ждёт, причина)."""
+        return {
+            ident: (hold.blocker, hold.reason)
+            for ident, hold in self._holds_now.items()
+        }
+
+    def wait_seconds(self, ident: str) -> float:
+        return float(self._stopped_s.get(ident, 0.0) or self._hold_s.get(ident, 0.0))
+
+    def set_player_yield(self, winner_ident: str) -> None:
+        """Игрок уступает названному AI: эшелонирование больше не держит этот борт из‑за игрока."""
+        self._player_yield_to = str(winner_ident or "")
+
+    def clear_player_yield(self) -> None:
+        self._player_yield_to = ""
+
+    def player_yielding_to(self) -> str:
+        return self._player_yield_to
+
+    def grant_priority(self, winner: str, yielder: str) -> None:
+        """Победитель едет, даже если эшелонирование ещё видит уступающего."""
+        self._priority_over.setdefault(str(winner), set()).add(str(yielder))
+
+    def clear_priority(self, winner: str = "", yielder: str = "") -> None:
+        if winner and yielder:
+            held = self._priority_over.get(str(winner))
+            if held is not None:
+                held.discard(str(yielder))
+                if not held:
+                    self._priority_over.pop(str(winner), None)
+            return
+        if winner:
+            self._priority_over.pop(str(winner), None)
+        else:
+            self._priority_over.clear()
+
+    def _yields_to(self, me: str, other: str) -> bool:
+        if self._player_yield_to == me and other == PLAYER_IDENT:
+            return True
+        return str(other) in self._priority_over.get(me, ())
+
+    def _corridor_direction(self, contact: TrafficContact, corridor_id: int, pilot: Pilot | None = None) -> int:
+        chain = self._corridors[corridor_id]
+        if len(chain) < 2:
+            return 1
+        start = next((item for item in self._nodes if item[0] == chain[0]), None)
+        end = next((item for item in self._nodes if item[0] == chain[-1]), None)
+        if start is None or end is None:
+            return 1
+        along = bearing_deg(start[1], start[2], end[1], end[2])
+        heading = contact.heading_deg
+        if pilot is not None:
+            target = pilot.taxi_target()
+            if target is not None:
+                heading = bearing_deg(contact.lat, contact.lon, target.lat, target.lon)
+        return 1 if angle_diff(heading, along) <= 90.0 else -1
+
+    def _refresh_corridor_claims(self, ground: Sequence[TrafficContact]) -> None:
+        live = {contact.ident: contact for contact in ground}
+        kept: dict[int, tuple[str, int]] = {}
+        for corridor_id, (owner, direction) in self._corridor_claim.items():
+            contact = live.get(owner)
+            if contact is None:
+                continue
+            here = self._corridor_of(contact)
+            if here == corridor_id:
+                kept[corridor_id] = (owner, direction)
+                continue
+            # Резерв на входе держим, пока борт ещё рядом с торцом коридора.
+            if corridor_id < len(self._corridors):
+                chain = self._corridors[corridor_id]
+                for node_id in (chain[0], chain[-1]):
+                    node = next((item for item in self._nodes if item[0] == node_id), None)
+                    if node is not None and meters(contact.lat, contact.lon, node[1], node[2]) <= CORRIDOR_ENTRY_M + 20.0:
+                        kept[corridor_id] = (owner, direction)
+                        break
+        self._corridor_claim = kept
+
     def _corridor_of(self, contact: TrafficContact) -> int | None:
         found = self._nearest_edge(contact)
         if found is None:
@@ -789,6 +1017,8 @@ class Separation:
                 continue
             if other.phase in (PilotPhase.LINEUP, PilotPhase.TAKEOFF, PilotPhase.LANDING):
                 continue
+            if other.phase in _PARKED_PHASES:
+                continue
             other_corridor = self._corridor_of(other)
             if other_corridor != wanted:
                 continue
@@ -827,6 +1057,36 @@ class Separation:
             if not ahead and gap >= HARD_GAP_M:
                 continue
             if gap < HARD_GAP_M and pilot is not None and _route_opens_gap(pilot, me, other):
+                continue
+            if pilot is not None and getattr(pilot, "back_taxi", False) and gap >= 24.0:
+                continue
+            # Соседняя стоянка бывает ближе 30 м, и последняя прямая к своему
+            # месту проходит рядом с уже стоящим бортом. Чужое занятое место
+            # не запирает заруливание, если само место свободно и касания нет.
+            if (
+                pilot is not None
+                and pilot.phase is PilotPhase.TAXI_IN
+                and other.phase in _PARKED_PHASES
+                and gap >= 10.0
+            ):
+                goal = pilot.taxi_target() or pilot.plan.arrival_stand
+                if goal is not None and meters(other.lat, other.lon, goal.lat, goal.lon) >= 25.0:
+                    continue
+            # Игрок стоит и уступил: жёсткий пол не держит борт вечно, если зазор ещё есть.
+            if (
+                other.ident == PLAYER_IDENT
+                and other.gs_kt <= STILL_KT
+                and self._yields_to(me.ident, PLAYER_IDENT)
+                and gap >= 18.0
+            ):
+                continue
+            # Победитель взаимной стоянки: второй стоит и уступил, зазор уже не схлопывается.
+            if (
+                other.gs_kt <= STILL_KT
+                and me.gs_kt <= STILL_KT
+                and gap >= 24.0
+                and other.ident in self._priority_over.get(me.ident, ())
+            ):
                 continue
             if ahead or gap < HARD_GAP_M:
                 return True
@@ -1016,14 +1276,21 @@ def _player_present(player: TrafficContact) -> bool:
     return not (abs(lat) < 1e-6 and abs(lon) < 1e-6)
 
 
+_OPPOSITE_SIDE = {"L": "R", "R": "L"}
+
+
 def _runway_family(name: str) -> str:
+    """Одна лента: 06L/24R, 06R/24L, 06C/24C. Параллельные не смешиваются."""
     text = (name or "").strip().upper()
     if len(text) >= 2 and text[:2].isdigit():
         number = int(text[:2])
         side = text[2:]
-        other = number + 18 if number <= 18 else number - 18
-        left, right = sorted((number, other))
-        return f"{left:02d}/{right:02d}{side}"
+        if number > 18:
+            number -= 18
+            side = _OPPOSITE_SIDE.get(side, side)
+        other = number + 18
+        other_side = _OPPOSITE_SIDE.get(side, side)
+        return f"{number:02d}{side}/{other:02d}{other_side}"
     return text
 
 
@@ -1034,14 +1301,31 @@ def _same_runway(left: str, right: str) -> bool:
         return False
     if a == b:
         return True
-    return _runway_family(a) == _runway_family(b) and _runway_family(a) != ""
+    if len(a) < 2 or len(b) < 2 or not a[:2].isdigit() or not b[:2].isdigit():
+        return False
+    na, nb = int(a[:2]), int(b[:2])
+    sa, sb = a[2:], b[2:]
+    if na == nb:
+        return sa == sb
+    if (na - nb) % 36 != 18:
+        return False
+    return _OPPOSITE_SIDE.get(sa, sa) == sb
 
 
 def _strip_for(name: str, strips: Sequence[RunwayStrip]) -> RunwayStrip | None:
+    want = (name or "").strip().upper()
     for strip in strips:
-        if _same_runway(strip.name, name):
+        if not _same_runway(strip.name, want):
+            continue
+        if (strip.name or "").strip().upper() == want:
             return strip
-    return strips[0] if len(strips) == 1 else None
+        other_lat, other_lon = strip.other_end()
+        return RunwayStrip(
+            want, other_lat, other_lon, (strip.heading_deg + 180.0) % 360.0,
+            length_m=strip.length_m,
+            opposite_lat=strip.lat, opposite_lon=strip.lon,
+        )
+    return None
 
 
 def _on_final(contact: TrafficContact, strip: RunwayStrip) -> bool:
@@ -1096,30 +1380,6 @@ def _runway_occupant(
     return None
 
 
-def _final_conflict(
-    me: TrafficContact,
-    strip: RunwayStrip,
-    contacts: Sequence[TrafficContact],
-    sep_m: float,
-) -> bool:
-    my_dist = meters(me.lat, me.lon, strip.lat, strip.lon)
-    for other in contacts:
-        if other.ident == me.ident:
-            continue
-        if not _on_final(other, strip):
-            continue
-        other_dist = meters(other.lat, other.lon, strip.lat, strip.lon)
-        # Ведомый — тот, кто дальше от порога. При равенстве уходит больший ident.
-        trailing = my_dist > other_dist + 5.0 or (
-            abs(my_dist - other_dist) <= 5.0 and me.ident > other.ident
-        )
-        if not trailing:
-            continue
-        if meters(me.lat, me.lon, other.lat, other.lon) + 1.0 < sep_m:
-            return True
-    return False
-
-
 def _leader_ahead(
     me: TrafficContact, ground: Sequence[TrafficContact],
 ) -> tuple[TrafficContact | None, float]:
@@ -1129,6 +1389,8 @@ def _leader_ahead(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap > FOLLOW_SLOW_M or gap < 1.0:
             continue
         bearing = bearing_deg(me.lat, me.lon, other.lat, other.lon)
@@ -1152,6 +1414,8 @@ def _occupant_of(
     for other in ground:
         if other.ident == ignore:
             continue
+        if other.phase in _PARKED_PHASES:
+            continue
         dist = meters(lat, lon, other.lat, other.lon)
         if dist <= best_d:
             best_d = dist
@@ -1167,6 +1431,8 @@ def _segment_blocker(
         return None
     for other in ground:
         if other.ident == me.ident:
+            continue
+        if other.phase in _PARKED_PHASES:
             continue
         along, cross = _along_cross(other.lat, other.lon, me.lat, me.lon, lat, lon)
         if 8.0 < along < length - 5.0 and abs(cross) <= 18.0:
@@ -1186,6 +1452,8 @@ def _nearest_ground(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap < best_gap:
             best_gap = gap
             best = other
@@ -1291,6 +1559,8 @@ def _head_on(
         if other.ident == me.ident:
             continue
         gap = meters(me.lat, me.lon, other.lat, other.lon)
+        if other.phase in _PARKED_PHASES and gap >= HARD_GAP_M:
+            continue
         if gap > limit_m or gap < 1.0:
             continue
         bearing = bearing_deg(me.lat, me.lon, other.lat, other.lon)

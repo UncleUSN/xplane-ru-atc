@@ -149,6 +149,8 @@ class Controller:
         self._seq_want = ""          # lineup | takeoff | landing
         self._seq_vacate_said = False
         self._seq_hold_said = False
+        self._traffic_hold_said = False
+        self._traffic_hold_for = ""
 
     # ------------------------------------------------------------------ план полёта (FMC Zibo / .fms)
     def _plan_for(self, icao: str) -> Optional[FlightPlan]:
@@ -2026,6 +2028,31 @@ class Controller:
     def attach_sequencer(self, sequencer) -> None:
         """Подключить общий секвенсер. ``None`` возвращает прежний цикл без очереди."""
         self.sequencer = sequencer
+
+    def issue_traffic_hold(self, s: SimState, other: str):
+        """Игрок стоит: уступить AI, который уже ждёт."""
+        if self._traffic_hold_said and self._traffic_hold_for == other:
+            return None
+        if not getattr(s, "on_ground", True):
+            return None
+        unit = self.unit_of(self.dep if s.on_ground else self.arr, "ground", s)
+        if unit is None:
+            unit = self.controlling
+        if unit is None:
+            return None
+        self._traffic_hold_for = other
+        self._traffic_hold_said = True
+        return self.tx(unit, f"{{cs}}, ожидайте на месте, пропустите {other}", s)
+
+    def issue_traffic_continue(self, s: SimState):
+        unit = self.unit_of(self.dep if s.on_ground else self.arr, "ground", s)
+        if unit is None:
+            unit = self.controlling
+        if unit is None:
+            return None
+        self._traffic_hold_for = ""
+        self._traffic_hold_said = False
+        return self.tx(unit, "{cs}, продолжайте руление", s)
 
     def observe_traffic(self, pilots) -> None:
         """Снимки AI для общей очереди. Вышка AI может делать то же через тот же объект."""

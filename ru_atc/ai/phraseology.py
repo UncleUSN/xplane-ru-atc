@@ -42,6 +42,8 @@ READBACK_KINDS: Tuple[str, ...] = (
     "hold_short",
     "cross_runway",
     "give_way",
+    "pass_traffic",
+    "continue_taxi",
     "lineup",
     "takeoff",
     "landing",
@@ -83,6 +85,8 @@ _KIND_ALIASES = {
     "cross": "cross_runway",
     "crossing": "cross_runway",
     "giveway": "give_way",
+    "continue_taxi": "continue_taxi",
+    "continue_taxiing": "continue_taxi",
     "frequency": "contact",
     "handoff": "contact",
     "flight_level": "climb",
@@ -250,8 +254,16 @@ def instruction_keys(ins: AtcInstruction) -> Tuple[str, ...]:
         keys.append("ожида")
     if kind == "cross_runway":
         keys.extend(("пересека", "впп"))
-    if kind == "give_way" or ins.give_way_to:
+    if kind == "give_way" or (ins.give_way_to and kind != "pass_traffic"):
         keys.append("уступа")
+        if ins.give_way_to:
+            other = spoken_callsign(ins.give_way_to)
+            keys.append(other.spoken.lower() if other.spoken else ins.give_way_to.lower())
+            if other.number:
+                keys.append(other.number)
+    if kind == "pass_traffic":
+        keys.append("ожида")
+        keys.append("пропуск")
         if ins.give_way_to:
             other = spoken_callsign(ins.give_way_to)
             keys.append(other.spoken.lower() if other.spoken else ins.give_way_to.lower())
@@ -267,7 +279,9 @@ def instruction_keys(ins: AtcInstruction) -> Tuple[str, ...]:
         keys.append("второй круг")
     if kind == "continue_approach":
         keys.append("продолжа")
-        keys.append("заход")
+    if kind == "continue_taxi":
+        keys.append("продолжа")
+        keys.append("рулен")
     if kind == "vacate":
         keys.append("освобожда")
     if kind == "climb":
@@ -548,6 +562,13 @@ class AiPilotRadio:
             other_d, other_s = self._other_forms(ins.give_way_to)
             d.append(f"уступаю борту {other_d}" if other_d else "уступаю")
             s.append(f"уступаю борту {other_s}" if other_s else "уступаю")
+        elif kind == "pass_traffic":
+            other_d, other_s = self._other_forms(ins.give_way_to)
+            d.append(f"ожидаю, пропускаю {other_d}" if other_d else "ожидаю")
+            s.append(f"ожидаю, пропускаю {other_s}" if other_s else "ожидаю")
+        elif kind == "continue_taxi":
+            d.append("продолжаю руление")
+            s.append("продолжаю руление")
         elif kind == "lineup":
             rwy = ins.runway
             d.append(
@@ -645,7 +666,7 @@ class AiPilotRadio:
         if kind != "hold_short" and ins.hold_short_runway:
             d.append(f"перед ВПП {{rwy:{ins.hold_short_runway}}} ожидаю")
             s.append(d[-1])
-        if kind != "give_way" and ins.give_way_to:
+        if kind not in ("give_way", "pass_traffic") and ins.give_way_to:
             other_d, other_s = self._other_forms(ins.give_way_to)
             d.append(f"уступаю борту {other_d}")
             s.append(f"уступаю борту {other_s}")

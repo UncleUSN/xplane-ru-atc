@@ -20,6 +20,7 @@ from ru_atc.traffic.pilot import Pilot, PilotEvent, PilotPhase, Stand, with_taxi
 from ru_atc.traffic.route import GroundRoute, RoutePoint, meters
 from ru_atc.traffic.separation import (
     DEFAULT_FINAL_SEPARATION_KM,
+    RunwayStrip,
     TrafficContact,
     normalize_final_separation_km,
     player_from_sim,
@@ -348,10 +349,15 @@ def test_go_around_when_runway_occupied_by_ai_and_by_player():
     manager = TrafficManager()
     manager.add(occupant)
     manager.add(inbound)
-    manager.tick(1.0)
+    occupant_phase = occupant.phase
+    for _ in range(180):
+        manager.tick(1.0)
+        if PilotEvent.GO_AROUND in inbound.events:
+            occupant_phase = occupant.phase
+            break
     assert inbound.phase is PilotPhase.CLIMB
     assert PilotEvent.GO_AROUND in inbound.events
-    assert occupant.phase is PilotPhase.LANDING
+    assert occupant_phase in (PilotPhase.LANDING, PilotPhase.TAXI_IN)
 
     inbound2 = Pilot(
         replace(plan, ident="final2", callsign="AFL503", mode_s=1400503),
@@ -369,12 +375,16 @@ def test_go_around_when_runway_occupied_by_ai_and_by_player():
         alt_ft=ELEV_FT,
         is_player=True,
     ))
-    player_manager.tick(1.0)
+    for _ in range(180):
+        player_manager.tick(1.0)
+        if PilotEvent.GO_AROUND in inbound2.events:
+            break
     assert inbound2.phase is PilotPhase.CLIMB
     assert PilotEvent.GO_AROUND in inbound2.events
 
 
 def test_go_around_when_final_separation_violated_and_respects_setting():
+    """Мало дистанции на прямой само не уводит: уход только при занятой ВПП или без посадки."""
     plan = uuee_local_plan()
     perf = _perf(plan)
     lead = Pilot(
@@ -388,8 +398,8 @@ def test_go_around_when_final_separation_violated_and_respects_setting():
     manager.add(lead)
     manager.add(trail)
     manager.tick(1.0)
-    assert trail.phase is PilotPhase.CLIMB
-    assert PilotEvent.GO_AROUND in trail.events
+    assert trail.phase is PilotPhase.APPROACH
+    assert PilotEvent.GO_AROUND not in trail.events
     assert lead.phase is PilotPhase.APPROACH
 
     # 6 км при пороге 5 — дистанция соблюдена, ухода нет.
@@ -409,7 +419,7 @@ def test_go_around_when_final_separation_violated_and_respects_setting():
     assert trail_ok.phase is PilotPhase.APPROACH
     assert PilotEvent.GO_AROUND not in trail_ok.events
 
-    # Тот же зазор 6 км при настройке 8 км уже нарушение.
+    # Настройка дистанции больше не подменяет уход из-за занятой полосы.
     lead_cfg = Pilot(
         replace(plan, ident="leadcfg", callsign="AFL605", mode_s=1400605),
         perf, phase=PilotPhase.APPROACH,
@@ -423,10 +433,10 @@ def test_go_around_when_final_separation_violated_and_respects_setting():
     tight.add(lead_cfg)
     tight.add(trail_cfg)
     tight.tick(1.0)
-    assert trail_cfg.phase is PilotPhase.CLIMB
-    assert PilotEvent.GO_AROUND in trail_cfg.events
+    assert trail_cfg.phase is PilotPhase.APPROACH
+    assert PilotEvent.GO_AROUND not in trail_cfg.events
 
-    # Игрок впереди на финале ближе 5 км — AI уходит.
+    # Игрок впереди на финале ближе 5 км полосу ещё не занимает — ухода нет.
     lead_ai = Pilot(
         replace(plan, ident="behind", callsign="AFL607", mode_s=1400607),
         perf, phase=PilotPhase.APPROACH,
@@ -447,8 +457,34 @@ def test_go_around_when_final_separation_violated_and_respects_setting():
         is_player=True,
     ))
     vs_player.tick(1.0)
-    assert lead_ai.phase is PilotPhase.CLIMB
-    assert PilotEvent.GO_AROUND in lead_ai.events
+    assert lead_ai.phase is PilotPhase.APPROACH
+    assert PilotEvent.GO_AROUND not in lead_ai.events
+
+
+def test_separation_pairs_opposite_ends_and_keeps_parallels_apart():
+    from ru_atc.traffic.separation import _same_runway, _strip_for
+
+    assert _same_runway("06L", "24R")
+    assert _same_runway("06R", "24L")
+    assert _same_runway("06C", "24C")
+    assert not _same_runway("06R", "24R")
+    assert not _same_runway("06L", "24L")
+    assert not _same_runway("06L", "06C")
+    strips = (
+        RunwayStrip("06L", 55.98096944, 37.32893611, 60.0, length_m=3200.0,
+                    opposite_lat=55.98839167, opposite_lon=37.37846389),
+        RunwayStrip("06C", 55.96980833, 37.38690556, 60.0, length_m=3500.0,
+                    opposite_lat=55.97802222, opposite_lon=37.44188611),
+        RunwayStrip("06R", 55.96715000, 37.38654167, 60.0, length_m=3500.0,
+                    opposite_lat=55.97570278, opposite_lon=37.44380278),
+    )
+    far = _strip_for("24R", strips)
+    assert far is not None
+    assert far.name == "24R"
+    assert far.lat == pytest.approx(55.98839167)
+    assert _strip_for("24C", strips).name == "24C"
+    assert _strip_for("06R", strips).name == "06R"
+    assert _strip_for("24R", strips).name != _strip_for("06R", strips).name
 
 
 def test_player_on_taxi_and_from_sim_snapshot():
